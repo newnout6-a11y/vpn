@@ -594,12 +594,12 @@ legacy::{LegacySources { receipts_dir, gradle_props, studio_root } + current_use
   (Permission), journal store errors.
 - «Не через прокси» (RU-2026 item 14 a-b): the app hands the user's list plus the routing's
   certain-direct names (`vpnte_engine::routing::bypass`) to `sysproxy::set_bypass` whenever
-  they change; `sysproxy::plan` takes them as the session's list (after the local entries in
+  they change; `Soft::apply` snapshots them for the session (after the local entries in
   `ProxyOverride`, after `NO_PROXY`'s loopback names), `applied` / `env::plan` use the taken
-  list. A change mid-session therefore lands at the next apply (a new connection) and the
-  session's read-back (`is_configured`) never fails over it. The entries are part of the
-  journalled values, so stop, the crash guardian and the logon restore roll them back with the
-  rest; the text is cut at 32 KiB to stay inside the journal's 64 KiB value.
+  list. Only a successful journal apply publishes that snapshot; an error keeps the last
+  verified session's list. A change arriving during the write stays pending for the follower.
+  The entries are part of the journalled values, so stop, the crash guardian and the logon
+  restore roll them back with the rest. The NO_PROXY text is cut at 32 KiB.
 - Lifecycle: `apply` on a Soft start / refresh; `rollback` on stop, before a Hard / Direct start,
   at shutdown and in startup recovery when the settings are not Soft (Soft → re-apply = re-verify).
   NOADMIN §2: "connected" in Soft needs `status().system_proxy == ProxyOwner::Ours` besides the

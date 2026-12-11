@@ -327,8 +327,7 @@ impl Soft {
             tracing::info!(ms = ms(at), "soft step: session user checked");
         }
         let at = Instant::now();
-        let mut plan = sysproxy::plan(addr);
-        plan.extend(env::plan(addr, kind));
+        let mut dev_steps = Vec::new();
         let mut report = SoftReport {
             applied: vec![Feature::SoftProxy, Feature::SoftEnv],
             ..SoftReport::default()
@@ -336,7 +335,7 @@ impl Soft {
         for feature in dev.features() {
             match self.plan_dev(feature, addr, kind) {
                 Ok(steps) => {
-                    plan.extend(steps);
+                    dev_steps.extend(steps);
                     report.applied.push(feature);
                 }
                 Err(TweakError::NotDetected(f)) => report.not_detected.push(f),
@@ -346,7 +345,12 @@ impl Soft {
         tracing::info!(ms = ms(at), "soft step: planned");
         let at = Instant::now();
         let timing = Timing::begin();
-        let applied = self.journal.apply(&*self.sys, &plan);
+        let applied = sysproxy::apply_next(|list| {
+            let mut plan = sysproxy::plan_with(addr, list);
+            plan.extend(env::plan_with(addr, kind, list));
+            plan.extend(dev_steps);
+            self.journal.apply(&*self.sys, &plan)
+        });
         let spent = timing.spent();
         drop(timing);
         tracing::info!(

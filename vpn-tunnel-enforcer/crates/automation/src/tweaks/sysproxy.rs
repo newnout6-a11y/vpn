@@ -11,6 +11,7 @@
 //! takes them as the session's list, which is journalled with the rest of the value, and a
 //! running session follows a change ([`changes`]): the engine re-reads the rules at every
 //! restart, and an entry the rules no longer justify must not outlive one (owner answer 4).
+use std::collections::HashSet;
 use std::io;
 use std::sync::LazyLock;
 
@@ -112,12 +113,16 @@ pub fn next() -> Bypass {
 /// `base` followed by the items it does not hold yet, joined with `sep`, at most `max` long.
 pub(super) fn join(base: &str, sep: char, items: &[String], max: usize) -> String {
     let mut text = base.to_owned();
-    for item in items {
-        if base.split(sep).any(|b| b == item) {
+    let mut seen: HashSet<&str> = base.split(sep).collect();
+    for (index, item) in items.iter().enumerate() {
+        if item.is_empty() || !seen.insert(item) {
             continue;
         }
         if text.len() + 1 + item.len() > max {
-            tracing::warn!(left = items.len(), "bypass list over the size limit cut");
+            tracing::warn!(
+                left = items.len() - index,
+                "bypass list over the size limit cut"
+            );
             break;
         }
         text.push(sep);
@@ -170,12 +175,33 @@ pub fn applied_with(addr: &HostPort, list: &Bypass) -> ProxyConfig {
 /// The journal step for `addr`; takes the next bypass list as the session's (call before
 /// `env::plan`, which writes the same list into `NO_PROXY`).
 pub fn plan(addr: &HostPort) -> Vec<(Feature, Target, Val)> {
-    let list = LISTS.lock().take();
+    plan_with(addr, &LISTS.lock().take())
+}
+
+pub(super) fn plan_with(addr: &HostPort, list: &Bypass) -> Vec<(Feature, Target, Val)> {
     vec![(
         Feature::SoftProxy,
         Target::SystemProxy,
-        encode(&applied_with(addr, &list)),
+        encode(&applied_with(addr, list)),
     )]
+}
+
+/// A session reads one snapshot for both WinINet and the environment. Only
+/// publish it after the journalled apply succeeds: after compensation, proof
+/// of the previous live connection must still compare against the old list.
+pub(super) fn apply_next<E>(apply: impl FnOnce(&Bypass) -> Result<(), E>) -> Result<(), E> {
+    apply_snapshot(&LISTS, apply)
+}
+
+fn apply_snapshot<E>(
+    lists: &Mutex<Lists>,
+    apply: impl FnOnce(&Bypass) -> Result<(), E>,
+) -> Result<(), E> {
+    let list = lists.lock().next.clone();
+    apply(&list)?;
+    // No mutex held across I/O. A concurrent settings change stays pending.
+    lists.lock().taken = list;
+    Ok(())
 }
 
 /// The journal form: JSON with the struct's fixed field order, so equal settings are equal values.
@@ -194,7 +220,15 @@ pub fn decode(value: &Val) -> Option<ProxyConfig> {
 
 /// Backend read of [`Target::SystemProxy`].
 pub(crate) fn read(proxy: &dyn SystemProxy) -> io::Result<Val> {
-    proxy.read().map(|config| encode(&config))
+    let value = encode(&proxy.read()?);
+    // Never overwrite a baseline too large to survive admission on restart.
+    if matches!(&value, Val::Text(text) if text.len() > MAX_TEXT) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "system proxy value exceeds journal limit",
+        ));
+    }
+    Ok(value)
 }
 
 /// Backend write of [`Target::SystemProxy`]; nothing is ever created.

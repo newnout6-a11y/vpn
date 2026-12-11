@@ -307,3 +307,60 @@ fn the_bypass_list_round_trips_through_the_journal() {
     assert_eq!(fake.proxy.get(), corporate());
     assert!(fake.env.lock().is_empty());
 }
+
+#[test]
+fn a_failed_refresh_does_not_invalidate_the_previous_session_proof() {
+    let lists = Mutex::new(Lists::default());
+    lists.lock().set(entries());
+    let accepted = apply_snapshot(&lists, |list| {
+        assert_eq!(list, &entries());
+        Ok::<(), ()>(())
+    });
+    assert!(accepted.is_ok());
+    let next = Bypass {
+        proxy_override: vec!["next.example".into()],
+        no_proxy: vec![],
+    };
+    lists.lock().set(next.clone());
+    let rejected = apply_snapshot(&lists, |list| {
+        assert_eq!(list, &next);
+        Err("the OS rejected this refresh")
+    });
+    assert!(rejected.is_err());
+    assert_eq!(lists.lock().taken, entries());
+    assert_eq!(lists.lock().next, next);
+    apply_snapshot(&lists, |snapshot| {
+        assert_eq!(snapshot, &next);
+        lists.lock().set(Bypass::default());
+        Ok::<(), ()>(())
+    })
+    .unwrap();
+    assert_eq!(lists.lock().taken, next);
+    assert_eq!(lists.lock().next, Bypass::default());
+}
+
+#[test]
+fn duplicate_entries_do_not_spend_the_budget_for_later_names() {
+    let list = ["first", "first", "", "base", "last"].map(String::from);
+    assert_eq!(join("base", ';', &list, 15), "base;first;last");
+}
+
+#[test]
+fn an_unrestorable_proxy_baseline_is_not_overwritten() {
+    let dir = TempDir::new("sysproxy-size");
+    let journal = Journal::open(dir.path(), no_registry);
+    let config = ProxyConfig {
+        bypass: "x".repeat(MAX_TEXT),
+        ..corporate()
+    };
+    let proxy = FakeProxy::with(config.clone());
+    let backend = ProxyOnly(proxy.clone());
+    assert!(
+        journal
+            .apply(&backend, &plan(&addr("127.0.0.1:10808")))
+            .is_err()
+    );
+    assert_eq!(proxy.get(), config);
+    assert!(proxy.writes.lock().is_empty());
+    assert!(!journal.is_applied(Feature::SoftProxy));
+}
