@@ -87,10 +87,29 @@ def outer(packets, marker):
     return dict(counts)
 
 
+def local_router_solicitation(packet):
+    """Linux may solicit a router on the new point-to-point TUN during the capture."""
+    if (len(packet) != 48 or packet[0] >> 4 != 6
+            or packet[4:8] != b"\x00\x08\x3a\xff"  # length 8, ICMPv6, hop limit 255
+            or not ipaddress.IPv6Address(packet[8:24]).is_link_local
+            or ipaddress.IPv6Address(packet[24:40]) != ipaddress.IPv6Address("ff02::2")
+            or packet[40:42] != b"\x85\x00" or packet[44:] != bytes(4)):
+        return False
+    # The IPv6 pseudo-header and the whole eight-byte solicitation,
+    # including the checksum, must add to one's-complement zero.
+    message = packet[8:40] + struct.pack("!II", 8, 58) + packet[40:]
+    return sum(struct.unpack("!24H", message)) % 0xFFFF == 0
+
+
 def inner(packets, marker):
     """Match both directions on the actual TUN, not on the loopback proxy."""
     streams = defaultdict(bytearray)
+    solicitations = 0
     for frame in packets:
+        if frame and frame[0] >> 4 == 6:
+            require(local_router_solicitation(frame), "unexpected inner IPv6 packet")
+            solicitations += 1
+            continue
         key, body = ipv4(frame)
         streams[key].extend(body)
     for phase in ("mixed", "recovered"):
@@ -107,7 +126,8 @@ def inner(packets, marker):
             expected = token + b"\x04test" if tag == "dns" else b"confirmed:" + token
             require(any(expected in response for response in responses),
                     f"missing inner request/response pair: {phase} {tag}")
-    return {"mixed": ["tcp", "udp", "dns"], "recovered": ["tcp", "udp", "dns"]}
+    return {"mixed": ["tcp", "udp", "dns"], "recovered": ["tcp", "udp", "dns"],
+            "local_router_solicitations": solicitations}
 
 
 def analyze(log, out=None):

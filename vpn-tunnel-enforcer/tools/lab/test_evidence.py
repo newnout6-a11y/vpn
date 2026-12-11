@@ -48,6 +48,21 @@ def check(directory):
     bad = tun.replace(b"confirmed:udp-recovered-", b"xxxxxxxxx:udp-recovered-")
     rejected(verified, evidence.inner, evidence.frames(bad, 101), marker, why="missing inner request/response pair")
 
+    # Actual 48-byte router solicitation captured on the guest's TUN.
+    # This one packet form can occur during interface setup. It must not
+    # turn into an exemption for IPv6 data, wrong scope or corrupt frames.
+    rs = bytes.fromhex("6000000000083aff fe8000000000000080465aa097e7492e"
+                       "ff020000000000000000000000000002 8500c13a00000000")
+    baseline = list(evidence.frames(tun, 101))
+    evidence.inner([rs, *baseline], marker)
+    for name, invalid in [
+        ("other protocol", rs[:6] + b"\x11" + rs[7:]),
+        ("wrong destination", rs[:24] + b"\x20" + rs[25:]),
+        ("corrupt checksum", rs[:42] + b"\x00\x00" + rs[44:]),
+    ]:
+        rejected(verified, evidence.inner, [invalid, *baseline], marker, why="unexpected inner IPv6 packet")
+        verified[-1] += ": " + name
+
     # Keep frame lengths fixed. A plaintext marker on the peer wire, or a
     # non-peer outer IPv4 target, must cause a failure even if all logs pass.
     packets = list(evidence.frames(wire, 1))

@@ -113,7 +113,9 @@ excluded. A failing assertion fails the run; no success by retry.
   the outage. `evidence.py` verifies capture lengths and zero kernel drops,
   correlates HTTP/UDP/DNS requests and replies on the TUN, checks peer-only
   outer TCP/UDP with payload in both directions and rejects clear fixture
-  markers on the wire. This is bounded evidence for these flows, **not**
+  markers on the wire. On the TUN, IPv6 is rejected except for a counted,
+  checksum-verified local router solicitation (Linux interface setup, not
+  IPv6 data-plane coverage). This is bounded evidence for these flows, **not**
   cryptographic verification or exhaustive leak detection. The negative
   controls perturb copies of logs and captures; each must be rejected.
 * Only a complete run writes `result.json` with Git SHA, tool/kernel
