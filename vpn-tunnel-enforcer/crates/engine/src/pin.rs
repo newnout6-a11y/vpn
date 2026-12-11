@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use regex::Regex;
 use vpnte_base::types::Engine;
 use vpnte_update::download::{parse_sha, sha256_of};
-use vpnte_update::feed::{FEED_FILE, PublicKey, SIG_FILE, verify};
+use vpnte_update::feed::{PublicKey, read_local, verify};
 use vpnte_update::policy;
 use vpnte_update::version::Version;
 use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
@@ -41,7 +41,13 @@ static PINS: LazyLock<Vec<(String, [u8; 32])>> = LazyLock::new(|| {
 
 /// Verified files, open without write or delete sharing until the process ends: nobody can
 /// change them between the check and a start, and later starts need no second hash.
-static HELD: Mutex<Vec<(PathBuf, File)>> = Mutex::new(Vec::new());
+static HELD: Mutex<Vec<(PathBuf, Verified)>> = Mutex::new(Vec::new());
+
+struct Verified {
+    _handle: File,
+    digest: [u8; 32],
+}
+
 /// One hashing pass at a time (speed3 S3-06, feasibility review): a start that meets the
 /// service's warm-up waits for it and then finds the files held, instead of hashing the same
 /// ~90 MB beside it.
@@ -138,7 +144,14 @@ type Expected = (PathBuf, Vec<[u8; 32]>);
 fn hold(files: Vec<Expected>) -> Result<(), NotPinned> {
     let _one_pass = HASHING.lock();
     for (path, pins) in files {
-        if HELD.lock().iter().any(|(held, _)| *held == path) {
+        // The handle prevents writes. It does not prove that the *current*
+        // set of accepted hashes (e.g. after reading the feed again) matches.
+        if let Some((_, verified)) = HELD.lock().iter().find(|(held, _)| *held == path) {
+            if !pins.contains(&verified.digest) {
+                let err = refused_path(&path, false);
+                tracing::warn!(file = %err.file, "held file refused by current pins");
+                return Err(err);
+            }
             continue;
         }
         let file = open_verified(&path, &pins).inspect_err(|err| {
@@ -198,13 +211,13 @@ fn feed_pins(engine: Engine, exe: &Path, keys: &[PublicKey]) -> Vec<(String, [u8
     let Some(version) = version.filter(|v| policy::engine_allowed(id, *v)) else {
         return Vec::new();
     };
-    let (Ok(bytes), Ok(sig)) = (
-        std::fs::read(dir.join(FEED_FILE)),
-        std::fs::read_to_string(dir.join(SIG_FILE)),
-    ) else {
+    let Ok((bytes, sig)) = read_local(dir) else {
         return Vec::new();
     };
-    let feed = match verify(&bytes, &sig, keys) {
+    let Ok(sig) = std::str::from_utf8(&sig) else {
+        return Vec::new();
+    };
+    let feed = match verify(&bytes, sig, keys) {
         Ok(feed) => feed,
         Err(err) => {
             tracing::warn!(%err, engine = id, "feed next to a downloaded engine refused");
@@ -251,15 +264,8 @@ fn pin(name: &str) -> Option<[u8; 32]> {
 
 /// Opens `path` sharing only reads (no writer, no rename or delete while it is open) and checks
 /// the SHA-256 of that very handle against `pins` (any of them; none = refused).
-fn open_verified(path: &Path, pins: &[[u8; 32]]) -> Result<File, NotPinned> {
-    let refused = |missing| NotPinned {
-        file: path
-            .file_name()
-            .unwrap_or(path.as_os_str())
-            .to_string_lossy()
-            .into_owned(),
-        missing,
-    };
+fn open_verified(path: &Path, pins: &[[u8; 32]]) -> Result<Verified, NotPinned> {
+    let refused = |missing| refused_path(path, missing);
     let not_pinned = || refused(false);
     if pins.is_empty() {
         return Err(not_pinned());
@@ -271,11 +277,25 @@ fn open_verified(path: &Path, pins: &[[u8; 32]]) -> Result<File, NotPinned> {
         .map_err(|err| refused(err.kind() == io::ErrorKind::NotFound))?;
     #[cfg(test)]
     HASHED.lock().push(path.to_owned());
-    let sha = sha256_of(&mut file).map_err(|_| not_pinned())?;
-    if pins.contains(&sha) {
-        Ok(file)
+    let digest = sha256_of(&mut file).map_err(|_| not_pinned())?;
+    if pins.contains(&digest) {
+        Ok(Verified {
+            _handle: file,
+            digest,
+        })
     } else {
         Err(not_pinned())
+    }
+}
+
+fn refused_path(path: &Path, missing: bool) -> NotPinned {
+    NotPinned {
+        file: path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned(),
+        missing,
     }
 }
 

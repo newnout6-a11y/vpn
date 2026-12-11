@@ -338,7 +338,9 @@ store's current files and its own folder: the first connect then finds them hash
 start that meets the warm-up waits for it: one hashing pass at a time). Unelevated nothing is
 checked; a refusal is logged and not remembered (the start checks again). Then each held engine
 runs `first_run` (the service); the app runs `first_run` for its own engines ~10 s after its
-start unless a session is up.
+start unless a session is up. On reuse, the digest held with the open handle must still match
+a currently accepted pin. The local feed and detached signature have the same byte ceilings as
+network downloads. Neither an invalid feed nor an invalid signature can supply additional pins.
 
 ## `clash_api` — controller of one sing-box run
 

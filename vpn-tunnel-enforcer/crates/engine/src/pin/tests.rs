@@ -355,3 +355,21 @@ async fn first_run_answers_for_the_bundled_engines() {
         assert!(first_run(Engine::Xray, &xray).await);
     }
 }
+
+#[test]
+fn held_digest_must_still_match_current_pins() {
+    let dir = TempDir::new("pin-current");
+    let path = dir.path().join("local.bin");
+    std::fs::write(&path, b"synthetic release").unwrap();
+    let digest: [u8; 32] = Sha256::digest(b"synthetic release").into();
+    let verify_path = |pins| hold(vec![(path.clone(), pins)]);
+    verify_path(vec![digest]).unwrap();
+    let changed = verify_path(vec![[0; 32]]);
+    let missing = verify_path(Vec::new());
+    let original = verify_path(vec![[1; 32], digest]);
+    HELD.lock().retain(|(held, _)| *held != path);
+    assert!(changed.is_err());
+    assert!(missing.is_err());
+    assert!(original.is_ok());
+    assert_eq!(HASHED.lock().iter().filter(|p| **p == path).count(), 1);
+}
