@@ -866,3 +866,10 @@ fn fixtures_open_at_every_supported_version() {
     let doc = LegacyDoc::from_value("settings", null_settings.clone()).unwrap();
     assert_eq!(doc.open(None).value, null_settings);
 }
+
+#[test]
+fn a_non_file_store_is_not_evidence_of_an_empty_install() {
+    let tmp = TempDir::new("non-file");
+    std::fs::create_dir(tmp.path().join("i18n.json")).unwrap();
+    assert!(LegacyDir::at(tmp.path()).stores_present().is_err());
+}

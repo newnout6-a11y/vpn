@@ -87,6 +87,13 @@ impl<T: Document> Store<T> {
     /// first change. Never fails: problems become a read-only [`Mode`] or a [`Store::notice`].
     /// Temp files left next to the document by a write that crashed before its rename are removed.
     pub fn open(root: &Path) -> Self {
+        Self::open_with_initial(root, T::default)
+    }
+
+    /// Like open, but seed an absent document in memory without claiming its path.
+    /// Existing, unreadable and future documents keep the normal load policy. The first
+    /// actual user edit persists the seed and the edit together, as one document.
+    pub fn open_with_initial(root: &Path, missing: impl FnOnce() -> T) -> Self {
         let path = T::FILE
             .split('/')
             .fold(root.to_path_buf(), |dir, part| dir.join(part));
@@ -94,7 +101,7 @@ impl<T: Document> Store<T> {
         if stale > 0 {
             tracing::info!(file = T::FILE, count = stale, "stale temp files removed");
         }
-        let (doc, mode, moved_aside) = load::<T>(&path);
+        let (doc, mode, moved_aside) = load::<T>(&path, missing);
         let notice = notice_of(T::FILE, mode, moved_aside.as_deref());
         let fresh = new_this_start(&path, notice.as_ref());
         let new_notice = notice.filter(|_| fresh);
@@ -106,6 +113,18 @@ impl<T: Document> Store<T> {
             new_notice,
             writer: Mutex::new(()),
             changes: watch::channel(0).0,
+        }
+    }
+
+    /// Import into an absent path, never replacing or quarantining an existing document.
+    /// Publication (not an earlier existence check) decides the winner. Call while holding
+    /// the app data lock and before opening the normal store for this document.
+    pub fn install_new(root: &Path, doc: &T) -> AppResult<bool> {
+        let bytes = encode(doc)?;
+        match publish_atomic(&root.join(T::FILE), &bytes, false) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(err) => Err(err.into()),
         }
     }
 
@@ -285,11 +304,11 @@ enum Decoded<T> {
     Corrupt(serde_json::Error),
 }
 
-fn load<T: Document>(path: &Path) -> (T, Mode, Option<PathBuf>) {
+fn load<T: Document>(path: &Path, missing: impl FnOnce() -> T) -> (T, Mode, Option<PathBuf>) {
     let bytes = match with_retry(|| std::fs::read(path)) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return (T::default(), Mode::Writable, None);
+            return (missing(), Mode::Writable, None);
         }
         Err(e) => {
             tracing::warn!(file = T::FILE, error = %e, "document unreadable; opened read-only");
@@ -396,17 +415,30 @@ fn encode<T: Document>(doc: &T) -> AppResult<Vec<u8>> {
 /// `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`. The rename is retried while another process holds
 /// the target; the temp file is removed on failure. Creates the parent directory if needed.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    publish_atomic(path, bytes, true)
+}
+
+fn publish_atomic(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "target has no file name");
     let dir = path.parent().ok_or_else(invalid)?;
     let name = path.file_name().ok_or_else(invalid)?.to_string_lossy();
     std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!("{name}.{:016x}.tmp", fastrand::u64(..)));
+    // A temp collision is not a destination conflict and the colliding file is not ours.
+    let (tmp, mut file) = (0..8)
+        .find_map(|_| {
+            let tmp = dir.join(format!("{name}.{:016x}.tmp", fastrand::u64(..)));
+            match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                Ok(file) => Some(Ok((tmp, file))),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => None,
+                Err(err) => Some(Err(err)),
+            }
+        })
+        .unwrap_or_else(|| Err(io::Error::other("could not reserve a temporary file")))?;
     let result = (|| {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        with_retry(|| move_file(&tmp, path, true))
+        with_retry(|| move_file(&tmp, path, replace))
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);

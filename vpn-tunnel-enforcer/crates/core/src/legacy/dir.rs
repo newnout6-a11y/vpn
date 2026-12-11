@@ -36,7 +36,12 @@ impl LegacyDir {
         for (name, _) in STORES {
             match std::fs::metadata(self.path.join(format!("{name}.json"))) {
                 Ok(meta) if meta.is_file() => present.push(*name),
-                Ok(_) => {}
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "legacy store is not a regular file",
+                    ));
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }

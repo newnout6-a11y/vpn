@@ -168,11 +168,19 @@ fn read_local_state(path: &Path) -> Result<Vec<u8>, KeyError> {
         std::io::ErrorKind::NotFound => KeyError::Missing,
         kind => KeyError::Io(kind),
     };
-    let len = std::fs::metadata(path).map_err(io)?.len();
-    if len > MAX_LOCAL_STATE_BYTES {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(io)?;
+    if file.metadata().map_err(io)?.len() > MAX_LOCAL_STATE_BYTES {
         return Err(KeyError::Malformed);
     }
-    std::fs::read(path).map_err(io)
+    let mut bytes = Vec::new();
+    file.take(MAX_LOCAL_STATE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io)?;
+    if bytes.len() as u64 > MAX_LOCAL_STATE_BYTES {
+        return Err(KeyError::Malformed);
+    }
+    Ok(bytes)
 }
 
 /// Opens a `v10` blob: `b"v10" ‖ nonce[12] ‖ ciphertext ‖ tag[16]`, AES-256-GCM without AAD, UTF-8.

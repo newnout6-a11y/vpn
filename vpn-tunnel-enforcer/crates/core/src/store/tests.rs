@@ -422,3 +422,71 @@ fn locale_fragment_holds_the_package_keys() {
     let used: std::collections::BTreeSet<String> = used.map(String::from).into();
     assert_eq!(crate::test_support::package_keys("core-store"), used);
 }
+
+#[test]
+fn a_deferred_seed_does_not_shadow_import_or_an_existing_document() {
+    let tmp = TempDir::new("deferred");
+    let store = Store::<Doc>::open_with_initial(tmp.path(), || Doc {
+        count: 7,
+        ..Doc::default()
+    });
+    store.update(|d| d.count = 7).unwrap();
+    assert!(!store.path().exists());
+    drop(store);
+    assert!(
+        Store::install_new(
+            tmp.path(),
+            &Doc {
+                count: 8,
+                ..Doc::default()
+            }
+        )
+        .unwrap()
+    );
+    let store = Store::<Doc>::open_with_initial(tmp.path(), || panic!("not missing"));
+    assert_eq!(store.read(|d| d.count), 8);
+    let bytes = std::fs::read(store.path()).unwrap();
+    assert!(!Store::install_new(tmp.path(), &Doc::default()).unwrap());
+    assert_eq!(std::fs::read(store.path()).unwrap(), bytes);
+}
+
+#[test]
+fn import_collision_never_displaces_or_quarantines_an_existing_document() {
+    for old in ["broken", r#"{"schemaVersion":12,"count":49}"#] {
+        let tmp = TempDir::new("existing");
+        let target = put(tmp.path(), Doc::FILE, old);
+        assert!(!Store::install_new(tmp.path(), &Doc::default()).unwrap());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), old);
+        assert_eq!(files_in(target.parent().unwrap()), ["doc.json"]);
+    }
+}
+
+#[test]
+fn exactly_one_racing_new_document_is_published() {
+    let tmp = TempDir::new("publish-once");
+    let barrier = std::sync::Barrier::new(4);
+    let root = tmp.path();
+    let winner = std::thread::scope(|scope| {
+        let threads: Vec<_> = (1..=4)
+            .map(|count| {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let doc = Doc {
+                        count,
+                        ..Doc::default()
+                    };
+                    barrier.wait();
+                    Store::install_new(root, &doc).unwrap().then_some(count)
+                })
+            })
+            .collect();
+        let winners: Vec<_> = threads
+            .into_iter()
+            .filter_map(|t| t.join().unwrap())
+            .collect();
+        assert_eq!(winners.len(), 1);
+        winners[0]
+    });
+    assert_eq!(Store::<Doc>::open(root).snapshot().count, winner);
+    assert_eq!(files_in(&root.join("nested")), ["doc.json"]);
+}
