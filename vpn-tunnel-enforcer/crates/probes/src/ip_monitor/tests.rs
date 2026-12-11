@@ -367,6 +367,11 @@ async fn suspend_silences_reads_until_every_guard_drops() {
     assert!(rx.has_changed().unwrap());
     let e = rx.borrow_and_update().clone();
     assert_eq!((e.baseline, e.verdict), (None, IpVerdict::NotChecked));
+    assert!(!e.fresh);
+    assert!(
+        !m.readopt(1, ip("198.51.100.1")),
+        "old proof was invalidated"
+    );
     drop(outer);
     assert!(!m.is_suspended());
     m.inner.tick(1).await;
@@ -476,4 +481,58 @@ async fn an_exit_never_adopted_is_taken_from_the_servers_proof() {
     assert!(m.readopt(5, proven));
     assert_eq!(m.evidence().verdict, IpVerdict::Passed);
     m.stop();
+}
+
+/// The exit may finish before the concurrent home-IP read. Its admission must
+/// still be valid when the slower half finishes, including a failed exit read.
+#[tokio::test(start_paused = true)]
+async fn exit_completed_before_session_change_is_never_adopted() {
+    for answer in [Some("198.51.100.1"), None] {
+        for action in ["restart", "invalidate", "stop", "cancel"] {
+            let script = Script::new(&[answer]);
+            let m = monitor(&script);
+            m.start(1, TUN, DEFAULT_INTERVAL);
+            let cancel = CancellationToken::new();
+            let home = async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert_eq!(script.calls(), 1);
+                assert_eq!(script.in_flight.load(Ordering::SeqCst), 0);
+                match action {
+                    "restart" => m.start(2, TUN, DEFAULT_INTERVAL),
+                    "invalidate" => m.invalidate_baseline(),
+                    "stop" => m.stop(),
+                    _ => cancel.cancel(),
+                }
+            };
+            let result = m.adopt_baseline_after(1, None, home, &cancel).await;
+            let expected = if action == "cancel" {
+                AdoptError::Cancelled
+            } else {
+                AdoptError::Stale
+            };
+            assert_eq!(result, Err(expected), "{action} {answer:?}");
+            let e = m.evidence();
+            assert_eq!((e.last, e.baseline, e.fresh), (None, None, false));
+            assert_eq!(e.verdict, IpVerdict::NotChecked);
+            assert!(m.last_alive().is_none());
+            m.stop();
+        }
+    }
+}
+
+/// A watchdog for a new session cannot inherit the previous session's proof.
+#[tokio::test]
+async fn tunnel_liveness_belongs_to_one_connection() {
+    let script = Script::new(&[Some("198.51.100.1"), Some("198.51.100.2")]);
+    let m = monitor(&script);
+    let cancel = CancellationToken::new();
+    m.start(1, TUN, DEFAULT_INTERVAL);
+    m.adopt_baseline(1, None, &cancel).await.unwrap();
+    assert!(m.last_alive().is_some());
+    m.start(2, TUN, DEFAULT_INTERVAL);
+    assert!(m.last_alive().is_none());
+    m.adopt_baseline(2, None, &cancel).await.unwrap();
+    assert!(m.last_alive().is_some());
+    m.stop();
+    assert!(m.last_alive().is_none());
 }

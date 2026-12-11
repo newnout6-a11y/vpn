@@ -41,6 +41,15 @@ impl State {
         self.epoch += 1;
     }
 
+    fn current(&self, conn: ConnId, epoch: u64) -> bool {
+        self.epoch == epoch && self.session.as_ref().is_some_and(|s| s.conn == conn)
+    }
+
+    fn unknown(&mut self) {
+        self.evidence.fresh = false;
+        self.evidence.verdict = IpVerdict::NotChecked;
+    }
+
     fn family(&self) -> Family {
         self.evidence.baseline.map_or(Family::V4, Family::of)
     }
@@ -57,16 +66,21 @@ pub(super) struct Inner {
 
 /// Outcome of one read attempt as seen by the monitor.
 enum Read {
-    Sampled(IpSample),
-    Failed,
+    Finished {
+        epoch: u64,
+        sample: Option<IpSample>,
+    },
     Stale,
     Cancelled,
 }
 
 impl Inner {
-    /// Publishes the evidence when it changed for subscribers.
-    fn publish(&self, evidence: &IpEvidence) {
+    /// Publish the latest evidence, not a snapshot taken before a concurrent
+    /// start/stop. Never hold the state lock while waiting for watch readers.
+    fn publish(&self) {
         self.tx.send_if_modified(|current| {
+            let state = self.state.lock();
+            let evidence = &state.evidence;
             if current.same_view(evidence) {
                 false
             } else {
@@ -95,42 +109,35 @@ impl Inner {
             _ = reads.cancelled() => return Read::Stale,
             sample = self.sampler.sample(&route, family, &reads) => sample,
         };
-        let state = self.state.lock();
-        let current =
-            state.epoch == epoch && state.session.as_ref().is_some_and(|s| s.conn == conn);
-        match (current, sample) {
-            (false, _) => Read::Stale,
-            (true, Some(sample)) => Read::Sampled(sample),
-            (true, None) => Read::Failed,
-        }
+        Read::Finished { epoch, sample }
     }
 
-    /// Records a sample read over the session's route and recomputes the verdict.
-    fn observe(&self, sample: IpSample) -> IpEvidence {
+    /// Check the epoch in the same critical section that records the outcome.
+    /// A failed read can go stale too: do not clear a newer session's proof.
+    fn observe(&self, conn: ConnId, read: Read) -> IpEvidence {
         let mut state = self.state.lock();
-        let via_tun = state.session.as_ref().is_some_and(|s| s.route.is_tun());
-        let e = &mut state.evidence;
-        e.last = Some(sample);
-        e.fresh = true;
-        e.verdict = verdict(sample.ip, e.baseline, e.real_ip);
-        // Liveness only from a proven tunnel path showing the adopted exit (B-IP-4).
-        if via_tun && e.verdict == IpVerdict::Passed {
-            state.last_alive = Some(Instant::now());
+        let Read::Finished { epoch, sample } = read else {
+            return state.evidence.clone();
+        };
+        if !state.current(conn, epoch) || state.suspended > 0 {
+            return state.evidence.clone();
+        }
+        if let Some(sample) = sample {
+            let via_tun = state.session.as_ref().is_some_and(|s| s.route.is_tun());
+            let e = &mut state.evidence;
+            e.last = Some(sample);
+            e.fresh = true;
+            e.verdict = verdict(sample.ip, e.baseline, e.real_ip);
+            // Liveness only from a proven tunnel path showing the adopted exit (B-IP-4).
+            if via_tun && e.verdict == IpVerdict::Passed {
+                state.last_alive = Some(Instant::now());
+            }
+        } else {
+            state.unknown();
         }
         let snapshot = state.evidence.clone();
         drop(state);
-        self.publish(&snapshot);
-        snapshot
-    }
-
-    /// The attempt failed: the verdict is unknown again, the old sample stays but is stale.
-    fn unknown(&self) -> IpEvidence {
-        let mut state = self.state.lock();
-        state.evidence.fresh = false;
-        state.evidence.verdict = IpVerdict::NotChecked;
-        let snapshot = state.evidence.clone();
-        drop(state);
-        self.publish(&snapshot);
+        self.publish();
         snapshot
     }
 
@@ -138,13 +145,13 @@ impl Inner {
         self.state.lock().evidence.clone()
     }
 
-    /// One background read: skipped while suspended, family pinned to the baseline (B-IP-3).
     /// Whether the periodic read task is armed (tests).
     #[cfg(test)]
     pub(super) fn timer_armed(&self) -> bool {
         self.state.lock().timer.is_some()
     }
 
+    /// One background read: skipped while suspended, family pinned to the baseline (B-IP-3).
     pub(super) async fn tick(&self, conn: ConnId) {
         let (family, reads) = {
             let state = self.state.lock();
@@ -153,15 +160,8 @@ impl Inner {
             }
             (state.family(), state.reads.clone())
         };
-        match self.read(conn, family, &reads).await {
-            Read::Sampled(sample) => {
-                self.observe(sample);
-            }
-            Read::Failed => {
-                self.unknown();
-            }
-            Read::Stale | Read::Cancelled => {}
-        }
+        let read = self.read(conn, family, &reads).await;
+        self.observe(conn, read);
     }
 }
 
@@ -199,7 +199,7 @@ impl IpMonitor {
     /// the tunnel adopts a new one with [`IpMonitor::adopt_baseline`]. Runtime.
     pub fn start(&self, conn: ConnId, route: IpRoute, every: Duration) {
         let token = CancellationToken::new();
-        let snapshot = {
+        {
             let mut state = self.inner.state.lock();
             if let Some(old) = state.timer.replace(token.clone()) {
                 old.cancel();
@@ -207,12 +207,11 @@ impl IpMonitor {
             state.abort_reads();
             state.session = Some(Session { conn, route });
             state.evidence.baseline = None;
-            state.evidence.fresh = false;
-            state.evidence.verdict = IpVerdict::NotChecked;
-            state.evidence.clone()
-        };
+            state.last_alive = None;
+            state.unknown();
+        }
         self.set_interval(every);
-        self.inner.publish(&snapshot);
+        self.inner.publish();
         tokio::spawn(timer(
             Arc::downgrade(&self.inner),
             conn,
@@ -224,7 +223,7 @@ impl IpMonitor {
     /// Stops the background reads, aborts reads in flight and drops the baseline. The home IP
     /// and the last sample stay (the sample is marked stale).
     pub fn stop(&self) {
-        let snapshot = {
+        {
             let mut state = self.inner.state.lock();
             if let Some(timer) = state.timer.take() {
                 timer.cancel();
@@ -232,11 +231,10 @@ impl IpMonitor {
             state.abort_reads();
             state.session = None;
             state.evidence.baseline = None;
-            state.evidence.fresh = false;
-            state.evidence.verdict = IpVerdict::NotChecked;
-            state.evidence.clone()
-        };
-        self.inner.publish(&snapshot);
+            state.last_alive = None;
+            state.unknown();
+        }
+        self.inner.publish();
     }
 
     /// Changes the background period (clamped to 5–300 s). Returns true when the timer was
@@ -261,11 +259,8 @@ impl IpMonitor {
             }
             (state.family(), state.reads.clone())
         };
-        match self.inner.read(conn, family, &reads).await {
-            Read::Sampled(sample) => self.inner.observe(sample),
-            Read::Failed => self.inner.unknown(),
-            Read::Stale | Read::Cancelled => self.inner.snapshot(),
-        }
+        let read = self.inner.read(conn, family, &reads).await;
+        self.inner.observe(conn, read)
     }
 
     /// Adopts a fresh sample of connection `conn` as its VPN exit. Serialised with other
@@ -299,18 +294,40 @@ impl IpMonitor {
             guard = self.inner.adopt.lock() => guard,
         };
         let family = expected.map_or(Family::V4, Family::of);
-        let ((), read) = tokio::join!(home, self.inner.read(conn, family, cancel));
-        let sample = match read {
-            Read::Sampled(sample) => sample,
-            Read::Failed => {
-                self.inner.unknown();
-                return Err(AdoptError::NoSample);
+        // The exit may finish while the home read is still pending. Stop both
+        // halves together when this session ends, then recheck at commit.
+        let reads = {
+            let state = self.inner.state.lock();
+            if state.session.as_ref().is_none_or(|s| s.conn != conn) {
+                return Err(AdoptError::Stale);
             }
+            state.reads.clone()
+        };
+        let ((), read) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(AdoptError::Cancelled),
+            _ = reads.cancelled() => return Err(AdoptError::Stale),
+            pair = async { tokio::join!(home, self.inner.read(conn, family, cancel)) } => pair,
+        };
+        let (epoch, sample) = match read {
+            Read::Finished { epoch, sample } => (epoch, sample),
             Read::Stale => return Err(AdoptError::Stale),
             Read::Cancelled => return Err(AdoptError::Cancelled),
         };
-        let (result, snapshot) = {
+        let result = {
             let mut state = self.inner.state.lock();
+            if cancel.is_cancelled() {
+                return Err(AdoptError::Cancelled);
+            }
+            if reads.is_cancelled() || !state.current(conn, epoch) {
+                return Err(AdoptError::Stale);
+            }
+            let Some(sample) = sample else {
+                state.unknown();
+                drop(state);
+                self.inner.publish();
+                return Err(AdoptError::NoSample);
+            };
             let via_tun = state.session.as_ref().is_some_and(|s| s.route.is_tun());
             let e = &mut state.evidence;
             e.last = Some(sample);
@@ -329,32 +346,31 @@ impl IpMonitor {
             if result.is_ok() && via_tun {
                 state.last_alive = Some(Instant::now());
             }
-            (result, state.evidence.clone())
+            result
         };
-        self.inner.publish(&snapshot);
+        self.inner.publish();
         result
     }
 
     /// Records the user's public IP measured before the tunnel came up (tunnel lifecycle).
     pub fn set_real_ip(&self, ip: Option<IpAddr>) {
-        let snapshot = {
+        {
             let mut state = self.inner.state.lock();
             state.evidence.real_ip = ip;
-            state.evidence.clone()
-        };
-        self.inner.publish(&snapshot);
+        }
+        self.inner.publish();
     }
 
     /// Forgets the baseline (the exit is about to change) and aborts reads in flight.
     pub fn invalidate_baseline(&self) {
-        let snapshot = {
+        {
             let mut state = self.inner.state.lock();
             state.abort_reads();
             state.evidence.baseline = None;
-            state.evidence.verdict = IpVerdict::NotChecked;
-            state.evidence.clone()
-        };
-        self.inner.publish(&snapshot);
+            state.last_alive = None;
+            state.unknown();
+        }
+        self.inner.publish();
     }
 
     /// A changed exit of connection `conn` that the run's own proof through its server saw
@@ -365,7 +381,7 @@ impl IpMonitor {
         let Ok(_serial) = self.inner.adopt.try_lock() else {
             return false;
         };
-        let snapshot = {
+        {
             let mut state = self.inner.state.lock();
             let session = state.session.as_ref().filter(|s| s.conn == conn);
             let (current, via_tun) = (session.is_some(), session.is_some_and(|s| s.route.is_tun()));
@@ -384,9 +400,8 @@ impl IpMonitor {
             if via_tun {
                 state.last_alive = Some(Instant::now());
             }
-            state.evidence.clone()
-        };
-        self.inner.publish(&snapshot);
+        }
+        self.inner.publish();
         true
     }
 
