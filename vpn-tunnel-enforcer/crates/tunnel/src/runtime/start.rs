@@ -607,10 +607,14 @@ impl Actor {
             let step = Instant::now();
             let held =
                 (!user.0.is_finished()).then(|| steps::begin(&self.status, StepKind::Routing));
-            let user = (&mut user.0)
-                .await
-                .map_err(AppError::internal)
-                .and_then(|u| u);
+            // Stop need not wait for a pending routing snapshot. Dropping
+            // Snapshot aborts the task; normal compensation still owns
+            // the capture and any children that already started.
+            let user = tokio::select! {
+                biased;
+                () = op.cancelled() => Err(AppError::cancelled()),
+                result = &mut user.0 => result.map_err(AppError::internal).and_then(|u| u),
+            };
             if let Some(mark) = held {
                 steps::end(&self.status, mark, &user, None);
             }

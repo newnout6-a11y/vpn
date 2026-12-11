@@ -185,6 +185,51 @@ async fn stop_cancels_a_start_and_waits_for_its_compensation() {
     assert!(!h.status().borrow().running);
 }
 
+/// A stop while the routing inputs are pending must not leave the capture
+/// waiting on a slow ruleset read or let it publish a late snapshot.
+#[tokio::test(start_paused = true)]
+async fn stop_interrupts_pending_routing_inputs() {
+    let w = World::new();
+    w.inputs_ms.store(30_000, Ordering::SeqCst);
+    let h = spawn(&w);
+    let mut status = h.status();
+    let starting = {
+        let h = h.clone();
+        tokio::spawn(async move { h.start(local_req(), CancellationToken::new()).await })
+    };
+    let routing = status.wait_for(|s| {
+        s.steps
+            .as_ref()
+            .and_then(|op| op.current())
+            .is_some_and(|step| step.kind == crate::api::StepKind::Routing)
+    });
+    drop(
+        tokio::time::timeout(Duration::from_secs(1), routing)
+            .await
+            .expect("routing wait began")
+            .expect("runtime still up"),
+    );
+    assert_eq!(w.count("begin:1"), 1);
+    let stopped = tokio::time::timeout(Duration::from_secs(1), h.stop(StopOptions::default()))
+        .await
+        .expect("stop must not wait for the pending snapshot");
+    assert!(stopped.confirms_cleanup());
+    assert_eq!(
+        starting.await.unwrap().unwrap_err().kind(),
+        ErrorKind::Cancelled
+    );
+    assert_eq!(w.count("release"), 1);
+    assert!(!h.status().borrow().running);
+    tokio::time::sleep(Duration::from_secs(35)).await;
+    assert_eq!(w.count("inputs-done"), 0, "{:?}", w.log());
+    assert!(w.configs.lock().is_empty(), "no engine was started");
+    w.inputs_ms.store(0, Ordering::SeqCst);
+    h.start(local_req(), CancellationToken::new())
+        .await
+        .expect("retry");
+    assert!(h.stop(StopOptions::default()).await.confirms_cleanup());
+}
+
 /// A stop requested after a start was requested cancels it even before admission.
 #[tokio::test]
 async fn caller_cancel_before_admission_has_no_effect() {
