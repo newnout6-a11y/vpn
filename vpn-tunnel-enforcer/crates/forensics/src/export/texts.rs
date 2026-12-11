@@ -12,6 +12,7 @@ pub(super) fn readme(created: &str) -> String {
   diagnostics-manifest.json         - версия приложения, состав архива и политика редактирования секретов
   settings.json                     - текущие настройки приложения, секреты скрыты
   app-log.json                      - последние записи журналов приложения и движков
+  events*.jsonl, service-log.txt    - события приложения и строки службы, если доступны
   system-info.json                  - версия Windows, память, CPU, версии движков
   system-diagnostics.json           - маршруты, proxy, DNS, firewall и итог проверок
   runtime-*.json, runtime-*.log     - конфигурация и журналы sing-box / Xray, секреты скрыты
@@ -26,7 +27,7 @@ pub(super) fn readme(created: &str) -> String {
   reset → drop разбираются как раньше, сами адреса в архив не попадают.
   Подробности - в traffic-forensics/REDACTION.txt.
 
-  Raw-захваты пакетов (*.etl, *.pcapng, pktmon-trace.txt) в архив НЕ включены:
+  Raw-захваты пакетов (*.etl, *.pcap, *.pcapng, *.cap, pktmon-trace.txt) в архив НЕ включены:
   они содержат payload целиком. Путь к ним локально есть в логе приложения -
   если поддержка попросит именно их, их нужно приложить осознанно.
 
@@ -62,7 +63,7 @@ pub(super) fn redaction(domains: usize) -> String {
 Сохранены как есть: loopback (127.0.0.0/8, ::1), частные, CGNAT и link-local адреса
 и адреса собственного TUN-интерфейса - без них не читается вывод про tunPathConfirmed.
 
-НЕ включены в архив вообще: raw-захваты пакетов (*.etl, *.pcapng,
+НЕ включены в архив вообще: raw-захваты пакетов (*.etl, *.pcap, *.pcapng, *.cap,
 pktmon-trace.txt). Они содержат payload целиком и не поддаются редактированию.
 Локальный путь к ним есть в логе приложения.
 
@@ -90,7 +91,7 @@ pub(super) fn policy(forensics_included: bool) -> Value {
         "snapshots": "snapshot, diagnostics and recovery JSON: secret-named keys and \
                       secret-shaped values are redacted; addresses are kept",
         "trafficForensics": forensics,
-        "rawPacketCaptures": "excluded entirely (*.etl, *.pcapng, pktmon-trace.txt): payloads \
+        "rawPacketCaptures": "excluded entirely (*.etl, *.pcap, *.pcapng, *.cap, pktmon-trace.txt): payloads \
                               cannot be redacted",
         "notRedacted": "hostname, OS build, adapter names and aliases, private addresses and \
                         route structure are kept: network diagnosis is not possible without them",

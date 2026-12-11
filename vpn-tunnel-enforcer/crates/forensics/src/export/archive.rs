@@ -3,7 +3,7 @@
 //! error, cancellation or drop removes the partial file; the previous destination stays.
 use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,8 +17,11 @@ use zip::write::SimpleFileOptions;
 use super::redaction::{Policy, Redactor};
 use super::{ExportProgress, ExportStage, NoticeSink, cleanup_notice};
 
-/// JSON files larger than this are redacted line by line as text instead of parsed.
+/// Do not downgrade an oversized structured document to free-text redaction.
 const JSON_PARSE_MAX: u64 = 16 * 1024 * 1024;
+/// Larger text records cannot be redacted piecemeal. Exclude the whole file
+/// before starting its archive entry rather than leaking an unredacted suffix.
+const LINE_MAX: u64 = 1024 * 1024;
 /// Target for each synchronous text-redaction pass. A credential continued on the
 /// next line stays in the same pass, even across a batch boundary.
 const LOG_BATCH: usize = 4096;
@@ -244,32 +247,44 @@ impl Archive {
     /// of it enters the archive. Returns whether it was included.
     pub(super) fn file(&mut self, name: &str, path: &Path, policy: Policy) -> AppResult<bool> {
         self.check()?;
-        match is_text(path, &self.cancel) {
-            Ok(true) => {}
-            Ok(false) => {
-                self.exclude(name, "not-utf8")?;
-                return Ok(false);
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(AppError::cancelled()),
+        let mut file = match vpnte_core::paths::open_plain_input(path) {
+            Ok(f) => f,
             Err(_) => {
                 self.exclude(name, "unreadable")?;
                 return Ok(false);
             }
-        }
+        };
+        // A log may keep growing or rotate between inspection and export. Use
+        // the exact same handle, and only the prefix present when we opened it.
+        let size = file.metadata()?.len();
         let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".json")
-            && std::fs::metadata(path).is_ok_and(|m| m.len() <= JSON_PARSE_MAX)
-        {
+        if lower.ends_with(".json") {
+            if size > JSON_PARSE_MAX {
+                self.exclude(name, "json-too-large")?;
+                return Ok(false);
+            }
             let mut bytes = Vec::new();
-            File::open(path)?.read_to_end(&mut bytes)?;
-            let body = crate::strip_bom(&bytes);
-            if let Ok(v) = serde_json::from_slice::<Value>(body) {
+            (&mut file).take(size).read_to_end(&mut bytes)?;
+            self.check()?;
+            if let Ok(v) = serde_json::from_slice::<Value>(crate::strip_bom(&bytes)) {
                 self.json(name, v, policy)?;
                 return Ok(true);
             }
+            // Preserve the damaged-text diagnostics contract for malformed JSON.
+            file.rewind()?;
         }
+        let exclusion = match inspect(&mut file, size, &self.cancel) {
+            Ok(reason) => reason,
+            Err(_) if self.cancel.is_cancelled() => return Err(AppError::cancelled()),
+            Err(_) => Some("unreadable"),
+        };
+        if let Some(reason) = exclusion {
+            self.exclude(name, reason)?;
+            return Ok(false);
+        }
+        file.rewind()?;
         let json_lines = lower.ends_with(".ndjson") || lower.ends_with(".jsonl");
-        self.lines(name, path, json_lines, policy)?;
+        self.lines(name, file.take(size), json_lines, policy)?;
         Ok(true)
     }
 
@@ -277,18 +292,22 @@ impl Archive {
     fn lines(
         &mut self,
         name: &str,
-        path: &Path,
+        input: impl Read,
         json_lines: bool,
         policy: Policy,
     ) -> AppResult<()> {
-        let mut reader = BufReader::new(File::open(path)?);
+        let mut reader = BufReader::new(input);
         self.start(name)?;
         let mut buf = Vec::new();
         let mut n = 0u64;
         loop {
-            buf.clear();
-            if reader.read_until(b'\n', &mut buf)? == 0 {
+            if !read_record(&mut reader, &mut buf)? {
                 break;
+            }
+            // A writer changed an already inspected record in place. Drop the
+            // entire partial archive instead of publishing unchecked content.
+            if unacceptable(&buf).is_some() {
+                return Err(io::Error::other("diagnostic input changed during export").into());
             }
             n += 1;
             self.check()?;
@@ -325,25 +344,39 @@ impl Archive {
     }
 }
 
-/// Whether a file is UTF-8 text. A torn multi-byte character at the very end of a file that is
-/// still being written does not count against it. `Interrupted` = cancelled.
-fn is_text(path: &Path, cancel: &CancellationToken) -> io::Result<bool> {
-    let mut reader = BufReader::new(File::open(path)?);
+fn read_record(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> io::Result<bool> {
+    buf.clear();
+    Ok(reader.take(LINE_MAX + 1).read_until(b'\n', buf)? != 0)
+}
+
+/// A writer can legitimately leave one partial UTF-8 character at the end.
+fn unacceptable(buf: &[u8]) -> Option<&'static str> {
+    if buf.len() as u64 > LINE_MAX {
+        return Some("line-too-long");
+    }
+    match std::str::from_utf8(buf) {
+        Ok(_) => None,
+        Err(e) if e.error_len().is_none() && !buf.ends_with(b"\n") => None,
+        Err(_) => Some("not-utf8"),
+    }
+}
+
+fn inspect(
+    file: &mut File,
+    size: u64,
+    cancel: &CancellationToken,
+) -> io::Result<Option<&'static str>> {
+    let mut reader = BufReader::new(file.take(size));
     let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        if reader.read_until(b'\n', &mut buf)? == 0 {
-            return Ok(true);
-        }
+    while read_record(&mut reader, &mut buf)? {
         if cancel.is_cancelled() {
-            return Err(io::Error::from(io::ErrorKind::Interrupted));
+            return Err(io::ErrorKind::Interrupted.into());
         }
-        match std::str::from_utf8(&buf) {
-            Ok(_) => {}
-            Err(e) if e.error_len().is_none() && !buf.ends_with(b"\n") => {}
-            Err(_) => return Ok(false),
+        if let Some(reason) = unacceptable(&buf) {
+            return Ok(Some(reason));
         }
     }
+    Ok(None)
 }
 
 /// Text in logs is normally already scrubbed per record. Keep the extra pass over

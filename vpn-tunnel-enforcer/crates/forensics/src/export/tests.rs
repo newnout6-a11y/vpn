@@ -283,6 +283,11 @@ fn snapshot_selection() {
             )
         })
         .collect();
+    let mut future = old.clone();
+    future.push(("future-app-start.json".into(), Some(i64::MAX)));
+    future.push(("future.json".into(), Some(now + 1)));
+    assert_eq!(select_snapshots(&future, now), select_snapshots(&old, now));
+    assert!(select_snapshots(&future, i64::MIN).is_empty());
     let picked = select_snapshots(&old, now);
     assert_eq!(picked.len(), 12);
     assert_eq!(picked.first().unwrap(), "s08.json");
@@ -543,6 +548,48 @@ mod archive {
         assert!(listed.iter().any(|e| e == "README.txt"));
         assert!(listed.iter().all(|e| e != "diagnostics-manifest.json"));
         assert!(entry(&entries, "README.txt").starts_with("Диагностика VPN Tunnel Enforcer"));
+    }
+
+    #[test]
+    fn oversized_artifacts_and_raw_packet_files_are_listed_not_copied() {
+        let root = forensic_root("exp-large");
+        let dir = root.path().join("sessions").join(ID);
+        for raw in ["trace.PCAP", "capture.cap.tmp", "pktmon-trace.txt.tmp"] {
+            std::fs::write(dir.join(raw), b"DO-NOT-INCLUDE").unwrap();
+        }
+        let mut line = b"DO-NOT-INCLUDE".to_vec();
+        line.resize(1024 * 1024 + 1, b'X');
+        std::fs::write(dir.join("large.txt"), line).unwrap();
+        std::fs::File::create(dir.join("large.json"))
+            .unwrap()
+            .set_len(16 * 1024 * 1024 + 1)
+            .unwrap();
+        let dest = root.path().join("diag.zip");
+        let inputs = ExportInputs {
+            capture: Some(capture_at(root.path())),
+            ..Default::default()
+        };
+        let result = build_into(&dest, inputs).unwrap();
+        let entries = read_zip(&dest);
+        for item in [
+            "trace.PCAP",
+            "capture.cap.tmp",
+            "pktmon-trace.txt.tmp",
+            "large.json",
+            "large.txt",
+        ] {
+            assert!(
+                result.excluded.iter().any(|name| name.ends_with(item)),
+                "{item}"
+            );
+            assert!(
+                entries
+                    .iter()
+                    .all(|(name, body)| !name.ends_with(item) && !body.contains("DO-NOT-INCLUDE"))
+            );
+        }
+        assert!(entries.iter().any(|(_, v)| v.contains("line-too-long")));
+        assert!(entries.iter().any(|(_, v)| v.contains("json-too-large")));
     }
 
     /// AT-01-002, failing reader: nothing of an untrusted document is exported, only its status.

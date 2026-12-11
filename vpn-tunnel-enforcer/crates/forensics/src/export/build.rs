@@ -279,6 +279,7 @@ pub(super) fn select_snapshots(files: &[(String, Option<UnixMs>)], now: UnixMs) 
     let mut timed: Vec<(UnixMs, &str)> = files
         .iter()
         .map(|(name, mtime)| (snapshot_time(name).or(*mtime).unwrap_or(0), name.as_str()))
+        .filter(|(t, _)| *t <= now)
         .collect();
     timed.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(a.1)));
     let app_start = timed
@@ -289,7 +290,7 @@ pub(super) fn select_snapshots(files: &[(String, Option<UnixMs>)], now: UnixMs) 
         .unwrap_or(0);
     let mut picked: Vec<&(UnixMs, &str)> = timed
         .iter()
-        .filter(|(t, _)| *t > 0 && now - t <= SNAPSHOT_WINDOW_MS && *t >= app_start)
+        .filter(|(t, _)| *t > 0 && *t >= now.saturating_sub(SNAPSHOT_WINDOW_MS) && *t >= app_start)
         .take(SNAPSHOT_MAX)
         .collect();
     if picked.is_empty() {
@@ -315,10 +316,11 @@ fn snapshot_time(name: &str) -> Option<UnixMs> {
 /// Raw packet captures are never exported: they hold whole payloads (TF:1240-1249).
 fn is_raw_capture(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    [".etl", ".etl.tmp", ".pcapng", ".pcapng.tmp"]
+    let file = n.strip_suffix(".tmp").unwrap_or(&n);
+    [".etl", ".pcap", ".pcapng", ".cap"]
         .iter()
-        .any(|ext| n.ends_with(ext))
-        || n == "pktmon-trace.txt"
+        .any(|ext| file.ends_with(ext))
+        || file == "pktmon-trace.txt"
 }
 
 /// `traffic-forensics/`: the latest session only (the running one when `live` is set), every
