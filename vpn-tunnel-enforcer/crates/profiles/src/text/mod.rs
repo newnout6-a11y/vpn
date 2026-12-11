@@ -20,7 +20,7 @@ pub use routing_profile::{
     parse_routing,
 };
 pub use spans::{JsonDocuments, blank_spans, json_spans};
-pub use uris::{URI_SCHEMES, is_uri_line, uri_candidates};
+pub use uris::{URI_SCHEMES, is_uri_line, iter_uri_candidates, uri_candidates};
 
 /// Largest pasted input accepted, in bytes (profiles §6.5 #12).
 pub const MAX_INPUT_BYTES: usize = 1 << 20;

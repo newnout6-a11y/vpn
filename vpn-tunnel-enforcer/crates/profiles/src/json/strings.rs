@@ -83,7 +83,7 @@ fn layer_import(text: &str, depth: usize, out: &mut Out) -> bool {
     if out.stopped {
         return true;
     }
-    for link in crate::text::uri_candidates(&rest) {
+    for link in crate::text::iter_uri_candidates(&rest) {
         if out.stopped {
             break;
         }

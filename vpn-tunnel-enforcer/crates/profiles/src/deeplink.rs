@@ -9,7 +9,7 @@ use vpnte_base::msg::Msg;
 
 use crate::amnezia::{self, Payload};
 use crate::common::b64::base64_text;
-use crate::text::{is_uri_line, uri_candidates};
+use crate::text::{is_uri_line, iter_uri_candidates};
 
 mod remote;
 mod target;
@@ -251,10 +251,10 @@ fn json_target(candidate: &str) -> Option<String> {
     first_link(target).map(str::to_owned)
 }
 
-/// The first share link in `text` ([`uri_candidates`]: a line that starts with a known scheme
+/// The first share link in `text` ([`iter_uri_candidates`]: a line that starts with a known scheme
 /// is taken whole, names may contain spaces; otherwise the first link inside a line).
 fn first_link(text: &str) -> Option<&str> {
-    uri_candidates(text).into_iter().next()
+    iter_uri_candidates(text).next()
 }
 
 fn starts_http(text: &str) -> bool {

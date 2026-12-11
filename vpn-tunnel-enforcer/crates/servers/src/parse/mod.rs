@@ -230,7 +230,7 @@ impl Collector {
         if let Some(result) = wg_ini::parse_wg_ini(&without_link_lines(&rest)) {
             self.push(result, || "[Interface]".to_owned());
         }
-        for line in text::uri_candidates(&rest) {
+        for line in text::iter_uri_candidates(&rest) {
             if self.full {
                 break;
             }

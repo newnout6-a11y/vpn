@@ -56,18 +56,24 @@ static EMBEDDED: LazyLock<Regex> = LazyLock::new(|| {
 /// links, which lose trailing sentence punctuation and unmatched closing brackets. Not
 /// deduplicated: the importer reports repeats as duplicates.
 pub fn uri_candidates(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    for line in text.split(['\n', '\r']).map(str::trim) {
-        if line.is_empty() {
-            continue;
-        }
-        if is_uri_line(line) {
-            out.push(line);
-        } else {
-            out.extend(EMBEDDED.find_iter(line).map(|m| trim_tail(m.as_str())));
-        }
-    }
-    out
+    iter_uri_candidates(text).collect()
+}
+
+/// Same order as the collecting API. Stop at the first link or the profile
+/// budget without allocating a vector for every link in the unread suffix.
+pub fn iter_uri_candidates(text: &str) -> impl Iterator<Item = &str> {
+    text.split(['\n', '\r'])
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .flat_map(|line| {
+            let whole = is_uri_line(line);
+            let embedded = (!whole)
+                .then(|| EMBEDDED.find_iter(line))
+                .into_iter()
+                .flatten()
+                .map(|m| trim_tail(m.as_str()));
+            whole.then_some(line).into_iter().chain(embedded)
+        })
 }
 
 /// `…#Germany%20(1).` -> `…#Germany%20(1)`: sentence punctuation and closers without an opener
@@ -106,6 +112,15 @@ mod tests {
     const TUIC: &str = "tuic://550e8400-e29b-41d4-a716-446655440000:secret@tuic.example.com:443?sni=front.example.com&congestion_control=bbr&udp_relay_mode=native#TUIC";
     const NAIVE: &str =
         "naive://user:pass@naive.example.com:443?sni=front.example.com#Naive%20Node";
+
+    #[test]
+    fn streaming_candidates_can_stop_mid_line_or_resume_after_it() {
+        let text = format!("  {VLESS}\r\nKeys: ({TUIC}), {NAIVE}.\n{VLESS}");
+        let mut links = iter_uri_candidates(&text);
+        assert_eq!(links.next(), Some(VLESS));
+        assert_eq!(links.next(), Some(TUIC));
+        assert_eq!(links.collect::<Vec<_>>(), [NAIVE, VLESS]);
+    }
 
     /// §7.1 "mixed lines": order is kept.
     #[test]
