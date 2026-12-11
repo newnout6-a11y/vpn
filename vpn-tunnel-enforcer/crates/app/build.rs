@@ -7,15 +7,21 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
-    let var = |key: &str| std::env::var(key).unwrap_or_default();
-    let macros = [
-        format!("VERSION_MAJOR={}", var("CARGO_PKG_VERSION_MAJOR")),
-        format!("VERSION_MINOR={}", var("CARGO_PKG_VERSION_MINOR")),
-        format!("VERSION_PATCH={}", var("CARGO_PKG_VERSION_PATCH")),
-        format!("FILE_VERSION_STR=\"{}\"", var("CARGO_PKG_VERSION")),
-    ];
+    // windres passes -D values through a second preprocessor invocation that
+    // consumes the quotes on the version string. A generated header keeps the
+    // same VERSIONINFO in both rc.exe and windres. Both search OUT_DIR.
+    let header = format!(
+        "#define VERSION_MAJOR {}\n#define VERSION_MINOR {}\n#define VERSION_PATCH {}\n\
+         #define FILE_VERSION_STR \"{}\"\n",
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH"),
+        env!("CARGO_PKG_VERSION"),
+    );
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
+    std::fs::write(out.join("vpnte-version.h"), header).expect("write version resource header");
     // A build without the manifest would silently lose DPI awareness and long paths: fail instead.
-    embed_resource::compile("app.rc", &macros)
+    embed_resource::compile("app.rc", embed_resource::NONE)
         .manifest_required()
         .unwrap();
 }

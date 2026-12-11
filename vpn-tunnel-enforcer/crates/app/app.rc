@@ -1,6 +1,6 @@
-// Compiled by embed-resource (build.rs) with rc.exe from the Windows SDK.
-// VERSION_* / FILE_VERSION_STR are passed as macros from build.rs (CARGO_PKG_VERSION).
+// Compiled by embed-resource (build.rs) with the SDK rc.exe or GNU windres.
 #include <winres.h>
+#include <vpnte-version.h>
 
 // 32512 == IDI_APPLICATION. Explorer uses the first icon group as the exe icon, and
 // dioxus-desktop's default_icon() / tray default look exactly this ordinal up.
