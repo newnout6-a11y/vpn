@@ -5,7 +5,7 @@ use vpnte_base::Msg;
 use vpnte_base::types::{ClientDevice, now_ms};
 use vpnte_core::secret::Secret;
 use vpnte_core::store::Document;
-use vpnte_profiles::model::{Profile, SubscriptionMeta};
+use vpnte_profiles::model::{Profile, SkipReason, SubscriptionMeta};
 use vpnte_servers::legacy::{self, LegacyDirect};
 use vpnte_servers::model::{FetchState, GroupId, GroupKind, ServerGroup, ServersDoc};
 use vpnte_servers::parse::parse_text;
@@ -25,11 +25,11 @@ pub(super) fn import(cx: &mut Ctx<'_>, settings: Option<&Value>) {
     }
     let (mut doc, report) =
         legacy::from_legacy(picker.as_ref(), groups.as_ref(), settings, now_ms());
-    if !report.skipped.is_empty() {
-        let count = report.skipped.len();
-        cx.report.dropped += count;
-        cx.note(Msg::new("app.import.serversSkipped").arg("count", count));
-    }
+    // Physical locked envelopes were counted while opening the old stores.
+    // The converter also recognises already-locked rows and groups; never let
+    // these pass as a complete migration or count the same envelope twice.
+    cx.report.locked = cx.report.locked.max(report.locked);
+    skipped(cx, report.skipped.len());
     let keys = report.direct.as_ref().and_then(|d| direct(cx, &mut doc, d));
     if let Some((profiles, selected)) = keys
         && let Err(err) = doc.add_legacy_keys(profiles, selected)
@@ -54,6 +54,13 @@ pub(super) fn import(cx: &mut Ctx<'_>, settings: Option<&Value>) {
     }
 }
 
+fn skipped(cx: &mut Ctx<'_>, count: usize) {
+    if count > 0 {
+        cx.report.dropped += count;
+        cx.note(Msg::new("app.import.serversSkipped").arg("count", count));
+    }
+}
+
 /// Resolves the old direct input without network: the import runs before the window and must not
 /// fetch (`Servers::import_legacy_direct` would). Keys come back with the old selected index, to
 /// be added like a paste for `pc`; a subscription becomes an empty subscription group in `doc`
@@ -63,21 +70,46 @@ fn direct(
     doc: &mut ServersDoc,
     old: &LegacyDirect,
 ) -> Option<(Vec<Profile>, usize)> {
-    let input = old.input.expose()?.trim();
+    let Some(input) = old.input.expose() else {
+        cx.report.locked += 1;
+        return None;
+    };
+    let input = input.trim();
     if let Ok(parsed) = parse_text(input)
         && !parsed.profiles.is_empty()
     {
+        // A valid first key can be followed by damaged or truncated input.
+        // Deduplication alone is lossless; every other skip keeps the source.
+        let lost = parsed
+            .skipped
+            .iter()
+            .filter(|s| s.reason != SkipReason::Duplicate)
+            .count();
+        skipped(cx, lost);
         return Some((parsed.profiles, old.selected));
     }
     let Some(url) = canonical_source(input) else {
         tracing::warn!("old direct input holds neither keys nor a subscription");
-        cx.report.dropped += 1;
+        skipped(cx, 1);
         return None;
     };
+    let linked = matches!(
+        vpnte_profiles::deeplink::unwrap_deeplink(input),
+        Ok(Some(_))
+    );
+    // A stored group for this same canonical key wins. Do not lose its id,
+    // settings or origin policy by creating a second empty group.
+    if let Some(group) = doc.subscription_group(&url, ClientDevice::Pc) {
+        if linked {
+            doc.linked.insert(group.id.clone());
+        }
+        cx.note(Msg::new("app.import.subscriptionPending"));
+        return None;
+    }
     let info = SubscriptionMeta::default();
     let id = GroupId::random();
     // A deferred refresh must retain the origin policy of the original link.
-    if let Ok(Some(_)) = vpnte_profiles::deeplink::unwrap_deeplink(input) {
+    if linked {
         doc.linked.insert(id.clone());
     }
     doc.groups.push(ServerGroup {

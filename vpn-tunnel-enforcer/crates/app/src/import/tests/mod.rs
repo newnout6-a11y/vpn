@@ -511,6 +511,59 @@ fn old_direct_input_is_imported_without_network() {
     assert!(!fx.new_text().contains(TOKEN));
 }
 
+#[test]
+fn direct_input_with_a_damaged_tail_is_not_a_complete_migration() {
+    use super::receipt::Marker;
+    let valid = format!("vless://{UUID}@vpn.test:443?security=tls&sni=vpn.test");
+    for (name, tail, dropped) in [
+        ("direct-duplicate", valid.as_str(), 0),
+        ("direct-invalid", "vless://broken", 1),
+    ] {
+        let fx = Fixture::new(name);
+        fx.local_state();
+        fx.store(
+            "settings",
+            &json!({"settings":{"directVpnInput":fx.seal(&format!("{valid}\n{tail}"))}}),
+        );
+        let before = fx.old_files();
+        let report = run(&fx.dirs(), &host(false)).unwrap();
+        assert_eq!(rows(&report, "profiles.json"), Some(1));
+        assert_eq!(report.dropped, dropped);
+        assert_eq!(
+            note(&report, "app.import.serversSkipped").is_some(),
+            dropped > 0
+        );
+        let marker = Marker::read(&fx.new.0).unwrap();
+        assert_eq!(
+            marker.covers(&vpnte_core::legacy::LegacyDir::at(&fx.old.0)),
+            dropped == 0
+        );
+        assert_eq!(fx.old_files(), before);
+        assert!(!fx.new_text().contains(UUID));
+    }
+}
+
+#[test]
+fn direct_subscription_reuses_an_existing_pc_group_and_its_identity() {
+    let fx = Fixture::new("direct-duplicate-group");
+    fx.local_state();
+    let url = format!("https://subscription.test/{TOKEN}");
+    let group =
+        json!({"id":"g1","name":"Existing","source":"subscription","sourceUrl":url,"importedAt":5});
+    fx.store("server-groups", &json!({"groups":[fx.seal_json(&group)]}));
+    fx.store(
+        "settings",
+        &json!({"settings":{"directVpnInput":fx.seal(&url)}}),
+    );
+    let report = run(&fx.dirs(), &host(false)).unwrap();
+    assert_eq!(report.dropped, 0);
+    let doc = fx.doc("profiles.json");
+    assert_eq!(doc["groups"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["groups"][0]["id"], "g1");
+    assert_eq!(doc["groups"][0]["name"], "Existing");
+    assert!(!fx.new_text().contains(TOKEN));
+}
+
 /// Reads like `SoftSystem` but writes nothing: every variable holds an old-app proxy URL.
 struct OldEnv;
 
