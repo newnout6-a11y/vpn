@@ -6,10 +6,46 @@
 //! truncated after three items and their format changes between versions.
 use std::collections::{BTreeMap, HashSet};
 
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::domain::{DomainAction, DomainRule, first_match};
+use super::domain::{DomainAction, DomainPattern, DomainRule, first_match};
 use crate::tags::{DIRECT_OUT, PROXY_OUT};
+
+/// Equality token for the exact ordered domain rules of a running configuration.
+/// Compare in memory only, before attributing a snapshot. This is not a credential
+/// or an anonymized string to log. Empty rule sets cannot collect hits.
+pub fn rule_set_digest(rules: &[DomainRule]) -> Option<[u8; 32]> {
+    if rules.is_empty() {
+        return None;
+    }
+    // Fixed-width lengths and explicit tags: no platform, serde or enum-layout
+    // dependency. Hash fields directly; avoid allocating a second copy of the list.
+    fn field(hash: &mut Sha256, data: &[u8]) {
+        hash.update((data.len() as u64).to_be_bytes());
+        hash.update(data);
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"vpnte:domain-hits:v1\0");
+    for rule in rules {
+        field(&mut hash, rule.id.as_bytes());
+        let action: &[u8] = match rule.action {
+            DomainAction::Vpn => b"vpn",
+            DomainAction::Direct => b"direct",
+            DomainAction::Block => b"block",
+        };
+        field(&mut hash, action);
+        let (kind, text) = match &rule.pattern {
+            DomainPattern::Exact(s) => (0_u8, s),
+            DomainPattern::Subdomains(s) => (1, s),
+            DomainPattern::Keyword(s) => (2, s),
+        };
+        hash.update((1 + text.len() as u64).to_be_bytes());
+        hash.update([kind]);
+        hash.update(text.as_bytes());
+    }
+    Some(hash.finalize().into())
+}
 
 /// One connection of a `/connections` poll.
 #[derive(Debug, Clone, Copy)]
@@ -93,7 +129,6 @@ impl HitTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routing::domain::DomainPattern;
 
     fn rule(p: &str, action: DomainAction) -> DomainRule {
         DomainRule::new(DomainPattern::parse(p).unwrap(), action)
@@ -105,6 +140,37 @@ mod tests {
             host,
             rule: "domain=x => route(proxy-out)",
             chains,
+        }
+    }
+
+    #[test]
+    fn snapshot_digest_tracks_order_id_action_and_pattern() {
+        assert_eq!(rule_set_digest(&[]), None);
+        let mut rules = [
+            rule("one.example", DomainAction::Vpn),
+            rule("*.two.example", DomainAction::Direct),
+        ];
+        rules[0].id = Uuid::from_u128(1);
+        rules[1].id = Uuid::from_u128(2);
+        let digest = rule_set_digest(&rules).unwrap();
+        assert_eq!(
+            hex::encode(digest),
+            "014d1c8a63d4742a7d0ce6859823486a3b3d7c666e9e9e1dc8e343c19f9d30bc"
+        );
+        assert_eq!(rule_set_digest(&rules.clone()), Some(digest));
+        assert_ne!(rule_set_digest(&rules[..1]), Some(digest));
+        let changes: [fn(&mut [DomainRule; 2]); 6] = [
+            |r| r.swap(0, 1),
+            |r| r[1].id = Uuid::from_u128(3),
+            |r| r[1].action = DomainAction::Block,
+            |r| r[0].pattern = DomainPattern::parse("different.example").unwrap(),
+            |r| r[0].pattern = DomainPattern::parse("*.one.example").unwrap(),
+            |r| r[0].pattern = DomainPattern::parse("~one.example").unwrap(),
+        ];
+        for (index, change) in changes.iter().enumerate() {
+            let mut other = rules.clone();
+            change(&mut other);
+            assert_ne!(rule_set_digest(&other), Some(digest), "change {index}");
         }
     }
 

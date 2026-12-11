@@ -668,6 +668,8 @@ impl RulesDoc {   // mutate inside Store::update(|d| ..); AppResult errors carry
 // routing::hits — per-rule hit counters from Clash /connections polls.
 // Empty IDs, missing decisions, final routes and duplicate IDs cannot earn extra hits.
 // Supply successful snapshots, including empty ones, not errors represented as empty polls.
+// Compare the loaded rule set with the current one before counting; do not log the digest.
+pub fn rule_set_digest(rules: &[DomainRule]) -> Option<[u8; 32]>;
 pub struct ConnSample<'a> { pub id: &'a str, pub host: &'a str, pub rule: &'a str, pub chains: &'a [String] }
 pub fn attribute(rules: &[DomainRule], conn: &ConnSample) -> Option<Uuid>;
 #[derive(Default)] pub struct HitTracker;
