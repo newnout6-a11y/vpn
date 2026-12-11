@@ -39,6 +39,20 @@ fn key_of(err: AppError) -> (ErrorKind, String) {
     (err.kind, key)
 }
 
+#[test]
+fn import_debug_does_not_log_subscription_urls_or_headers() {
+    let mut target = subscription(FEED, None, false);
+    let AddTarget::Subscription(sub) = &mut target else {
+        unreachable!()
+    };
+    sub.fallback = Some(url::Url::parse("https://mirror.example/other-secret").unwrap());
+    sub.headers = Some("X-Fake: test-secret".into());
+    let debug = format!("{target:?}");
+    for private in ["feed/token", "other-secret", "test-secret"] {
+        assert!(!debug.contains(private));
+    }
+}
+
 fn group(s: &Servers, id: &GroupId) -> ServerGroup {
     s.read(|d| d.group(id).cloned()).unwrap()
 }

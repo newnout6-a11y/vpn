@@ -78,7 +78,13 @@ pub(super) fn variants(
     let mut out = Vec::with_capacity(agents.len() * passes.len());
     for &with_ids in passes {
         for (at, agent) in agents.iter().enumerate() {
-            let mut headers = basic_headers(agent);
+            // The no-device pass must omit the generated ID in *both* places. The
+            // rotation is the same; explicit user headers still win below.
+            let plain = anonymous
+                .get(at)
+                .or(anonymous.first())
+                .map_or("", String::as_str);
+            let mut headers = basic_headers(if with_ids { agent } else { plain });
             if let Some(ids) = ids.as_ref().filter(|_| with_ids) {
                 for (name, value) in ids {
                     let name = HeaderName::from_bytes(name.as_bytes());
@@ -92,12 +98,17 @@ pub(super) fn variants(
             }
             // The rotation without the HWID has the same order; a user's own agent is replaced
             // by the first (Happ's).
-            let plain = anonymous.get(at).or(anonymous.first());
-            let family = device::agent_family(agent).to_owned();
+            // A custom value is private, not an identifier to persist unsealed or log.
+            let family = if custom.contains_key(USER_AGENT) {
+                "custom"
+            } else {
+                device::agent_family(agent)
+            }
+            .to_owned();
             let label = format!("{family}{}", if with_ids { "+hwid" } else { "" });
             out.push(Variant {
                 headers,
-                elsewhere: basic_headers(plain.map_or("", String::as_str)),
+                elsewhere: basic_headers(plain),
                 family,
                 label,
                 with_ids,

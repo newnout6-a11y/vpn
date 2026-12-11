@@ -80,7 +80,7 @@ pub enum AddTarget {
 }
 
 /// A fetched subscription for [`AddTarget::Subscription`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NewSubscription {
     /// Canonical `http(s)` URL.
     pub url: url::Url,
@@ -99,6 +99,18 @@ pub struct NewSubscription {
     pub fallback: Option<url::Url>,
     /// Set when the first answer moved the subscription (`url` is then the new address).
     pub moved_at: Option<UnixMs>,
+}
+
+impl std::fmt::Debug for NewSubscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewSubscription")
+            .field("host", &self.url.host_str())
+            .field("device", &self.device)
+            .field("partial", &self.partial)
+            .field("headers", &self.headers.is_some())
+            .field("fallback", &self.fallback.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// What [`Servers::add`] did.

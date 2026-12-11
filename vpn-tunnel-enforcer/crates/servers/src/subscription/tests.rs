@@ -660,6 +660,7 @@ async fn statuses_end_the_plan_as_the_spec_says() {
     let seen = broken.seen();
     assert_eq!(seen.len(), 10, "five agents with the HWID, then without");
     assert!(seen[5..].iter().all(|s| s.header("x-hwid").is_none()));
+    assert_eq!(seen[5].header("user-agent"), Some("Happ/4.7.2/Windows"));
 }
 
 /// Servers §7 #4 / #13: an empty answer is the provider's empty list; an HTML page is unusable.

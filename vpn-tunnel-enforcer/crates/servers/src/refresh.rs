@@ -155,7 +155,7 @@ pub enum AddOutcome {
 }
 
 /// Where user input goes and how a new subscription is fetched.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AddOptions {
     /// A chosen group (`None`: the manual group, or a new subscription group).
     pub into: Option<GroupId>,
@@ -167,6 +167,17 @@ pub struct AddOptions {
     /// The input came from outside (a link Windows handed over, a QR code): a subscription it
     /// names must not lead into the local network. A deep link counts as such by its form.
     pub from_link: bool,
+}
+
+impl std::fmt::Debug for AddOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AddOptions")
+            .field("device", &self.device)
+            .field("send_hwid", &self.send_hwid)
+            .field("headers", &self.headers.len())
+            .field("from_link", &self.from_link)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AddOptions {

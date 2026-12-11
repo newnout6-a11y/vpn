@@ -454,6 +454,47 @@ async fn panel(mode: Arc<Mutex<u16>>) -> Server {
     .await
 }
 
+/// AT-04-012: custom User-Agent values stay in sealed headers, never in the
+/// profile file's plain fetch notes or an import's debug representation.
+#[tokio::test]
+async fn user_agent_overrides_are_not_public_family_labels() {
+    let panel = Server::start(|_| reply("200 OK", &[], KEY_A.as_bytes())).await;
+    let e = env();
+    let mut options = AddOptions::new(None, ClientDevice::Pc);
+    let marker = "custom-private-value";
+    options.headers.push(("User-Agent".into(), marker.into()));
+    assert!(!format!("{options:?}").contains(marker));
+    let added = e
+        .servers
+        .add_from_input_with(
+            &e.ctx,
+            panel.url("/feed").as_str(),
+            options,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let AddOutcome::Added { report, .. } = added else {
+        panic!("expected import")
+    };
+    e.refresh(&report.group, Owner::Manual).await.unwrap();
+    assert_eq!(panel.seen().len(), 2);
+    assert!(
+        panel
+            .seen()
+            .iter()
+            .all(|s| s.header("user-agent") == Some(marker))
+    );
+    e.servers.read(|doc| {
+        assert_eq!(
+            doc.fetch_note(&report.group).unwrap().agent.as_deref(),
+            Some("custom")
+        );
+    });
+    let persisted = std::fs::read_to_string(e._dir.0.join("profiles.json")).unwrap();
+    assert!(!persisted.contains(marker));
+}
+
 /// AT-04-007: a range containing a perfectly valid key cannot start or finish the
 /// missing-key grace period. The server sees real requests, not a prebuilt ParseReport.
 #[tokio::test]

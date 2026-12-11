@@ -68,7 +68,7 @@ impl fmt::Debug for FetchRequest {
             .field("headers", &self.headers.len())
             .field("fallback", &self.fallback.is_some())
             .field("from_link", &self.from_link)
-            .field("prefer_agent", &self.prefer_agent)
+            .field("prefer_agent", &self.prefer_agent.is_some())
             .field("prefer_route", &self.prefer_route)
             .finish()
     }
