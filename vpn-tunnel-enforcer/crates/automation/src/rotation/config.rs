@@ -1,4 +1,6 @@
 //! The `rotation.json` document, its limits, the UI patch and the legacy import.
+use std::collections::HashSet;
+
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use vpnte_base::types::UnixMs;
@@ -19,14 +21,12 @@ pub enum RotationOrder {
 
 /// The `rotation.json` document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", from = "Stored")]
 pub struct RotationConfig {
     pub enabled: bool,
-    #[serde(deserialize_with = "lenient_interval")]
     pub interval_minutes: u32,
     pub order: RotationOrder,
     /// Rotation list in order, without duplicates (fix R7).
-    #[serde(deserialize_with = "dedup_ids")]
     pub profile_ids: Vec<String>,
     /// Position of the profile rotation last moved to; changes only on success.
     pub current_index: usize,
@@ -59,19 +59,50 @@ fn lenient_interval<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
         .map_or(DEFAULT_INTERVAL_MINUTES, clamp_interval))
 }
 
-fn dedup_ids<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
-    Ok(dedup(Vec::<String>::deserialize(d)?))
+/// Decode the index against the original list, before removing duplicate
+/// or empty rows. Otherwise the cursor can silently move to a different profile.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct Stored {
+    enabled: bool,
+    #[serde(default = "default_interval", deserialize_with = "lenient_interval")]
+    interval_minutes: u32,
+    order: RotationOrder,
+    profile_ids: Vec<String>,
+    current_index: usize,
+    next_rotation_at: Option<UnixMs>,
+}
+
+fn default_interval() -> u32 {
+    DEFAULT_INTERVAL_MINUTES
+}
+
+impl From<Stored> for RotationConfig {
+    fn from(doc: Stored) -> Self {
+        let current = doc.profile_ids.get(doc.current_index).cloned();
+        let profile_ids = dedup(doc.profile_ids);
+        Self {
+            enabled: doc.enabled,
+            interval_minutes: doc.interval_minutes,
+            order: doc.order,
+            current_index: position(&profile_ids, current.as_deref()),
+            profile_ids,
+            next_rotation_at: doc.next_rotation_at,
+        }
+    }
+}
+
+pub(super) fn position(ids: &[String], current: Option<&str>) -> usize {
+    current
+        .and_then(|id| ids.iter().position(|p| p == id))
+        .unwrap_or(0)
 }
 
 /// Order-preserving dedup; empty ids dropped.
-pub(super) fn dedup(ids: Vec<String>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::with_capacity(ids.len());
-    for id in ids {
-        if !id.is_empty() && !out.contains(&id) {
-            out.push(id);
-        }
-    }
-    out
+pub(super) fn dedup(mut ids: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::with_capacity(ids.len());
+    ids.retain(|id| !id.is_empty() && seen.insert(id.clone()));
+    ids
 }
 
 /// `[5, 1440]` minutes, rounded; a non-finite value becomes 5 (old `clampInterval`).
@@ -92,14 +123,19 @@ impl RotationConfig {
     /// clamped, ids deduplicated, `nextRotationAt` dropped (the countdown restarts).
     pub fn from_legacy(legacy: &Value) -> RotationConfig {
         let v = legacy.get("rotation").unwrap_or(legacy);
-        let ids = v
-            .get("profileIds")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten();
-        let profile_ids = dedup(ids.filter_map(Value::as_str).map(str::to_owned).collect());
-        let current_index = v.get("currentIndex").and_then(Value::as_u64).unwrap_or(0);
-        let current_index = usize::try_from(current_index).unwrap_or(0);
+        let ids = v.get("profileIds").and_then(Value::as_array);
+        let current = v
+            .get("currentIndex")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .and_then(|index| ids?.get(index)?.as_str());
+        let profile_ids = dedup(
+            ids.into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+        );
         RotationConfig {
             enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(false),
             interval_minutes: v
@@ -110,11 +146,7 @@ impl RotationConfig {
                 Some("random") => RotationOrder::Random,
                 _ => RotationOrder::Sequential,
             },
-            current_index: if current_index < profile_ids.len() {
-                current_index
-            } else {
-                0
-            },
+            current_index: position(&profile_ids, current),
             profile_ids,
             next_rotation_at: None,
         }

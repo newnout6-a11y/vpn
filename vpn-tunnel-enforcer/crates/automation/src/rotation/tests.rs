@@ -672,3 +672,119 @@ async fn tcp_profiles_go_first_while_udp_is_blocked() {
     f.live_on("a");
     assert_eq!(open.rotate(RotationTrigger::Timer).await, rotated("hy2"));
 }
+
+#[tokio::test]
+async fn stale_timer_cannot_switch_after_disable() {
+    let fx = fixture(&["a", "b"], 0, RotationOrder::Sequential);
+    fx.live_on("a");
+    fx.rotation
+        .set_config(RotationPatch {
+            enabled: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    let result = fx.rotation.rotate(RotationTrigger::Timer).await;
+    assert!(!matches!(result, RotationOutcome::Rotated { .. }));
+    assert!(fx.switches().is_empty());
+    assert_eq!(fx.rotation.config().next_rotation_at, None);
+    assert_eq!(
+        fx.rotation.rotate(RotationTrigger::User).await,
+        rotated("b")
+    );
+}
+
+#[tokio::test]
+async fn held_idle_choice_yields_to_a_live_session() {
+    let fx = fixture(&["a", "b"], 0, RotationOrder::Sequential);
+    fx.reachable(&["b"]);
+    let (task, hold) = held_rotation(&fx).await;
+    fx.live_on("a");
+    hold.notify_one();
+    assert!(matches!(
+        task.await.unwrap(),
+        RotationOutcome::Aborted { .. }
+    ));
+    assert_eq!(*fx.profiles.selected.lock(), None);
+    assert!(fx.coord.notice_keys().is_empty());
+    assert!(fx.switches().is_empty());
+}
+
+#[tokio::test]
+async fn ready_probe_does_not_override_same_tick_cancellation() {
+    let fx = fixture(&["a", "b"], 0, RotationOrder::Sequential);
+    fx.reachable(&["b"]);
+    let (task, hold) = held_rotation(&fx).await;
+    // On the current-thread runtime both events are ready before the pending task is polled.
+    fx.rotation
+        .set_config(RotationPatch {
+            enabled: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    hold.notify_one();
+    assert!(matches!(
+        task.await.unwrap(),
+        RotationOutcome::Aborted { .. }
+    ));
+    assert_eq!(*fx.profiles.selected.lock(), None);
+    assert!(fx.coord.notice_keys().is_empty());
+}
+
+#[tokio::test]
+async fn live_profile_outside_the_list_does_not_hide_its_only_candidate() {
+    for order in [RotationOrder::Sequential, RotationOrder::Random] {
+        let fx = fixture(&["b"], 0, order);
+        fx.live_on("outside");
+        assert_eq!(
+            fx.rotation.rotate(RotationTrigger::User).await,
+            rotated("b")
+        );
+        assert_eq!(fx.switches(), ["b"]);
+    }
+}
+
+#[tokio::test]
+async fn unrepresentable_verdict_age_is_stale() {
+    let fx = fixture(&["a", "b"], 0, RotationOrder::Sequential);
+    {
+        let mut facts = fx.profiles.facts.lock();
+        facts[1].status = ProfileStatus::Online;
+        facts[1].checked_at = Some(i64::MIN);
+    }
+    assert_eq!(
+        fx.rotation.rotate(RotationTrigger::User).await,
+        RotationOutcome::NoneAvailable
+    );
+    assert_eq!(*fx.profiles.probes.lock(), ["b", "a"]);
+}
+
+#[test]
+fn dedup_and_reorder_keep_the_selected_profile_by_identity() {
+    let legacy = json!({"rotation":{"profileIds":["a","a","b","c"],"currentIndex":2}});
+    let parsed = RotationConfig::from_legacy(&legacy);
+    assert_eq!(parsed.current_index, 1, "b moved to index one");
+    let fx = fixture(&["a", "b", "c"], 1, RotationOrder::Sequential);
+    let next = fx
+        .rotation
+        .set_config(RotationPatch {
+            profile_ids: Some(vec!["b".into(), "a".into(), "c".into()]),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(next.current_index, 0, "b is first now");
+}
+
+#[test]
+fn stored_rotation_cursor_survives_dedup_without_changing_defaults() {
+    let doc: RotationConfig = serde_json::from_value(json!({
+        "profileIds":["a","a","","b","c"], "currentIndex":3
+    }))
+    .unwrap();
+    assert_eq!(doc.current_index, 1);
+    assert_eq!(doc.profile_ids, ["a", "b", "c"]);
+    assert_eq!(doc.interval_minutes, 30);
+    assert_eq!(
+        serde_json::from_value::<RotationConfig>(json!({})).unwrap(),
+        RotationConfig::default()
+    );
+}

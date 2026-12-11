@@ -220,6 +220,9 @@ impl<C: Coordinator, P: RotationProfiles> Rotation<C, P> {
             dedup(usable.map(|p| p.id).collect())
         });
         let now = now_ms();
+        // Keep a new rotation from starting between the edit and cancellation.
+        // This is a synchronous guard; no coordinator or probe runs under it.
+        let flight = self.in_flight.lock();
         let (changed, next) = self.store.update(|current| {
             let mut next = current.clone();
             if let Some(enabled) = patch.enabled {
@@ -233,6 +236,11 @@ impl<C: Coordinator, P: RotationProfiles> Rotation<C, P> {
             }
             if let Some(ids) = patch.profile_ids {
                 next.profile_ids = dedup(ids);
+                let current_id = current
+                    .profile_ids
+                    .get(current.current_index)
+                    .map(String::as_str);
+                next.current_index = config::position(&next.profile_ids, current_id);
             }
             if let Some(seed) = seed.filter(|_| next.enabled && next.profile_ids.is_empty()) {
                 next.profile_ids = seed;
@@ -248,7 +256,7 @@ impl<C: Coordinator, P: RotationProfiles> Rotation<C, P> {
             }
             (changed, next)
         })?;
-        if changed && let Some(token) = self.in_flight.lock().as_ref() {
+        if changed && let Some(token) = flight.as_ref() {
             token.cancel();
         }
         Ok(next)
@@ -288,7 +296,7 @@ impl<C: Coordinator, P: RotationProfiles> Rotation<C, P> {
         let outcome = tokio::select! {
             // Biased: a finished attempt (already committed) wins over a late cancellation.
             biased;
-            done = tokio::time::timeout(DEADLINE, self.attempt(trigger)) => done.unwrap_or_else(|_| {
+            done = tokio::time::timeout(DEADLINE, self.attempt(trigger, &token)) => done.unwrap_or_else(|_| {
                 RotationOutcome::Aborted { reason: OpError::Timeout.reason() }
             }),
             () = token.cancelled() => RotationOutcome::Aborted { reason: OpError::Cancelled.reason() },
@@ -303,12 +311,23 @@ impl<C: Coordinator, P: RotationProfiles> Rotation<C, P> {
         outcome
     }
 
-    async fn attempt(&self, trigger: RotationTrigger) -> RotationOutcome {
+    async fn attempt(
+        &self,
+        trigger: RotationTrigger,
+        token: &CancellationToken,
+    ) -> RotationOutcome {
+        let cancelled = || RotationOutcome::Aborted {
+            reason: OpError::Cancelled.reason(),
+        };
         let cfg = self.store.snapshot();
+        if token.is_cancelled() || (trigger == RotationTrigger::Timer && !cfg.enabled) {
+            return cancelled();
+        }
         let len = cfg.profile_ids.len();
         if len == 0 {
             return RotationOutcome::NoProfiles;
         }
+        let mut events = self.coord.events();
         let session = self.coord.session();
         let running = session.as_ref().filter(|s| s.kind.server());
         let live = running.is_some();
@@ -316,24 +335,54 @@ impl<C: Coordinator, P: RotationProfiles> Rotation<C, P> {
             return RotationOutcome::NotDirect;
         }
         let running_id = running.and_then(|s| s.profile_id.clone());
-        let base = running_id
+        let listed = running_id
             .as_deref()
-            .and_then(|id| cfg.profile_ids.iter().position(|p| p == id))
-            .unwrap_or(cfg.current_index % len);
+            .and_then(|id| cfg.profile_ids.iter().position(|p| p == id));
+        let base = listed.unwrap_or(cfg.current_index % len);
+        // An offline probe may return in the very poll that makes cancellation
+        // ready. Check before starting further probes or committing a selection.
+        let mut stale = || {
+            token.is_cancelled()
+                || self.coord.session() != session
+                || (!live
+                    && (self.coord.busy()
+                        || !matches!(
+                            events.try_recv(),
+                            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+                        )))
+        };
         // Lazy: probe candidates in rotation order and stop at the first eligible one.
         let mut next = None;
-        let order = candidate_order(len, base, cfg.order, &mut fastrand::Rng::new());
+        let mut rng = fastrand::Rng::new();
+        let mut order = candidate_order(len, base, cfg.order, &mut rng);
+        if live && listed.is_none() {
+            // The cursor is not the live server. It must remain eligible, too.
+            order.push(base);
+            if cfg.order == RotationOrder::Random {
+                order.swap(len - 1, rng.usize(0..len));
+            }
+        }
         for idx in self.tcp_first(order, &cfg.profile_ids) {
+            if stale() {
+                return cancelled();
+            }
             if let Some(facts) = self.eligible(&cfg.profile_ids[idx], live).await {
                 next = Some(facts);
                 break;
             }
         }
+        if stale() {
+            return cancelled();
+        }
         let Some(next) = next else {
             let current = running_id.unwrap_or_else(|| cfg.profile_ids[base].clone());
-            return match self.eligible(&current, live).await {
-                Some(_) => RotationOutcome::NothingToRotate,
-                None => RotationOutcome::NoneAvailable,
+            let available = self.eligible(&current, live).await.is_some();
+            return if stale() {
+                cancelled()
+            } else if available {
+                RotationOutcome::NothingToRotate
+            } else {
+                RotationOutcome::NoneAvailable
             };
         };
         if !live {
@@ -403,7 +452,7 @@ impl<C: Coordinator, P: RotationProfiles> Rotation<C, P> {
         if live {
             return (facts.status != ProfileStatus::Offline).then_some(facts);
         }
-        let age = facts.checked_at.map(|t| now_ms() - t);
+        let age = facts.checked_at.and_then(|t| now_ms().checked_sub(t));
         let fresh = facts.status == ProfileStatus::Online
             && age.is_some_and(|a| (0..=FRESH_STATUS_MS).contains(&a));
         if fresh || self.profiles.reachable(id).await {
@@ -463,17 +512,21 @@ impl<C: Coordinator, P: RotationProfiles> Rotation<C, P> {
     /// cancelled rotation) becomes `now + interval`; a future one is honoured (fix R6).
     fn arm(&self) -> Option<UnixMs> {
         let now = now_ms();
-        let cfg = self.store.snapshot();
-        let due = match cfg.next_rotation_at {
+        let due = |cfg: &RotationConfig| match cfg.next_rotation_at {
             Some(at) if at > now && cfg.countdown_from(now).is_some() => Some(at),
             _ => cfg.countdown_from(now),
         };
-        if due != cfg.next_rotation_at
-            && let Err(e) = self.store.update(|c| c.next_rotation_at = due)
-        {
-            tracing::warn!(error = %e, "rotation countdown not saved");
-        }
-        due
+        // Derive and write on the same document. A concurrent edit must not
+        // have its new countdown overwritten by an older snapshot.
+        self.store
+            .update(|cfg| {
+                cfg.next_rotation_at = due(cfg);
+                cfg.next_rotation_at
+            })
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "rotation countdown not saved");
+                self.store.read(due)
+            })
     }
 
     /// The timer task: runs until `cancel`. Config changes (any writer) re-arm it.
@@ -483,6 +536,11 @@ impl<C: Coordinator, P: RotationProfiles> Rotation<C, P> {
         let mut due = self.arm();
         loop {
             if due.is_some_and(|at| at <= now_ms()) {
+                if changes.has_changed().unwrap_or(false) {
+                    changes.borrow_and_update();
+                    due = self.arm();
+                    continue;
+                }
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => break,
