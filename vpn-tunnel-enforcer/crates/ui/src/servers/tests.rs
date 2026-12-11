@@ -51,6 +51,8 @@ impl Drop for Track {
 pub(super) struct FakeApi {
     state: watch::Sender<ServersView>,
     live: RefCell<VecDeque<Reply<LiveCheck>>>,
+    pings: RefCell<VecDeque<Reply<Option<u32>>>>,
+    publish_on_mount: Cell<bool>,
     probes: RefCell<VecDeque<Reply<ProbeReport>>>,
     locations: RefCell<VecDeque<Reply<Option<GeoInfo>>>>,
     pending_history: RefCell<Option<Reply<Vec<LiveCheck>>>>,
@@ -140,6 +142,10 @@ impl ServersApi for FakeApi {
         Ok(())
     }
     fn expanded_groups(&self) -> Vec<String> {
+        if self.publish_on_mount.replace(false) {
+            self.state
+                .send_modify(|v| v.servers[0].name = "During mount".into());
+        }
         Vec::new()
     }
     async fn save_expanded_groups(&self, _: Vec<String>) -> AppResult<()> {
@@ -174,14 +180,19 @@ impl ServersApi for FakeApi {
         unused()
     }
     async fn ping_one(&self, _: &str) -> AppResult<Option<u32>> {
-        unused()
+        let reply = self.pings.borrow_mut().pop_front();
+        held(reply, self.dropped.clone()).await
     }
     async fn ping_many(
         &self,
-        _: Vec<String>,
-        _: mpsc::UnboundedSender<(String, Option<u32>)>,
+        ids: Vec<String>,
+        results: mpsc::UnboundedSender<(String, Option<u32>)>,
     ) -> AppResult<()> {
-        unused()
+        for id in ids {
+            let ms = self.ping_one(&id).await?;
+            let _ = results.send((id, ms));
+        }
+        Ok(())
     }
     async fn verify_country(&self, _: &str) -> AppResult<CountryCheck> {
         unused()
@@ -327,6 +338,8 @@ pub(super) fn fake() -> Rc<FakeApi> {
     Rc::new(FakeApi {
         state: watch::Sender::new(ServersView::default()),
         live: RefCell::default(),
+        pings: RefCell::default(),
+        publish_on_mount: Cell::new(false),
         probes: RefCell::default(),
         locations: RefCell::default(),
         pending_history: RefCell::default(),
@@ -786,14 +799,10 @@ fn add_errors_offer_the_way_out() {
 /// mounts it.
 fn page_root() -> Element {
     use super::actions::Actions;
-    use super::state::Store;
-
-    let api = use_context::<Rc<FakeApi>>();
+    let api: Rc<dyn ServersApi> = use_context::<Rc<FakeApi>>();
     let slot = use_context::<Rc<RefCell<Option<Actions>>>>();
     let toasts = crate::widgets::Toasts::use_provider();
-    let scope = dioxus::core::current_scope_id();
-    // As the page does: the backend's list as it is now.
-    let store = use_hook(|| Store::new(scope, api.state().borrow().clone(), Vec::new()));
+    let store = super::page::use_store(api.as_ref());
     let actions = use_hook(|| Actions {
         store,
         api: api.clone(),

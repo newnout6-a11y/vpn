@@ -52,7 +52,7 @@ async fn with_deadline<T>(
 /// The digest alone can be zero (unreadable key); endpoint changes must still remount.
 /// Deliberately omit the editable name, ping and other constantly updating display facts.
 fn detail_key(s: &ServerView) -> String {
-    format!("{:?}", (&s.id, s.key_tag, &s.protocol, &s.host, s.port))
+    format!("{:?}", s.measurement_identity())
 }
 
 #[component]

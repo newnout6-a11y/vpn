@@ -7,7 +7,7 @@ use vpnte_base::types::now_ms;
 
 use super::actions::Actions;
 use super::add::AddDialog;
-use super::api::use_servers_api;
+use super::api::{ServersApi, use_servers_api};
 use super::batch::BatchDialog;
 use super::check::CheckStrip;
 use super::detail::ServerDetail;
@@ -25,36 +25,40 @@ use crate::widgets::{
     ProgressBar, SectionHeader, Toasts,
 };
 
+/// Subscribe once. A quiet update published between the initial read and the first poll
+/// must reach the page even if no further changes arrive.
+pub(super) fn use_store(api: &dyn ServersApi) -> Store {
+    let rx = use_hook(|| api.state());
+    let store = use_hook(|| {
+        let view = rx.borrow().clone();
+        Store::new(current_scope_id(), view, api.expanded_groups())
+    });
+    use_future(move || {
+        let mut rx = rx.clone();
+        async move {
+            loop {
+                let next = rx.borrow_and_update().clone();
+                store.publish(next);
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    store
+}
+
 /// The Servers page (register as `Page::Servers`; needs `Rc<dyn ServersApi>` and [`Toasts`] in
 /// context).
 #[component]
 pub fn ServersPage() -> Element {
     let api = use_servers_api();
     let toasts = Toasts::use_context();
-    let store = use_hook({
-        let api = api.clone();
-        move || {
-            let view = api.state().borrow().clone();
-            Store::new(current_scope_id(), view, api.expanded_groups())
-        }
-    });
+    let store = use_store(api.as_ref());
     let actions = use_context_provider(|| Actions {
         store,
         api: api.clone(),
         toasts,
-    });
-    use_future({
-        let api = api.clone();
-        move || {
-            let mut rx = api.state();
-            let mut view = store.view;
-            async move {
-                while rx.changed().await.is_ok() {
-                    let next = rx.borrow_and_update().clone();
-                    view.set(next);
-                }
-            }
-        }
     });
     // A link Windows handed over (a browser or messenger) opens the add dialog with it.
     use_link_intake(&actions);

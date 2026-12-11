@@ -21,6 +21,7 @@ use crate::widgets::UiError;
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct RowRt {
     pub ping: PingState,
+    pub(super) ping_serial: u64,
     /// This session's health verdict (newer than the persisted one), and the tag of the key it
     /// is about: shown only while the row holds that key (b2).
     pub health: Option<KeyHealth>,
@@ -80,7 +81,46 @@ impl RunState {
     }
 }
 
+/// Only the run that started this measurement may finish or roll it back.
+/// A refreshed endpoint can start another ping while an old reply is in flight.
+#[derive(Clone, Copy)]
+pub(super) struct PendingPing {
+    serial: u64,
+    previous: PingState,
+}
+
+impl PendingPing {
+    fn owns(self, row: &RowRt) -> bool {
+        row.ping.is_measuring() && row.ping_serial == self.serial
+    }
+
+    pub(super) fn restore(self, row: &mut RowRt) {
+        if self.owns(row) {
+            row.ping = self.previous;
+        }
+    }
+
+    pub(super) fn finish(self, row: &mut RowRt, ms: Option<u32>) {
+        if self.owns(row) {
+            row.ping_done(ms);
+        }
+    }
+}
+
 impl RowRt {
+    pub(super) fn begin_ping(&mut self) -> Option<PendingPing> {
+        if self.ping.is_measuring() {
+            return None;
+        }
+        let previous = self.ping;
+        self.ping = previous.measuring();
+        self.ping_serial = self.ping_serial.wrapping_add(1);
+        Some(PendingPing {
+            serial: self.ping_serial,
+            previous,
+        })
+    }
+
     /// A finished direct ping. One that answered clears this session's health verdict: it
     /// proves the endpoint is reachable now; a failed one does not (direct TCP pings are often
     /// filtered while the key works — only positive evidence overrides).
@@ -239,7 +279,7 @@ pub(crate) struct Store {
     pub bulk: Signal<Option<Bulk>>,
     /// The running ping-all (a second click cancels it) and the row states it replaced.
     pub ping_task: Signal<Option<Task>>,
-    pub ping_before: Signal<Vec<(String, PingState)>>,
+    pub(super) ping_before: Signal<HashMap<String, PendingPing>>,
     /// The key checks of this page (the list-wide one and the groups') that told a stage,
     /// running or over: their strips.
     pub checks: Signal<HashMap<RunKey, CheckRun>>,
@@ -275,17 +315,50 @@ impl Store {
             rename: Signal::new(None),
             bulk: Signal::new(None),
             ping_task: Signal::new(None),
-            ping_before: Signal::new(Vec::new()),
+            ping_before: Signal::new(HashMap::new()),
             checks: Signal::new(HashMap::new()),
             launching: Signal::new(None),
             tick: Signal::new(now_ms()),
         }
     }
 
+    /// Invalidate measurements before presenting a refreshed snapshot. Don't rebuild
+    /// an index on routine updates such as a new latency value or renamed row.
+    pub(super) fn publish(&self, next: ServersView) {
+        let mut view = self.view;
+        let old = view.peek();
+        if *old == next {
+            return;
+        }
+        if !self.rows.peek().is_empty()
+            && !old
+                .servers
+                .iter()
+                .map(ServerView::measurement_identity)
+                .eq(next.servers.iter().map(ServerView::measurement_identity))
+        {
+            let current: HashMap<_, _> = next.servers.iter().map(|s| (s.id.as_str(), s)).collect();
+            let mut rows = self.rows;
+            let mut rows = rows.write();
+            for s in &old.servers {
+                if let Some(row) = rows.get_mut(&s.id)
+                    && current
+                        .get(s.id.as_str())
+                        .map(|now| now.measurement_identity())
+                        != Some(s.measurement_identity())
+                {
+                    row.ping = PingState::Unmeasured;
+                }
+            }
+        }
+        drop(old);
+        view.set(next);
+    }
+
     /// Changes one row's transient state.
-    pub fn row(&self, id: &str, f: impl FnOnce(&mut RowRt)) {
+    pub fn row<R>(&self, id: &str, f: impl FnOnce(&mut RowRt) -> R) -> R {
         let mut rows = self.rows;
-        f(rows.write().entry(id.to_owned()).or_default());
+        f(rows.write().entry(id.to_owned()).or_default())
     }
 
     /// The tag of the key row `id` holds now (`None`: the row is gone).

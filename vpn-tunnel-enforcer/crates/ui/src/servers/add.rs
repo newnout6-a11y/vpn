@@ -117,8 +117,10 @@ pub(crate) fn AddDialog() -> Element {
                         Some(Help::HwidRetry) => rsx! {
                             Button { kind: ButtonKind::Ghost, small: true,
                                 onclick: move |_| {
-                                    form.write().request.send_hwid = true;
-                                    a_retry.add();
+                                    if !form.peek().reading && !form.peek().busy {
+                                        form.write().request.send_hwid = true;
+                                        a_retry.add();
+                                    }
                                 },
                                 {t!("ui.servers.add.hwidRetry")}
                             }

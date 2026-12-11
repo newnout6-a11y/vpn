@@ -60,19 +60,16 @@ impl Actions {
 
     pub fn ping_one(&self, id: &str) {
         let store = self.store;
-        let measuring = store
-            .rows
-            .peek()
-            .get(id)
-            .is_some_and(|r| r.ping.is_measuring());
-        if measuring {
+        let Some(pending) = store.row(id, |r| r.begin_ping()) else {
             return;
-        }
-        store.row(id, |r| r.ping = r.ping.measuring());
+        };
         let (api, id) = (self.api.clone(), id.to_owned());
         self.spawn(async move {
-            let ms = api.ping_one(&id).await.unwrap_or(None);
-            store.row(&id, |r| r.ping_done(ms));
+            let answer = api.ping_one(&id).await;
+            store.row(&id, |r| match answer {
+                Ok(ms) => pending.finish(r, ms),
+                Err(_) => pending.restore(r),
+            });
         });
     }
 
@@ -85,49 +82,44 @@ impl Actions {
             self.restore_pings();
             return;
         }
-        let ids: Vec<String> = store
-            .view
-            .peek()
-            .servers
-            .iter()
-            .filter(|s| !s.host.is_empty() && s.port != 0)
-            .map(|s| s.id.clone())
-            .collect();
+        let mut ids = Vec::new();
+        {
+            let mut before = store.ping_before;
+            let mut before = before.write();
+            let mut rows = store.rows;
+            let mut rows = rows.write();
+            for server in &store.view.peek().servers {
+                if server.host.is_empty() || server.port == 0 || server.placeholder {
+                    continue;
+                }
+                let row = rows.entry(server.id.clone()).or_default();
+                if let Some(pending) = row.begin_ping() {
+                    before.insert(server.id.clone(), pending);
+                    ids.push(server.id.clone());
+                }
+            }
+        }
         if ids.is_empty() {
             return;
-        }
-        let mut before = store.ping_before;
-        before.set(
-            ids.iter()
-                .map(|id| {
-                    (
-                        id.clone(),
-                        store
-                            .rows
-                            .peek()
-                            .get(id)
-                            .map(|r| r.ping)
-                            .unwrap_or_default(),
-                    )
-                })
-                .collect(),
-        );
-        for id in &ids {
-            store.row(id, |r| r.ping = r.ping.measuring());
         }
         let (api, actions) = (self.api.clone(), self.clone());
         let task = self.spawn(async move {
             let (tx, mut rx) = mpsc::unbounded_channel();
             let run = api.ping_many(ids, tx);
+            let finish = |id: &str, ms| {
+                if let Some(pending) = store.ping_before.peek().get(id).copied() {
+                    store.row(id, |r| pending.finish(r, ms));
+                }
+            };
             futures_util::pin_mut!(run);
             loop {
                 tokio::select! {
                     _ = &mut run => break,
-                    Some((id, ms)) = rx.recv() => store.row(&id, |r| r.ping_done(ms)),
+                    Some((id, ms)) = rx.recv() => finish(&id, ms),
                 }
             }
             while let Ok((id, ms)) = rx.try_recv() {
-                store.row(&id, |r| r.ping_done(ms));
+                finish(&id, ms);
             }
             let mut running = store.ping_task;
             running.set(None);
@@ -209,22 +201,33 @@ impl Actions {
     fn restore_pings(&self) {
         let store = self.store;
         let mut before = store.ping_before;
-        for (id, prev) in before.take() {
-            store.row(&id, |r| {
-                if r.ping.is_measuring() {
-                    r.ping = prev;
-                }
-            });
+        let mut rows = store.rows;
+        let mut rows = rows.write();
+        for (id, pending) in before.take() {
+            if let Some(row) = rows.get_mut(&id) {
+                pending.restore(row);
+            }
         }
     }
 
     pub fn verify_country(&self, server: &ServerView) {
         let (store, toasts, api) = (self.store, self.toasts, self.api.clone());
         let (id, name) = (server.id.clone(), server.name.clone());
+        let target = server.clone();
         store.row(&id, |r| r.verifying = true);
         self.spawn(async move {
             let result = api.verify_country(&id).await;
             store.row(&id, |r| r.verifying = false);
+            let current = store.view.peek();
+            if !current
+                .servers
+                .iter()
+                .any(|s| s.measurement_identity() == target.measurement_identity())
+                || (current.geo_lookup_disabled && matches!(result, Ok(CountryCheck::Verified(_))))
+            {
+                return;
+            }
+            drop(current);
             match result {
                 Ok(CountryCheck::Verified(code)) => {
                     toasts.success(

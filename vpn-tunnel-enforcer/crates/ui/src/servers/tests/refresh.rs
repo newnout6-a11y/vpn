@@ -153,3 +153,121 @@ async fn late_history_cannot_erase_a_completed_check() {
         assert_eq!(ids, ["newest", "first", "old"]);
     });
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_single_update_between_mount_and_first_poll_is_not_lost() {
+    let api = fake();
+    list_of(&api, &["s1"]);
+    api.publish_on_mount.set(true);
+    let (mut dom, actions) = mount_page(&api);
+    settle(&mut dom, 6, 20).await;
+    assert!(!api.publish_on_mount.get());
+    dom.in_runtime(|| assert_eq!(actions.store.view.peek().servers[0].name, "During mount"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_single_or_bulk_ping_cannot_override_a_new_endpoint() {
+    use crate::servers::present::PingState;
+    for bulk in [false, true] {
+        let api = fake();
+        list_of(&api, &["s1"]);
+        let (mut dom, actions) = mount_page(&api);
+        let state = |dom: &VirtualDom| dom.in_runtime(|| actions.store.rows.peek()["s1"].ping);
+        let old = hold(&api.pings);
+        dom.in_runtime(|| {
+            if bulk {
+                actions.ping_all()
+            } else {
+                actions.ping_one("s1")
+            }
+        });
+        settle(&mut dom, 6, 20).await;
+        assert!(state(&dom).is_measuring());
+        api.state
+            .send_modify(|v| v.servers[0].host = "new.example.net".into());
+        settle(&mut dom, 6, 20).await;
+        assert_eq!(
+            state(&dom),
+            PingState::Unmeasured,
+            "not measuring the replacement"
+        );
+        let new = hold(&api.pings);
+        dom.in_runtime(|| actions.ping_one("s1"));
+        settle(&mut dom, 6, 20).await;
+        assert!(
+            api.pings.borrow().is_empty(),
+            "replacement can start its own ping"
+        );
+        old.send(Ok(Some(7))).unwrap();
+        settle(&mut dom, 6, 20).await;
+        assert!(
+            state(&dom).is_measuring(),
+            "old reply and cleanup leave the new ping alone"
+        );
+        new.send(Ok(Some(87))).unwrap();
+        settle(&mut dom, 6, 20).await;
+        assert_eq!(state(&dom), PingState::Done(Some(87)));
+        api.state
+            .send_modify(|v| v.servers[0].name = "new name".into());
+        settle(&mut dom, 6, 20).await;
+        assert_eq!(state(&dom), PingState::Done(Some(87)), "rename keeps ping");
+        api.state.send_modify(|v| v.servers[0].key_tag += 1);
+        settle(&mut dom, 6, 20).await;
+        assert_eq!(
+            state(&dom),
+            PingState::Unmeasured,
+            "key change drops old ping"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pending_source_read_cannot_submit_old_text_even_from_a_retry() {
+    let api = fake();
+    let (mut dom, actions) = mount_page(&api);
+    dom.in_runtime(|| {
+        let mut add = actions.store.add;
+        let mut f = add.write();
+        f.input = "a prior draft".into();
+        f.reading = true;
+        drop(f);
+        actions.add();
+    });
+    settle(&mut dom, 6, 20).await;
+    assert_eq!(api.adds.get(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_bulk_ping_keeps_an_independent_ping_and_restores_the_prior_measurement() {
+    use crate::servers::present::PingState;
+    let api = fake();
+    list_of(&api, &["s1", "s2"]);
+    let (mut dom, actions) = mount_page(&api);
+    let first = hold(&api.pings);
+    dom.in_runtime(|| actions.ping_one("s2"));
+    first.send(Ok(Some(17))).unwrap();
+    settle(&mut dom, 6, 20).await;
+    let independent = hold(&api.pings);
+    dom.in_runtime(|| actions.ping_one("s1"));
+    settle(&mut dom, 6, 20).await;
+    let bulk = hold(&api.pings);
+    dom.in_runtime(|| actions.ping_all());
+    settle(&mut dom, 6, 20).await;
+    assert!(api.pings.borrow().is_empty());
+    dom.in_runtime(|| actions.ping_all());
+    settle(&mut dom, 6, 20).await;
+    assert!(bulk.is_closed() && !independent.is_closed());
+    dom.in_runtime(|| {
+        let rows = actions.store.rows.peek();
+        assert!(rows["s1"].ping.is_measuring());
+        assert_eq!(rows["s2"].ping, PingState::Done(Some(17)));
+    });
+    independent.send(Ok(Some(42))).unwrap();
+    settle(&mut dom, 6, 20).await;
+    dom.in_runtime(|| {
+        assert_eq!(
+            actions.store.rows.peek()["s1"].ping,
+            PingState::Done(Some(42))
+        )
+    });
+}

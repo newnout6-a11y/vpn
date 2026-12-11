@@ -223,6 +223,20 @@ pub struct ServerView {
     pub placeholder: bool,
 }
 
+impl ServerView {
+    /// Stable across display updates, but not a replacement endpoint or changed key.
+    /// Include the address even for rows whose key digest is unavailable (zero).
+    pub(super) fn measurement_identity(&self) -> (&str, u64, &str, &str, u16) {
+        (
+            &self.id,
+            self.key_tag,
+            &self.protocol,
+            &self.host,
+            self.port,
+        )
+    }
+}
+
 /// Why a server counts as passing a mobile whitelist (RU mobile networks): automatic picks try
 /// such servers first on a whitelisted network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

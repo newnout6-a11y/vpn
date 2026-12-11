@@ -194,7 +194,7 @@ impl Actions {
         let mut form = store.add;
         let (input, target, device, request) = {
             let f = form.peek();
-            if f.busy || f.input.trim().is_empty() {
+            if f.busy || f.reading || f.input.trim().is_empty() {
                 return;
             }
             let draft = (f.input.trim().to_owned(), f.target.clone());
