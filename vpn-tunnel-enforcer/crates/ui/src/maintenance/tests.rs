@@ -724,5 +724,5 @@ fn refresh_guard_deferred_counts_are_not_wrapped() {
             not_checked: n,
         }));
     }
-    assert_eq!(u64::from(sum.deferred), u64::from(u32::MAX) + 1);
+    assert_eq!(sum.deferred, u64::from(u32::MAX) + 1);
 }
