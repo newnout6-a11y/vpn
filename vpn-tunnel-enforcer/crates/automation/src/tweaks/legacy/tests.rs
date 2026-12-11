@@ -65,6 +65,7 @@ fn receipts_become_obligations() {
         LegacyReport {
             adopted: 5,
             unresolved: 0,
+            retry: false,
             notice: None
         }
     );
@@ -190,6 +191,7 @@ fn an_uncorroborated_loopback_is_not_owned() {
     let report = import(&journal, &fake, &src);
     assert_eq!(report.adopted, 3);
     assert_eq!(report.unresolved, 3);
+    assert!(!report.retry);
     assert_eq!(
         report.notice.unwrap().args[0].1,
         "ALL_PROXY, http.proxy, https.proxy"
@@ -368,6 +370,7 @@ fn a_failed_import_commit_is_not_reported_as_empty_success() {
     let report = import(&journal, &fake, &src);
     assert_eq!(report.adopted, 0);
     assert!(report.unresolved > 0);
+    assert!(report.retry);
     assert_eq!(
         report.notice.unwrap().key,
         "automation.tweaks.legacyNotRecorded"

@@ -53,6 +53,9 @@ pub struct LegacyReport {
     pub adopted: usize,
     /// Still-ambiguous keys. A failed journal commit also counts as unresolved.
     pub unresolved: usize,
+    /// The one-time journal marker could not be committed. Do not mark the
+    /// overall migration complete or run a second importer until this retries.
+    pub retry: bool,
     /// Existing settings that may be leftovers but cannot be safely attributed
     /// to the old application. Only key names are reported, never values.
     pub notice: Option<Msg>,
@@ -83,6 +86,7 @@ pub fn import_with_settings(
         return LegacyReport {
             adopted: 0,
             unresolved: keys.len(),
+            retry: false,
             notice: receipts::notice(src, &keys),
         };
     }
@@ -104,6 +108,7 @@ pub fn import_with_settings(
             return LegacyReport {
                 adopted: 0,
                 unresolved: 1,
+                retry: true,
                 notice: Some(Msg::new("automation.tweaks.legacyNotRecorded")),
             };
         }
@@ -115,6 +120,7 @@ pub fn import_with_settings(
     LegacyReport {
         adopted,
         unresolved: keys.len(),
+        retry: false,
         notice: receipts::notice(src, &keys),
     }
 }

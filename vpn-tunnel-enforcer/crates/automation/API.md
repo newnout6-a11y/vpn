@@ -574,7 +574,7 @@ block::{render, is_block, is_legacy_gradle_line, read, write, prune, read_lines,
 studio::{newest_install, settings_file, vmoptions_file, plan, read_option, write_option, prune}
 user::ensure_session_user() -> Result<(), TweakError>  // E3: process user == session user, else OtherUser
 legacy::{LegacySources { receipts_dir, gradle_props, studio_root } + current_user(),
-         LegacyReport { adopted: usize, unresolved: usize, notice: Option<Msg> },
+         LegacyReport { adopted: usize, unresolved: usize, retry: bool, notice: Option<Msg> },
          unresolved(keys: &[LegacyKey], backend: &dyn Backend, src: &LegacySources) -> usize,
          import(journal: &Journal, backend: &dyn Backend, src: &LegacySources) -> LegacyReport,
          import_with_settings(journal: &Journal, backend: &dyn Backend, src: &LegacySources,
@@ -593,7 +593,8 @@ legacy::{LegacySources { receipts_dir, gradle_props, studio_root } + current_use
   heuristic, not proof of process identity. Git alone cannot establish that cohort.
   Unknown settings stay untouched: only their names are saved as `legacyPending`.
   Rechecking them is read-only and never grants new rollback authority. A journal
-  commit failure reports `unresolved > 0` and `automation.tweaks.legacyNotRecorded`.
+  commit failure reports `retry = true`, `unresolved > 0` and `automation.tweaks.legacyNotRecorded`.
+  In that case defer the hardening importer and overall migration marker until retry.
 - Git's opt-in target reads exactly one NUL-delimited value per key (empty differs from
   absent). Multiple or non-reversible values abort this apply before any system write;
   no `--replace-all` or `--unset-all` can destroy an existing list.
