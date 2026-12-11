@@ -3,8 +3,6 @@
 //! format adding its entries; up to two base64 layers.
 use std::borrow::Cow;
 
-use serde_json::Value;
-
 use super::{Out, walk};
 use crate::common::b64::base64_text;
 use crate::text::{JsonDocuments, blank_spans};
@@ -49,21 +47,18 @@ fn layer_import(text: &str, depth: usize, out: &mut Out) -> bool {
         }
         crate::clash::parse_clash(&blank_spans(text, &alone))
     });
-    for (span, standalone) in scan.candidates() {
+    for doc in scan.documents(clash.is_some()) {
+        match doc {
+            Ok((span, value)) => {
+                if walk(&value, depth + 1, None, out) {
+                    taken.push(span);
+                }
+            }
+            Err(skipped) => out.send(Err(skipped)),
+        }
         if out.stopped {
             return true;
         }
-        if clash.is_some() && !standalone {
-            continue;
-        }
-        if let Some(Ok(value)) = text.get(span.clone()).map(serde_json::from_str::<Value>)
-            && walk(&value, depth + 1, None, out)
-        {
-            taken.push(span);
-        }
-    }
-    if out.stopped {
-        return true;
     }
     let rest = match taken.is_empty() {
         true => Cow::Borrowed(text),

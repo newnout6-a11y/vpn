@@ -561,9 +561,16 @@ async fn clipped_json_preserves_an_overdue_feed_row_until_a_complete_answer() {
         .unwrap();
     let filler = "{}\n".repeat(vpnte_profiles::text::MAX_JSON_SPANS + 1);
     let clipped = format!("{KEY_A}\n{filler}{other}");
+    // A provider can still send a complete HTTP 200 envelope around
+    // truncated data, including inside the string of a JSON wrapper.
+    let tail = format!("{KEY_A}\n{{\"outbounds\":[{{\"server\":\"other.example\"");
     for value in [
         clipped.clone(),
         serde_json::json!({"data": clipped}).to_string(),
+        tail.clone(),
+        serde_json::json!({"data": tail}).to_string(),
+        format!("{KEY_A}\n{{\"outbounds\":[,]}}"),
+        format!("{KEY_A}\n[\n{{\"server\":\"other.example\"}}"),
     ] {
         *body.lock() = value;
         let report = e.refresh(&group, Owner::Manual).await.unwrap();

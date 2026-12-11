@@ -4,6 +4,7 @@ use base64::Engine as _;
 use std::collections::HashSet;
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use serde_json::Value;
 use vpnte_profiles::model::{Host, Kind, ParseReport, SkipReason, Transport};
 
 use super::*;
@@ -680,6 +681,38 @@ fn damaged_base64_is_reported() {
         "ABCDEFGHIJKLMNO",
     ] {
         assert!(parse(prose).skipped.is_empty(), "{prose}");
+    }
+}
+
+#[test]
+fn malformed_json_siblings_are_partial_but_wireguard_headers_and_prose_are_not() {
+    let malformed = [
+        r#"{"type":"socks","server":"PRIVATE""#,
+        r#"{"outbounds":[,]}"#,
+        r#"{"outbounds":[{"server":"PRIVATE"}]"#,
+        r#"[ {"server":"PRIVATE"} }"#,
+        "[\n  {\"server\":\"PRIVATE\"}\n",
+    ];
+    for bad in malformed {
+        let text = format!("{VLESS}\n{bad}");
+        for input in [text.clone(), serde_json::json!({"data":text}).to_string()] {
+            let report = parse(&input);
+            assert_eq!(names(&report), ["VLESS"]);
+            assert!(!crate::subscription::is_complete(&report), "{bad}");
+            assert!(!format!("{:?}", report.skipped).contains("PRIVATE"));
+        }
+    }
+    for line in [
+        "[Provider]",
+        "[Berlin",
+        "{text in braces}",
+        "[1,2]",
+        "{\"doc\":1}",
+    ] {
+        let input = format!("{VLESS}\n{line}");
+        let report = parse(&input);
+        assert_eq!(names(&report), ["VLESS"]);
+        assert!(report.skipped.is_empty(), "{line}");
     }
 }
 

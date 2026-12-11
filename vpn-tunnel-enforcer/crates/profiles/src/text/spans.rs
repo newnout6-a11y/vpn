@@ -4,6 +4,8 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 
+use serde_json::Value;
+
 use super::MAX_JSON_SPANS;
 use super::uris::is_uri_line;
 use crate::model::{SkipReason, Skipped};
@@ -16,26 +18,45 @@ const MAX_DEPTH: usize = 128;
 pub struct JsonDocuments<'a> {
     text: &'a str,
     spans: Vec<Range<usize>>,
+    unbalanced: bool,
 }
 
 impl<'a> JsonDocuments<'a> {
     pub fn scan(text: &'a str) -> Self {
+        let (spans, unbalanced) = scan_spans(text, MAX_JSON_SPANS + 1);
         Self {
             text,
-            spans: json_spans(text, MAX_JSON_SPANS + 1),
+            spans,
+            unbalanced,
         }
     }
 
     /// The span, and whether it starts its own line. In a Clash document inline objects
     /// belong to YAML, including entries written in JSON syntax.
     pub fn candidates(&self) -> impl Iterator<Item = (Range<usize>, bool)> + '_ {
-        self.spans.iter().take(MAX_JSON_SPANS).map(|span| {
-            let standalone = self.text[..span.start]
-                .chars()
-                .rev()
-                .find(|&c| matches!(c, '\n' | '\r') || !c.is_whitespace())
-                .is_none_or(|c| matches!(c, '\n' | '\r'));
-            (span.clone(), standalone)
+        self.spans
+            .iter()
+            .take(MAX_JSON_SPANS)
+            .map(|span| (span.clone(), standalone(self.text, span.start)))
+    }
+
+    /// Stream one parsed candidate at a time. Ordinary bracketed prose and
+    /// WireGuard sections are not failed JSON profiles. A malformed document
+    /// on its own line, however, cannot establish that a server disappeared.
+    pub fn documents(
+        &self,
+        clash: bool,
+    ) -> impl Iterator<Item = Result<(Range<usize>, Value), Skipped>> + '_ {
+        self.candidates().filter_map(move |(span, alone)| {
+            if clash && !alone {
+                return None;
+            }
+            let raw = &self.text[span.clone()];
+            match serde_json::from_str(raw) {
+                Ok(value) => Some(Ok((span, value))),
+                Err(_) if alone && document_start(raw) => Some(Err(damaged())),
+                Err(_) => None,
+            }
         })
     }
 
@@ -43,6 +64,9 @@ impl<'a> JsonDocuments<'a> {
     /// Don't flag large inline Clash lists read by the YAML importer; do check the
     /// remaining lines for a standalone document after the last inline entry.
     pub fn truncation(&self, clash: bool) -> Option<Skipped> {
+        if self.unbalanced {
+            return Some(damaged());
+        }
         let sentinel = self.spans.get(MAX_JSON_SPANS)?;
         if clash {
             let start = self.text[..sentinel.start]
@@ -65,15 +89,50 @@ impl<'a> JsonDocuments<'a> {
     }
 }
 
+fn standalone(text: &str, start: usize) -> bool {
+    text[..start]
+        .chars()
+        .rev()
+        .find(|&c| matches!(c, '\n' | '\r') || !c.is_whitespace())
+        .is_none_or(|c| matches!(c, '\n' | '\r'))
+}
+
+fn document_start(text: &str) -> bool {
+    match text.as_bytes().first() {
+        Some(b'{') => text[1..].trim_start().starts_with('"'),
+        Some(b'[') => text[1..].trim_start().starts_with(['{', '[', '"']),
+        _ => false,
+    }
+}
+
+fn damaged() -> Skipped {
+    Skipped {
+        excerpt: "{…}".to_owned(),
+        reason: SkipReason::Invalid {
+            scheme: "json".to_owned(),
+            detail: "incomplete or damaged JSON document".to_owned(),
+        },
+    }
+}
+
 /// Byte ranges of the outermost balanced `{…}` / `[…]` spans of `text`, in order, at most `max`.
 /// Brackets inside JSON strings are ignored. A mismatched closer discards the brackets open before
 /// it, so `{ garbage {"valid":1}` still yields the inner document. Lines that start with a share
 /// link are skipped: raw JSON in a query value belongs to the link. The spans are candidates; the
 /// caller parses them.
 pub fn json_spans(text: &str, max: usize) -> Vec<Range<usize>> {
+    scan_spans(text, max).0
+}
+
+fn scan_spans(text: &str, max: usize) -> (Vec<Range<usize>>, bool) {
     let bytes = text.as_bytes();
     let mut stack: VecDeque<(u8, usize)> = VecDeque::new();
     let mut spans: Vec<Range<usize>> = Vec::new();
+    // Check an opener only when dropping it without a matching closer.
+    // Never rescan its body: long runs of unmatched brackets stay linear.
+    let incomplete =
+        |&(_, start): &(u8, usize)| document_start(&text[start..]) && standalone(text, start);
+    let mut unbalanced = false;
     let (mut in_string, mut escaped, mut line_start) = (false, false, true);
     let mut i = 0;
     while i < bytes.len() {
@@ -110,6 +169,7 @@ pub fn json_spans(text: &str, max: usize) -> Vec<Range<usize>> {
             b'"' if !stack.is_empty() => in_string = true,
             b'{' | b'[' => {
                 if stack.len() == MAX_DEPTH {
+                    unbalanced = unbalanced || stack.front().is_some_and(incomplete);
                     stack.pop_front();
                 }
                 stack.push_back((b, i));
@@ -132,14 +192,17 @@ pub fn json_spans(text: &str, max: usize) -> Vec<Range<usize>> {
                             break;
                         }
                     }
-                    _ => stack.clear(),
+                    _ => {
+                        unbalanced = unbalanced || stack.iter().any(incomplete);
+                        stack.clear();
+                    }
                 }
             }
             _ => {}
         }
         i += 1;
     }
-    spans
+    (spans, unbalanced || stack.iter().any(incomplete))
 }
 
 /// `text` with `spans` (as returned by [`json_spans`]) replaced by spaces, line breaks kept, so

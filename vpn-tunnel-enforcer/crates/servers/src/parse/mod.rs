@@ -6,7 +6,6 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-use serde_json::Value;
 use vpnte_base::{AppError, Msg};
 use vpnte_profiles::model::{
     ParseReport, Profile, SkipReason, Skipped, Source, SubscriptionMeta, TooLarge,
@@ -192,12 +191,13 @@ impl Collector {
             None
         };
         let mut taken = Vec::new();
-        for (span, standalone) in scan.candidates() {
-            if clash.is_some() && !standalone {
-                continue;
-            }
-            let Ok(value) = serde_json::from_str::<Value>(&layer[span.clone()]) else {
-                continue;
+        for doc in scan.documents(clash.is_some()) {
+            let (span, value) = match doc {
+                Ok(pair) => pair,
+                Err(skipped) => {
+                    self.skip(skipped);
+                    continue;
+                }
             };
             let claimed = json::visit_json(&value, |entry| {
                 match entry {
