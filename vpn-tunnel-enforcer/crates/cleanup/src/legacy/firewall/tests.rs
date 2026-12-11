@@ -148,6 +148,24 @@ fn journal_restores_and_fallback() {
     assert_eq!(writes(&p, &current), [(FwProfile::Private, Action::Allow)]);
 }
 
+/// Pure prefix parsing; these names are never opened.
+#[test]
+fn rule_normalization_requires_a_drive_root_before_io() {
+    for s in [r"C:\app\sing-box.exe", r"\\?\D:\app\sing-box.exe"] {
+        assert!(drive_rooted(Path::new(s)));
+    }
+    for s in [
+        r"sing-box.exe",
+        r"C:sing-box.exe",
+        r"\apps\sing-box.exe",
+        r"\\example.invalid\test\sing-box.exe",
+        r"\\?\UNC\example.invalid\test\sing-box.exe",
+        r"\\.\example",
+    ] {
+        assert!(!drive_rooted(Path::new(s)), "{s}");
+    }
+}
+
 /// Read-only: enumerating rules and profiles works unelevated and changes nothing.
 #[test]
 fn reads_the_rule_list() {

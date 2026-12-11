@@ -335,12 +335,11 @@ pub(crate) fn clean_singtun(engines: &[PathBuf], runtime: &Path) -> StepRecord {
         let Some(path) = rule_path(name) else {
             return false;
         };
-        // sing-tun names its rule after an absolute path; a relative one would be resolved
-        // against our working directory.
-        let long = Some(Path::new(path))
-            .filter(|p| p.is_absolute())
-            .and_then(long_path)
-            .map(|p| p.display().to_string());
+        let source = Path::new(path);
+        if !drive_rooted(source) {
+            return false;
+        }
+        let long = long_path(source).map(|p| p.display().to_string());
         std::iter::once(path.to_string()).chain(long).any(|p| {
             let name = format!("sing-tun ({p})");
             runtimes.iter().any(|r| is_singtun_rule(&name, &known, r))
@@ -362,10 +361,29 @@ fn rule_path(name: &str) -> Option<&str> {
     name.strip_prefix("sing-tun (")?.strip_suffix(')')
 }
 
+/// Rule names are descriptive text, not an instruction to contact a file
+/// share. Check the original spelling before any filesystem call and
+/// check the resolved spelling again in case a link changed the prefix.
+fn drive_rooted(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+
+    path.is_absolute()
+        && matches!(
+            path.components().next(),
+            Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        )
+}
+
 /// The long, canonical spelling of an existing local path (`\\?\` removed; network paths are
 /// never ours).
 pub(crate) fn long_path(path: &Path) -> Option<PathBuf> {
+    if !drive_rooted(path) {
+        return None;
+    }
     let canonical = std::fs::canonicalize(path).ok()?;
+    if !drive_rooted(&canonical) {
+        return None;
+    }
     let text = canonical.to_str()?;
     let local = text
         .strip_prefix(r"\\?\")
