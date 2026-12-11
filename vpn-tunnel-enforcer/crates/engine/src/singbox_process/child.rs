@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 use parking_lot::Mutex;
 use regex::Regex;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Notify, broadcast, watch};
 use tokio::task::JoinHandle;
@@ -30,12 +30,13 @@ use crate::tags::{
     DNS_BOOTSTRAP_YANDEX, DNS_DIRECT, DNS_REMOTE, DNS_RESOLVER,
 };
 
+mod line;
+use line::{MAX_LINE_BYTES, OMITTED};
+
 /// Raw output lines kept per process: fault window, exit tail, live view.
 pub(crate) const RING_LINES: usize = 500;
 /// Byte cap of the ring (the failure diagnostics read at most this much of a slot's log).
 pub(crate) const RING_BYTES: usize = 256 * 1024;
-/// Longer lines are cut: one huge line must not evict the whole ring.
-const MAX_LINE_BYTES: usize = 8 * 1024;
 /// How long the waiter lets the pumps drain after the exit before publishing it. The last
 /// lines (sing-box `FATAL`, Xray `Failed to start:`) can trail the exit notification.
 const DRAIN: Duration = Duration::from_millis(250);
@@ -265,11 +266,7 @@ impl Output {
         let trimmed = raw.trim_end_matches(['\r', '\n']).len();
         raw.truncate(trimmed);
         if raw.len() > MAX_LINE_BYTES {
-            let mut cut = MAX_LINE_BYTES;
-            while !raw.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            raw.truncate(cut);
+            raw = OMITTED.into();
         }
         if raw.trim().is_empty() {
             return;
@@ -327,12 +324,11 @@ impl Output {
 fn pump<R: AsyncRead + Unpin + Send + 'static>(pipe: R, out: Arc<Output>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut reader = BufReader::new(pipe);
-        let mut buf = Vec::with_capacity(512);
+        let mut buf = Vec::with_capacity(MAX_LINE_BYTES + 1);
         loop {
-            buf.clear();
-            match reader.read_until(b'\n', &mut buf).await {
-                Ok(0) => break,
-                Ok(_) => out.on_line(String::from_utf8_lossy(&buf).into_owned()),
+            match line::next(&mut reader, &mut buf).await {
+                Ok(None) => break,
+                Ok(Some(line)) => out.on_line(line),
                 Err(err) => {
                     tracing::debug!(error = %err, "engine pipe read ended");
                     break;
@@ -625,7 +621,17 @@ async fn wait_exit(
     };
     // Read at the exit, not after the drain: a stop requested while a crash drains stays a crash.
     let (at, stop) = (SystemTime::now(), state.load(Ordering::SeqCst));
-    let _ = tokio::time::timeout(DRAIN, futures_util::future::join_all(pumps)).await;
+    // Dropping a Tokio JoinHandle detaches the task. Do not leave a reader behind
+    // forever if another process inherited the write end of an engine pipe.
+    let mut pumps = pumps;
+    if tokio::time::timeout(DRAIN, futures_util::future::join_all(&mut pumps))
+        .await
+        .is_err()
+    {
+        for pump in pumps {
+            pump.abort();
+        }
+    }
     tx.send_replace(Some(out.exit_info(at, status.code(), stop)));
     tx.closed().await;
     drop(child);

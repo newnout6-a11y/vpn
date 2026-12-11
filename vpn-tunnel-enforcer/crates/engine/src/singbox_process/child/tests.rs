@@ -277,3 +277,20 @@ fn dns_tags_cover_every_generated_server() {
         assert!(!scrub.secrets.iter().any(|s| s == tag), "{tag} collected");
     }
 }
+
+#[tokio::test]
+async fn oversized_records_neither_signal_readiness_nor_expose_secret_fragments() {
+    let output = Arc::new(output(Scrubber::default()));
+    let mut receiver = output.lines.subscribe();
+    let input = format!(
+        "sing-box started (fake) {}sensitive-tail\nnext\n",
+        "x".repeat(MAX_LINE_BYTES)
+    );
+    let source = std::io::Cursor::new(input.into_bytes());
+    pump(source, output.clone()).await.unwrap();
+    assert!(!*output.ready.borrow());
+    assert_eq!(&*receiver.recv().await.unwrap(), OMITTED);
+    assert_eq!(&*receiver.recv().await.unwrap(), "next");
+    let info = output.exit_info(SystemTime::now(), Some(1), RUNNING);
+    assert_eq!(info.stderr_tail, format!("{OMITTED}\nnext"));
+}
