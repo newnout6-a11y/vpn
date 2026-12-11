@@ -1,4 +1,4 @@
-//! Geo-block scoring (old `geoBlockDetect.ts`, ported verbatim): an HTTP 200 is not "usable"
+//! Geo-block scoring (based on `geoBlockDetect.ts`): an HTTP 200 is not "usable"
 //! when the page says "not available in your country". Signals, strongest first: the
 //! differential between the protected and the direct render, hard HTTP statuses, the final URL
 //! shape, and marker text (trusted only on interstitial-sized pages).
@@ -100,7 +100,7 @@ static BLOCK_URLS: LazyLock<RegexSet> = LazyLock::new(|| {
 });
 
 /// Lowercase block phrases (en, ru, es, pt, de, fr).
-const BLOCK_MARKERS: [&str; 41] = [
+const BLOCK_MARKERS: [&str; 43] = [
     "not available in your country",
     "isn't available in your country",
     "is not available in your country",
@@ -115,18 +115,20 @@ const BLOCK_MARKERS: [&str; 41] = [
     "content is not available in your",
     "unavailable for legal reasons",
     "not available in the country",
-    "access from your country",
-    "access from your region",
+    "access from your country is blocked",
+    "access from your country is restricted",
+    "access from your region is blocked",
+    "access from your region is restricted",
     "restricted in your region",
     "restricted in your country",
     "blocked in your country",
-    "available in your country or region",
+    "unavailable in your country or region",
     "geographic restriction",
     "geo-restricted",
     "due to your geographic",
-    "in your country",
-    "in your region",
-    "in your location",
+    "access denied in your country",
+    "access denied in your region",
+    "access denied in your location",
     "недоступно в вашей стране",
     "недоступен в вашей стране",
     "недоступна в вашей стране",
@@ -387,6 +389,27 @@ mod tests {
             ..base()
         };
         assert!(score_single_page(&titled).blocked);
+    }
+
+    #[test]
+    fn a_location_is_not_a_denial_by_itself() {
+        let reference = base();
+        for text in [
+            "Stores in your region",
+            "New arrivals in your location",
+            "Available in your country or region",
+            "Enable access from your country",
+        ] {
+            let signal = html_to_signal("https://example.test/", None, Some(200), text);
+            assert!(!score_single_page(&signal).blocked, "{text}");
+            assert!(!compare_renders(&reference, &signal).blocked, "{text}");
+        }
+        for text in [
+            "access denied in your country",
+            "access from your region is restricted",
+        ] {
+            assert!(score_single_page(&with(text, text.len())).blocked);
+        }
     }
 
     fn gemini() -> PageSignal {

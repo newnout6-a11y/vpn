@@ -25,6 +25,43 @@ pub(crate) fn ru(key: &str) -> String {
         .to_owned()
 }
 
+/// A denial on the reference path does not invalidate independent page
+/// evidence on the other path, even if both status probes returned 200.
+#[test]
+fn two_denial_pages_do_not_report_a_working_direct_path() {
+    let path = |source| PathReport {
+        available: true,
+        http: Some(HttpStage {
+            status: Some(200),
+            ms: Some(1),
+            server: None,
+        }),
+        ..PathReport::new(source)
+    };
+    let blocked = html_to_signal(
+        "https://example.test/",
+        None,
+        Some(200),
+        "Service is not available in your country.",
+    );
+    let mut protected = path(PathSource::Native);
+    let mut direct = path(PathSource::DirectInbound);
+    assess_pages(&mut protected, &mut direct, Some(&blocked), Some(&blocked));
+    assert!(protected.geo_blocked && direct.geo_blocked);
+    assert_eq!(
+        derive_verdict(Some(&protected), Some(&direct)).0,
+        AvailabilityVerdict::BlockedEverywhere
+    );
+    let mut direct = path(PathSource::DirectInbound);
+    let normal = html_to_signal("https://example.test/", None, Some(200), "Welcome");
+    assess_pages(&mut protected, &mut direct, Some(&blocked), Some(&normal));
+    assert!(direct.works());
+    assert_eq!(
+        derive_verdict(Some(&protected), Some(&direct)).0,
+        AvailabilityVerdict::WorksOnlyWithoutVpn
+    );
+}
+
 const PAGE: &str = "<html><head><title>Loop</title></head><body><p>a normal page with plenty of content</p></body></html>";
 
 fn site(req: &Request) -> Reply {

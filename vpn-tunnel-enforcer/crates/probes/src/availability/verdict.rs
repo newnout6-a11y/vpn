@@ -144,7 +144,10 @@ fn both(p: &PathReport, d: &PathReport) -> (AvailabilityVerdict, Recommendation)
         return (V::WorksOnlyWithVpn, R::GeoBlockedLocally);
     }
     if p.geo_blocked {
-        let verdict = if d.available && !d.geo_blocked {
+        if d.refused() && !d.geo_blocked {
+            return (V::AuthRequired, R::AuthRequired);
+        }
+        let verdict = if d.works() && !d.geo_blocked {
             V::WorksOnlyWithoutVpn
         } else {
             V::BlockedEverywhere
@@ -218,6 +221,19 @@ mod tests {
         let unavailable = down(Stage::Tcp, ErrorCode::TimedOut);
         let (v, _) = check(Some(&geo_blocked()), Some(&unavailable));
         assert_eq!(v, AvailabilityVerdict::BlockedEverywhere);
+    }
+
+    #[test]
+    fn direct_refusal_is_not_success_after_a_protected_denial() {
+        for code in [401, 403] {
+            assert_eq!(
+                derive_verdict(Some(&geo_blocked()), Some(&ok(code))),
+                (
+                    AvailabilityVerdict::AuthRequired,
+                    Recommendation::AuthRequired
+                ),
+            );
+        }
     }
 
     /// urlAvailabilityVerdict.test.ts: plain cases, F-210 and the 403 differential.

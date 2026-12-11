@@ -197,16 +197,34 @@ async fn measure(
                 native(target, bind, geo, deadline),
                 inbound(target, direct_inbound.as_ref(), deadline),
             );
-            if let (Some(p), Some(d)) = (&p_signal, &d_signal) {
-                mark_geo_blocked(&mut direct, compare_renders(p, d));
-            } else if let Some(d) = &d_signal {
-                mark_geo_blocked(&mut direct, score_single_page(d));
-            }
-            if let Some(p) = &p_signal {
-                mark_geo_blocked(&mut protected, score_single_page(p));
-            }
+            assess_pages(
+                &mut protected,
+                &mut direct,
+                p_signal.as_ref(),
+                d_signal.as_ref(),
+            );
             (Some(protected), Some(direct))
         }
+    }
+}
+
+/// Score each side independently when a comparison has no usable reference.
+fn assess_pages(
+    protected: &mut PathReport,
+    direct: &mut PathReport,
+    p_signal: Option<&PageSignal>,
+    d_signal: Option<&PageSignal>,
+) {
+    if let Some(p) = p_signal {
+        mark_geo_blocked(protected, score_single_page(p));
+    }
+    if let Some(d) = d_signal {
+        let verdict = match p_signal {
+            // A differential is only meaningful against a working page.
+            Some(p) if protected.works() => compare_renders(p, d),
+            _ => score_single_page(d),
+        };
+        mark_geo_blocked(direct, verdict);
     }
 }
 
