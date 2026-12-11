@@ -50,8 +50,11 @@ that resolved third-party names, versions, sources and checksums are a subset
 before building offline. It narrows module roots/manifests, extracts the
 exact four adapter constants, the engine selection enum, the loopback helper,
 the portable speed-test code through `measure` (not Windows store/history)
-and local HTTP/1 and HTTP/2 tests, including shaped loopback transfers. The tunnel projection includes API, outcome and
-state machine, not the Windows effects. The desktop workspace is unchanged.
+and local HTTP/1 and HTTP/2 tests, including shaped loopback transfers. The tunnel projection includes API,
+outcome, state machine, switch coordinator, crash policy, pause policy,
+capture plan, ProxyCapture and
+wait_passing. It extracts just the original bound probe and config functions
+from tun.rs with public test shims, not Win32 adapter or WFP management. The desktop workspace is unchanged.
 
 `sources.json` maps the Rust fixture binary's local dep-info inputs to hashes
 and marks whether each matches the original; this is **not** a line-coverage
@@ -80,13 +83,16 @@ excluded. A failing assertion fails the run; no success by retry.
   tunnel, and during a peer outage. The error must be transport-related
   and the origin must not observe the negative marker.
 * The client starts mixed TUN, gVisor TUN, then proxy capture. Both tunnels
-  check the route to the peer versus the origin, the dedicated TUN probe,
+  check the route to the peer versus the origin, the product's TUN-bound
+  packet probe (must answer, even though a silent probe is only advisory to
+  the app), a second strict TCP connect on another port,
   fresh HTTP and UDP markers, UDP queries to the TUN resolver answered via
   a single configured TCP DNS upstream through the proxy, and both TUN
   packet counter deltas. A mixed-mode peer stop/restart must restore the
   three exchanges **without** restarting the client. A separate check
-  uses the authenticated product SOCKS5 probe. Proxy mode must reach the
-  origin without a TUN. gVisor runs the real speed measurement with a
+  uses the authenticated product SOCKS5 probe. Proxy mode must verify the
+  listener via ProxyCapture::ready and check, reach the origin without a
+  TUN, then prove port release via ProxyCapture::wait_gone. gVisor runs the real speed measurement with a
   guest-only plan (3 × 8192 B in each direction): a functional check, not
   a benchmark. Server-side HTTP/UDP/DNS and transfer logs corroborate it.
 * Each ordinary disconnect waits for sing-box to exit, checks TUN removal

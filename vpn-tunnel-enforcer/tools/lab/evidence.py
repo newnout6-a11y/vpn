@@ -116,13 +116,13 @@ def analyze(log, out=None):
     require(match, "guest did not start")
     marker = match[1]
     sequence = [
-        "UNAVAILABLE before", "BEFORE", "CONNECT mixed", "ACTIVE mixed",
+        "UNAVAILABLE before", "BEFORE", "CONNECT mixed", "CLIENT bound TUN probe answered", "ACTIVE mixed",
         f"CLIENT confirmed http-mixed-{marker}", f"CLIENT confirmed check-{marker}",
         "UNAVAILABLE outage", f"CLIENT confirmed http-recovered-{marker}",
-        "RESTORED mixed", "UNAVAILABLE after", "CONNECT gvisor", "ACTIVE gvisor",
+        "RESTORED mixed", "UNAVAILABLE after", "CONNECT gvisor", "CLIENT bound TUN probe answered", "ACTIVE gvisor",
         f"CLIENT confirmed http-gvisor-{marker}", f"CLIENT speed {marker} tunnel bytes=49152 complete",
-        "RESTORED gvisor", "CONNECT proxy", "ACTIVE proxy", f"CLIENT confirmed proxy-{marker}",
-        "RESTORED proxy", "LAB PASS", "LAB EXIT 0",
+        "RESTORED gvisor", "CONNECT proxy", "CLIENT mixed inbound verified", "ACTIVE proxy", f"CLIENT confirmed proxy-{marker}",
+        "CLIENT mixed inbound released", "RESTORED proxy", "LAB PASS", "LAB EXIT 0",
     ]
     lines = text.splitlines()
     pos = 0

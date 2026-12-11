@@ -89,6 +89,7 @@ client_start() {
     lab ready
     if [ "$1" = proxy ]; then
         [ ! -e /sys/class/net/labtun0 ]
+        lab proxy-ready
     else
         ip -4 route get 192.0.2.17 | grep 'dev labtun0'
         ip -4 route get 198.18.1.2 | grep 'dev lan0'
@@ -101,6 +102,9 @@ client_start() {
 client_stop() {
     kill -TERM "$client"
     wait "$client"
+    if [ "$1" = proxy ]; then
+        lab proxy-released
+    fi
     [ ! -e /sys/class/net/labtun0 ]
     snapshot >/run/after
     echo "AFTER $1"

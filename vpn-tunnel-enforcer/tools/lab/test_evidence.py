@@ -34,6 +34,8 @@ def check(directory):
     tun = (directory / "labtun0.pcap").read_bytes()
     # Corrupted state, incomplete measurements, missing recovery.
     for original, changed, why in [
+        ("CLIENT bound TUN probe answered", "unanswered", "CLIENT bound TUN probe answered"),
+        ("CLIENT mixed inbound released", "occupied", "CLIENT mixed inbound released"),
         ("AFTER mixed\n", "AFTER mixed\nextra route\n", "network state not restored"),
         ("0 packets dropped by kernel", "1 packets dropped by kernel", "incomplete tcpdump"),
         ("DNS answered dns-recovered-", "NO answer ", "missing evidence: DNS"),

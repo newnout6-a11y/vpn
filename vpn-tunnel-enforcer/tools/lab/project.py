@@ -87,10 +87,50 @@ def project(root, dest):
         engine / "xray_config/select.rs", "/// Why the selected engine runs the profile.",
         "impl SelectReason {"))
     tunnel = crate("tunnel", "vpnte-base vpnte-core vpnte-profiles vpnte-engine "
-                   "async-trait serde serde_json thiserror tokio tokio-util", None)
+                   "vpnte-winnet async-trait futures-util parking_lot serde serde_json thiserror tokio tokio-util tracing", None)
     t = tunnel / "lib.rs"
     t.write_text("#[cfg(test)]\nmod test_locales;\n" + between(t, "pub const LOCALES:", "pub mod api;")
-                 + "pub mod api;\npub mod fsm;\npub mod outcome;\n")
+                 + "pub mod api;\npub mod fsm;\npub mod outcome;\npub mod runtime;\npub mod switch;\n")
+    # Keep the actual portable capture path, not Win32 adapter management.
+    # Expose only the dedicated local packet probe and config adapter from tun.rs.
+    # Exact crash policy and pause table. Only two timeout constants from
+    # singbox_process are needed by Timings; no process API is implemented.
+    process = engine / "singbox_process/mod.rs"
+    timeouts = re.findall(r"^pub const (?:STOP|READY)_TIMEOUT: Duration = [^;]+;",
+                          process.read_text(), re.M)
+    if len(timeouts) != 2:
+        raise ValueError("process timeout declarations changed")
+    process.write_text("use std::time::Duration;\n" + "\n".join(timeouts))
+    with (engine / "lib.rs").open("a") as mod:
+        mod.write("pub mod singbox_process;\n")
+    with t.open("a") as mod:
+        mod.write("pub mod lifecycle { pub mod pause; }\n")
+    runtime = tunnel / "runtime/mod.rs"
+    timings = between(runtime, "/// Deadlines and intervals", "/// The start request the next attempt")
+    runtime.write_text("pub mod capture;\n#[cfg(test)] mod crash;\n#[cfg(test)] mod tests;\n"
+                       "use std::time::Duration;\n" + timings)
+    tests = runtime.parent / "tests/mod.rs"
+    helper = between(tests, "pub fn local_req()", "/// Obvious fakes:")
+    tests.write_text("use std::sync::Arc;\nuse crate::api::{StartRequest, CaptureKind};\n"
+                     "use vpnte_base::types::KillSwitchLevel;\n" + helper
+                     + tests.read_text()[tests.read_text().index("pub fn vpn_req("):])
+    capture = tunnel / "runtime/capture/mod.rs"
+    src = capture.read_text()
+    src = src.replace("#[cfg(test)]\npub(crate) use passes::model_probe;\n", "")
+    src = src.replace("pub use tun::TunCapture;\n", "")
+    src = src.replace("#[cfg(test)]\npub(crate) use tun::tun_config;",
+                      "pub use tun::{fixture_probe, fixture_tun_config};")
+    capture.write_text(src)
+    tun = capture.with_name("tun.rs")
+    src = ("use std::net::SocketAddr;\nuse serde_json::Value;\n"
+           "use vpnte_engine::singbox_config::{self, ConfigError, ConfigInputs, TunParams};\n"
+           "use vpnte_winnet::adapters;\nuse super::{CapturePlan, EngineParts, PassProbe};\n"
+           + between(tun, "/// Any port does:", "/// Lab knob (the lab feature only")
+           + between(tun, "/// The sing-box config of a TUN session", "#[cfg(test)]\nmod tests {"))
+    src += ("pub fn fixture_probe() -> Option<PassProbe> { Some(Box::pin(probe_tun())) }\n"
+            "pub fn fixture_tun_config(plan: &CapturePlan, parts: &EngineParts) "
+            "-> Result<(Value, [u8; 32]), ConfigError> { tun_config(plan, parts) }\n")
+    tun.write_text(src)
     # Speed test through the same measure(), Dials and HTTP clients, without the
     # Win32 atomic document store and its history/run wrapper.
     probes = crate("probes", None,

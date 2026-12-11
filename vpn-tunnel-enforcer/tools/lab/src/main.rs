@@ -10,16 +10,16 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
-use vpnte_base::types::{AdaptiveMode, Creds, Loopback};
+use vpnte_base::types::{AdaptiveMode, Creds, KillSwitchLevel, Loopback};
 use vpnte_core::net::HostPort;
 use vpnte_core::socks5;
-use vpnte_engine::singbox_config::{
-    Capture, ConfigInputs, Listeners, RoutingParts, TunParams, TunStack, Upstream, build,
-    select_mtu,
-};
+use vpnte_engine::singbox_config::{Listeners, RoutingParts, TunStack, Upstream, select_mtu};
 use vpnte_engine::tags::{DNS_REMOTE, PROXY_OUT};
 use vpnte_profiles::emit_singbox::EmitPolicy;
 use vpnte_profiles::uri::parse_uri;
+use vpnte_tunnel::runtime::capture::{
+    self, Capture, CaptureCheck, CapturePlan, EngineParts, Passing, ProxyCapture, TunForm,
+};
 use vpnte_winnet::adapters::TUN_PROBE_V4;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -60,15 +60,50 @@ fn peer() -> Result<Value> {
     }))
 }
 
+/// Only test identities; no adapter or WFP APIs run in this fixture.
+fn plan(name: &str) -> Result<CapturePlan> {
+    let (alias, form, stack) = match name {
+        "proxy" => (
+            PROXY.to_string(),
+            TunForm {
+                dual_stack: false,
+                dns_hijack: false,
+            },
+            TunStack::Mixed,
+        ),
+        "mixed" | "gvisor" => (
+            "labtun0".into(),
+            capture::tun_form(KillSwitchLevel::Off, false),
+            if name == "mixed" {
+                TunStack::Mixed
+            } else {
+                TunStack::Gvisor
+            },
+        ),
+        _ => return Err("unknown capture".into()),
+    };
+    Ok(CapturePlan {
+        alias: Some(alias),
+        form,
+        stack,
+        mtu: select_mtu(false, AdaptiveMode::default(), false),
+        guard: KillSwitchLevel::Off,
+        warnings: vec![],
+    })
+}
+
 /// Production importer -> typed profile -> native emitter -> complete config.
 /// No JSON rewriting after build(). Static target rules are not fabricated.
-fn client(capture: Capture) -> Result<Value> {
+fn config(name: &str) -> Result<Value> {
+    if name == "peer" {
+        return peer();
+    }
+    let plan = plan(name)?;
     let uri = format!("ss://{METHOD}:{}@{PEER}:{PORT}#guest", secret()?);
     let profile = parse_uri(&uri).map_err(|_| io::Error::other("fixture import failed"))?;
     let upstream = Upstream::native(&profile, &EmitPolicy::default())?;
-    let out = build(&ConfigInputs {
+    let parts = EngineParts {
         upstream,
-        capture,
         listeners: Listeners {
             clash_port: 19084,
             clash_secret: format!("controller-{}", secret()?),
@@ -83,7 +118,12 @@ fn client(capture: Capture) -> Result<Value> {
             ..Default::default()
         },
         phys_dns: vec![],
-    })?;
+    };
+    let (out, _) = if name == "proxy" {
+        ProxyCapture::new().config(&plan, &parts)?
+    } else {
+        capture::fixture_tun_config(&plan, &parts)?
+    };
     if out["route"]["final"] != PROXY_OUT
         || out["dns"]["final"] != DNS_REMOTE
         || out["dns"]["servers"].as_array().map(Vec::len) != Some(1)
@@ -92,25 +132,6 @@ fn client(capture: Capture) -> Result<Value> {
         return Err("unexpected engine config, not starting".into());
     }
     Ok(out)
-}
-
-fn config(name: &str) -> Result<Value> {
-    match name {
-        "peer" => peer(),
-        "proxy" => client(Capture::Proxy { port: PROXY }),
-        "mixed" | "gvisor" => client(Capture::Tun(TunParams {
-            alias: "labtun0".into(),
-            mtu: select_mtu(false, AdaptiveMode::default(), false),
-            ipv6: false,
-            dns_hijack: true,
-            stack: if name == "mixed" {
-                TunStack::Mixed
-            } else {
-                TunStack::Gvisor
-            },
-        })),
-        _ => Err("unknown config".into()),
-    }
 }
 
 async fn via_socks(marker: &str, authenticated: bool) -> Result<()> {
@@ -155,8 +176,33 @@ async fn main() -> Result<()> {
             .await?;
             println!("CLIENT authenticated listener ready");
         }
+        "proxy-ready" => {
+            let capture = ProxyCapture::new();
+            let proof = capture
+                .ready(&plan("proxy")?, witness::TIMEOUT, &CancellationToken::new())
+                .await?;
+            if proof.port != Some(PROXY) || capture.check(&proof).await != CaptureCheck::Clear {
+                return Err("mixed inbound not confirmed".into());
+            }
+            println!("CLIENT mixed inbound verified");
+        }
+        "proxy-released" => {
+            if !ProxyCapture::new()
+                .wait_gone(&plan("proxy")?, witness::TIMEOUT, &CancellationToken::new())
+                .await
+            {
+                return Err("mixed inbound still occupied".into());
+            }
+            println!("CLIENT mixed inbound released");
+        }
         "tun-ready" => {
-            // The product's dedicated synthetic probe route: TCP open/close only.
+            let passing =
+                capture::wait_passing(capture::fixture_probe, &CancellationToken::new()).await?;
+            if !matches!(passing, Passing::Answered(_)) {
+                return Err("TUN-bound pass probe unanswered".into());
+            }
+            println!("CLIENT bound TUN probe answered");
+            // Also require a strict TCP connect on a separate port, not a reset.
             let dst = SocketAddr::from((TUN_PROBE_V4, 53));
             drop(TcpStream::connect_timeout(&dst, witness::TIMEOUT)?);
             println!("CLIENT TUN probe ready {dst}");
