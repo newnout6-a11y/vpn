@@ -80,11 +80,20 @@ unsafe impl Send for Registrations {}
 
 impl Drop for Registrations {
     fn drop(&mut self) {
+        let mut detached = true;
         for handle in [self.iface, self.addr] {
             if !handle.is_invalid() {
                 // SAFETY: a handle from a successful registration, cancelled once, never from a callback.
-                let _ = unsafe { CancelMibChangeNotify2(handle) };
+                if let Err(err) = unsafe { CancelMibChangeNotify2(handle) }.ok() {
+                    tracing::warn!(%err, "network notification cancellation not confirmed");
+                    detached = false;
+                }
             }
+        }
+        if !detached {
+            // A callback may still refer to ctx. Retain the single Arc reference
+            // until process exit rather than freeing possibly live memory.
+            return;
         }
         // SAFETY: `ctx` came from `Arc::into_raw` and no callback can run after the cancels above.
         drop(unsafe { Arc::from_raw(self.ctx) });
@@ -170,37 +179,57 @@ async fn watch_loop<F: Future<Output = windows::core::Result<Vec<GaaRow>>>>(
     settle: Duration,
     cancel: &CancellationToken,
 ) {
-    loop {
+    'events: loop {
         tokio::select! {
             () = cancel.cancelled() => return,
             () = tx.closed() => return,
             () = notify.notified() => {}
         }
-        // Every new notification restarts the quiet period.
-        loop {
+        // A read can fail during the last moments of a Wi-Fi handover. Don't
+        // discard that last change or invent a disconnect. One bounded retry
+        // sequence per settled burst, even if there is no further callback.
+        let mut backoff = [100, 250].into_iter();
+        let mut delay = settle;
+        let rows = loop {
             tokio::select! {
+                biased;
                 () = cancel.cancelled() => return,
-                () = tokio::time::sleep(settle) => break,
-                () = notify.notified() => {}
+                () = tx.closed() => return,
+                () = notify.notified() => {
+                    delay = settle;
+                    continue;
+                }
+                () = tokio::time::sleep(delay) => {}
             }
-        }
-        match read().await {
-            Ok(rows) => {
-                let now = signature(&rows);
-                if now != last {
-                    let change = NetChange {
-                        before: last.len(),
-                        after: now.len(),
+            let result = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                () = tx.closed() => return,
+                result = read() => result,
+            };
+            match result {
+                Ok(rows) => break rows,
+                Err(err) => {
+                    tracing::debug!("network change: adapter read failed: {err}");
+                    let Some(ms) = backoff.next() else {
+                        continue 'events;
                     };
-                    last = now;
-                    // A consumer that stops reading must not keep the watch alive past cancel.
-                    tokio::select! {
-                        () = cancel.cancelled() => return,
-                        sent = tx.send(change) => if sent.is_err() { return },
-                    }
+                    delay = Duration::from_millis(ms);
                 }
             }
-            Err(err) => tracing::debug!("network change: adapter read failed: {err}"),
+        };
+        let now = signature(&rows);
+        if now != last {
+            let change = NetChange {
+                before: last.len(),
+                after: now.len(),
+            };
+            last = now;
+            // A consumer that stops reading must not keep the watch alive past cancel.
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                sent = tx.send(change) => if sent.is_err() { return },
+            }
         }
     }
 }
@@ -350,5 +379,73 @@ mod tests {
         };
         assert_eq!(rx.try_recv(), Ok(first));
         assert!(rx.try_recv().is_err(), "the second change was never sent");
+    }
+
+    #[tokio::test]
+    async fn transient_snapshot_failure_does_not_lose_the_final_handover() {
+        let notify = Notify::new();
+        let cancel = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut reads = 0;
+        let before = signature(&[row("Wi-Fi", OPER_UP, 71, &[("192.0.2.1", 24)])]);
+        let read = || {
+            reads += 1;
+            std::future::ready(match reads {
+                1 => Err(windows::core::Error::from_hresult(
+                    windows::Win32::Foundation::E_FAIL,
+                )),
+                2 => Ok(vec![row("Wi-Fi", OPER_UP, 71, &[("192.0.2.7", 24)])]),
+                _ => panic!("a settled snapshot should not be polled"),
+            })
+        };
+        notify.notify_one();
+        let watch = watch_loop(read, &notify, before, &tx, Duration::ZERO, &cancel);
+        let receive_once = async move {
+            let change = rx.recv().await.expect("retry without another callback");
+            assert_eq!(
+                change,
+                NetChange {
+                    before: 1,
+                    after: 1
+                }
+            );
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(watch, receive_once);
+        })
+        .await
+        .expect("watch ends after the receiver closes");
+        assert_eq!(reads, 2);
+    }
+
+    #[tokio::test]
+    async fn a_pending_adapter_read_cannot_hold_the_watch_open() {
+        for close in [true, false] {
+            let notify = Notify::new();
+            let reading = Notify::new();
+            let cancel = CancellationToken::new();
+            let (tx, rx) = mpsc::channel(1);
+            let read = || {
+                reading.notify_one();
+                std::future::pending()
+            };
+            notify.notify_one();
+            let watch = watch_loop(read, &notify, Vec::new(), &tx, Duration::ZERO, &cancel);
+            let stop = async {
+                reading.notified().await;
+                if close {
+                    drop(rx);
+                    None
+                } else {
+                    cancel.cancel();
+                    Some(rx)
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let (_, _receiver) = tokio::join!(watch, stop);
+            })
+            .await
+            .expect("watch ends even if the snapshot never arrives");
+        }
     }
 }
