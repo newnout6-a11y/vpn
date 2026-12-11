@@ -96,10 +96,7 @@ async fn apply(ops: &dyn ProxyOps, action: ProxyAction) -> Result<(), ProxyError
         }
         ProxyAction::Stop(n) => ops.stop(slot(n)?, StopReason::Ui).await.map(drop),
         ProxyAction::Rotate(n) => ops.rotate(slot(n)?, Some("ui".into())).await.map(drop),
-        ProxyAction::StopAll => {
-            ops.stop_all(StopReason::Ui).await;
-            Ok(())
-        }
+        ProxyAction::StopAll => ops.stop_all(StopReason::Ui).await.map(drop),
     }
 }
 

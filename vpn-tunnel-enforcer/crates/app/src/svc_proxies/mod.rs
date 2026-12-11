@@ -80,7 +80,10 @@ impl Proxies {
 
     /// The main VPN stopped: every slot stops.
     pub async fn vpn_stopped(&self) {
-        self.manager.stop_all(StopReason::VpnStop).await;
+        if let Err(err) = self.manager.stop_all(StopReason::VpnStop).await {
+            // The manager still owns the handles and the next stop will try again.
+            tracing::warn!(code = err.code(), "external proxy stop not confirmed");
+        }
     }
 
     /// App exit: every slot stops and the control server closes.
