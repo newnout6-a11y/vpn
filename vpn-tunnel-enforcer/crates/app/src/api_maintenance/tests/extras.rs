@@ -1,27 +1,40 @@
 //! The support archive's own entries (p-noadmin-ui): the event journal and this user's helper
-//! service lines, scrubbed and appended to a finished pack before it takes its place. Temp
+//! service lines, redacted in the one archive transaction. Temp
 //! folders only; no real service is asked (the answer is made here).
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::Path;
 
 use vpnte_service::proto::{ServiceLogLine, ServiceLogWire};
 
 use crate::api_logs::ServiceAnswer;
-use crate::api_maintenance::export::place;
-use crate::api_maintenance::extras::{SERVICE_LOG, gather};
+use crate::api_maintenance::extras::gather;
 use crate::api_settings::test_support::TempDir;
+use tokio_util::sync::CancellationToken;
+use vpnte_core::ops::{OperationRegistry, Source};
+use vpnte_forensics::export::{ExportInputs, ExportProgress, ExportRequest, export_with_cancel};
 
 const USER: &str = "Tester";
 const PUBLIC_IP: &str = "93.184.216.34";
 
-/// A finished pack with one entry, as the forensics export leaves it.
-fn pack(path: &Path) {
-    let mut zip = zip::ZipWriter::new(File::create(path).expect("pack"));
-    zip.start_file("settings.json", zip::write::SimpleFileOptions::default())
-        .expect("entry");
-    zip.write_all(b"{}").expect("body");
-    zip.finish().expect("finish");
+const SERVICE_LOG: &str = "service-log.txt";
+
+async fn export_fixture(root: &Path, cancel: CancellationToken) -> vpnte_base::AppResult<usize> {
+    let (progress, _) = tokio::sync::watch::channel(ExportProgress::default());
+    let request = ExportRequest {
+        dest: root.join("diag.zip"),
+        source: Source::Ui,
+        progress,
+        notices: None,
+        inputs: ExportInputs {
+            user_name: Some(USER.into()),
+            support: gather(root, Some(service(true))),
+            ..Default::default()
+        },
+    };
+    export_with_cancel(&OperationRegistry::new(), request, cancel)
+        .await
+        .map(|done| done.entries)
 }
 
 fn entries(path: &Path) -> Vec<(String, String)> {
@@ -63,86 +76,107 @@ fn service(truncated: bool) -> ServiceAnswer {
     })
 }
 
-/// The journal (older file first) and the service's lines join the pack's own entries; the
-/// user name, public addresses and secret-named fields are masked, a cut-off record is left
-/// out, and the staging file is gone.
+/// The real pack includes redacted service and rotating journals in its
+/// manifest and never replaces an unrelated neighbour used by older builds.
 #[tokio::test]
 async fn the_archive_gets_the_journal_and_the_service_lines() {
     let dir = TempDir::new("support-extras");
     journal(&dir.0);
-    let staging = dir.0.join(".diag.zip.pack");
+    let sibling = dir.0.join(".diag.zip.pack");
     let dest = dir.0.join("diag.zip");
-    pack(&staging);
-    let added = place(
-        staging.clone(),
-        dest.clone(),
-        dir.0.clone(),
-        Some(service(true)),
-        Some(USER.into()),
-    );
-    assert_eq!(added.await.ok(), Some(3));
-    assert!(
-        !staging.exists(),
-        "the staging file took the destination's place"
-    );
-
+    std::fs::write(&sibling, b"not ours").unwrap();
+    let count = export_fixture(&dir.0, CancellationToken::new())
+        .await
+        .unwrap();
     let entries = entries(&dest);
-    let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(count, entries.len());
+    assert_eq!(std::fs::read(&sibling).unwrap(), b"not ours");
+    let names = ["events.1.jsonl", "events.jsonl", SERVICE_LOG];
+    let actual: Vec<_> = entries
+        .iter()
+        .filter(|(n, _)| names.contains(&n.as_str()))
+        .collect();
     assert_eq!(
-        names,
-        [
-            "settings.json",
-            "events.1.jsonl",
-            "events.jsonl",
-            SERVICE_LOG
-        ]
+        actual.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+        names
     );
-    let all: String = entries.iter().map(|(_, b)| b.as_str()).collect();
+    let manifest = &entries
+        .iter()
+        .find(|(n, _)| n == "diagnostics-manifest.json")
+        .unwrap()
+        .1;
+    let manifest: serde_json::Value = serde_json::from_str(manifest).unwrap();
+    for name in names {
+        assert!(
+            manifest["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry == name)
+        );
+    }
+    let all: String = actual.iter().map(|(_, b)| b.as_str()).collect();
     assert!(!all.contains(USER), "{all}");
     assert!(!all.contains(PUBLIC_IP), "{all}");
-    let current = &entries[2].1;
+    let current = &actual[1].1;
     assert_eq!(current.lines().count(), 1, "the cut-off record is left out");
     let record: serde_json::Value = serde_json::from_str(current.trim()).expect("still JSON");
     assert_eq!(record["title"]["args"]["token"], "<redacted>");
-    let log = &entries[3].1;
+    let log = &actual[2].1;
     assert!(log.starts_with("[older lines not included]\n"), "{log}");
     assert!(log.contains("<user>"), "{log}");
     assert!(log.contains("INFO kill switch standard\n"), "{log}");
 }
 
-/// No service lines unless the service answered with them; no journal files, no entries.
+/// No service lines unless the service answered, no journal without an ordinary file.
 #[test]
 fn without_the_service_there_is_no_service_entry() {
     let dir = TempDir::new("support-extras-none");
-    assert!(gather(&dir.0, None, Some(USER)).is_empty());
-    for answer in [ServiceAnswer::NotInstalled, ServiceAnswer::Old] {
-        assert!(gather(&dir.0, Some(answer), Some(USER)).is_empty());
+    for answer in [
+        None,
+        Some(ServiceAnswer::NotInstalled),
+        Some(ServiceAnswer::Old),
+    ] {
+        let logs = gather(&dir.0, answer);
+        assert!(logs.service.is_none() && logs.events.is_none() && logs.previous_events.is_none());
     }
     journal(&dir.0);
-    let names: Vec<&str> = gather(&dir.0, Some(ServiceAnswer::Old), Some(USER))
-        .iter()
-        .map(|e| e.name)
-        .collect();
-    assert_eq!(names, ["events.1.jsonl", "events.jsonl"]);
+    let logs = gather(&dir.0, Some(ServiceAnswer::Old));
+    assert!(logs.events.is_some() && logs.previous_events.is_some() && logs.service.is_none());
 }
 
-/// A pack that cannot take the entries leaves the destination as it was and no staging file.
+#[test]
+fn oversized_journals_are_not_exported_as_a_partial_record() {
+    let dir = TempDir::new("support-extras-bound");
+    journal(&dir.0);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.0.join("events.jsonl"))
+        .unwrap();
+    file.set_len(2 * crate::svc_journal::CAP_BYTES + 1).unwrap();
+    let logs = gather(&dir.0, None);
+    assert!(logs.events.is_none() && logs.previous_events.is_some());
+}
+
+/// A cancellation never replaces a user's earlier archive, nor their adjacent file.
 #[tokio::test]
-async fn a_failed_append_keeps_the_previous_file() {
+async fn cancelled_support_export_preserves_the_previous_file_and_its_neighbours() {
     let dir = TempDir::new("support-extras-fail");
     journal(&dir.0);
-    let staging = dir.0.join(".diag.zip.pack");
+    let sibling = dir.0.join(".diag.zip.pack");
     let dest = dir.0.join("diag.zip");
-    std::fs::write(&staging, b"not a zip").expect("staging");
-    std::fs::write(&dest, b"previous").expect("dest");
-    let placed = place(
-        staging.clone(),
-        dest.clone(),
-        dir.0.clone(),
-        None,
-        Some(USER.into()),
+    std::fs::write(&sibling, b"not ours").unwrap();
+    std::fs::write(&dest, b"previous").unwrap();
+    let token = CancellationToken::new();
+    token.cancel();
+    let err = export_fixture(&dir.0, token).await.unwrap_err();
+    assert_eq!(err.kind, vpnte_base::ErrorKind::Cancelled);
+    assert_eq!(std::fs::read(sibling).unwrap(), b"not ours");
+    assert_eq!(std::fs::read(dest).unwrap(), b"previous");
+    assert!(
+        !std::fs::read_dir(&dir.0)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().ends_with(".partial"))
     );
-    assert!(placed.await.is_err());
-    assert!(!staging.exists());
-    assert_eq!(std::fs::read(&dest).expect("dest"), b"previous");
 }

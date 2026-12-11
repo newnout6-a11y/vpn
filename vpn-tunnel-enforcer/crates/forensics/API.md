@@ -321,7 +321,8 @@ pub const RESOURCE: &str; /* "diagnostics:export": one at a time (Conflict core.
 pub type NoticeSink = Arc<dyn Fn(Notice) + Send + Sync>;
 pub enum RecoveryRead { Trusted(serde_json::Value), Absent, Untrusted }
 pub struct RecoveryArtifact { pub artifact: String, pub file: String, pub read: RecoveryRead }
-#[derive(Clone, Default)] pub struct ExportInputs { pub app_version: String, pub engine_versions: Vec<(String, String)>,
+#[derive(Clone, Default)] pub struct SupportLogs { pub previous_events: Option<String>, pub events: Option<String>, pub service: Option<String> }
+#[derive(Clone, Default)] pub struct ExportInputs { pub support: SupportLogs, pub app_version: String, pub engine_versions: Vec<(String, String)>,
     pub settings: Settings, pub logs_dir: Option<PathBuf>, pub system_diagnostics: Option<serde_json::Value>,
     pub engine_configs: Vec<(String, serde_json::Value)>, pub recovery: Vec<RecoveryArtifact>,
     pub snapshots_dir: Option<PathBuf>, pub capture: Option<Capture>, pub summary_ctx: SummaryCtx,
@@ -331,6 +332,7 @@ pub struct RecoveryArtifact { pub artifact: String, pub file: String, pub read: 
 #[derive(Clone, Copy, Default)] pub struct ExportProgress { pub stage: ExportStage, pub entries: u32, pub bytes: u64 }
 pub struct ExportRequest { pub dest: PathBuf, pub inputs: ExportInputs, pub source: Source,
     pub progress: watch::Sender<ExportProgress>, pub notices: Option<NoticeSink> }
+pub async fn export_with_cancel(ops: &OperationRegistry, request: ExportRequest, cancel: CancellationToken) -> AppResult<ExportResult>;
 pub struct ExportResult { pub path: PathBuf, pub entries: usize, pub excluded: Vec<String>, pub forensics_session: Option<String> }
 pub fn default_file_name(now: UnixMs) -> String;   // vpn-tunnel-enforcer-diagnostics-2026-11-11T07-20-30-123Z.zip
 pub async fn export(ops: &OperationRegistry, request: ExportRequest) -> AppResult<ExportResult>;

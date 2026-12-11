@@ -181,6 +181,23 @@ impl Archive {
         self.write(data)
     }
 
+    /// The app journal is JSONL, not arbitrary log text. Never include a torn last
+    /// record or a malformed line as free text: it can contain a partial credential.
+    pub(super) fn events(&mut self, name: &str, text: &str) -> AppResult<()> {
+        self.start(name)?;
+        for line in text.lines() {
+            self.check()?;
+            let Ok(mut event @ Value::Object(_)) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            self.redactor.json(&mut event, Policy::Log);
+            let mut record = serde_json::to_vec(&event).map_err(AppError::internal)?;
+            record.push(b'\n');
+            self.write(&record)?;
+        }
+        Ok(())
+    }
+
     /// A JSON document, redacted with `policy`, pretty-printed.
     pub(super) fn json(&mut self, name: &str, mut v: Value, policy: Policy) -> AppResult<()> {
         self.redactor.json(&mut v, policy);

@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 use vpnte_base::types::{Level, Notice, UnixMs};
 use vpnte_base::{AppError, AppResult, Msg};
 use vpnte_core::ops::{FeatureKind, OperationRegistry, RunOpts, Source};
@@ -55,6 +56,15 @@ pub struct RecoveryArtifact {
     pub read: RecoveryRead,
 }
 
+/// Optional application and helper logs. Never debug-print the raw text. The archive
+/// chooses fixed entry names and redacts the contents before writing or listing them.
+#[derive(Clone, Default)]
+pub struct SupportLogs {
+    pub previous_events: Option<String>,
+    pub events: Option<String>,
+    pub service: Option<String>,
+}
+
 /// Everything the archive is built from. Crates this one does not depend on hand their parts
 /// over as plain data (CONTRACT §2): probes (system diagnostics), engine / tunnel (the last
 /// generated configs, held in memory only), firewall recovery (validated documents).
@@ -66,6 +76,7 @@ pub struct ExportInputs {
     pub settings: Settings,
     /// The logs directory (`DataDirs::logs`): tails into `app-log.json`, engine logs in full.
     pub logs_dir: Option<PathBuf>,
+    pub support: SupportLogs,
     /// `system-diagnostics.json` (monitoring); `None` when it failed (skipped, logged).
     pub system_diagnostics: Option<Value>,
     /// `(engine, config)` → `runtime-<engine>.json`.
@@ -164,6 +175,16 @@ pub fn default_file_name(now: UnixMs) -> String {
 /// while another export runs, `Cancelled`, `Timeout`, I/O kinds (`Permission` for an unwritable
 /// destination). The destination is untouched unless the result is `Ok`.
 pub async fn export(ops: &OperationRegistry, request: ExportRequest) -> AppResult<ExportResult> {
+    export_with_cancel(ops, request, CancellationToken::new()).await
+}
+
+/// The same operation, observing a caller's token inside the registry's commit fence.
+/// An early cancellation keeps the previous file; a committed archive wins a late one.
+pub async fn export_with_cancel(
+    ops: &OperationRegistry,
+    request: ExportRequest,
+    cancel: CancellationToken,
+) -> AppResult<ExportResult> {
     let ExportRequest {
         dest,
         inputs,
@@ -175,6 +196,7 @@ pub async fn export(ops: &OperationRegistry, request: ExportRequest) -> AppResul
         source,
         resource: Some(RESOURCE.into()),
         timeout: Some(BUDGET),
+        cancel: Some(cancel),
         ..Default::default()
     };
     ops.run(FeatureKind::Export, opts, move |lease| async move {

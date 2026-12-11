@@ -124,20 +124,33 @@ pub(crate) async fn pack(
         () = cancel.cancelled() => None,
         gathered = async { tokio::join!(inputs(&shared), service_lines()) } => Some(gathered),
     };
-    let Some((inputs, service)) = gathered else {
+    let Some((mut inputs, service)) = gathered else {
         publish(&shared, None);
         return Err(AppError::cancelled());
     };
-    // The forensics pack is written to a staging file next to `dest`; the journal and the
-    // service's lines are appended to it before it takes `dest`'s place.
-    let staging = staging_path(&dest);
+    // A single, randomly named create-new partial. The app must not replace a
+    // neighbouring ".name.pack" file or append entries after the manifest is sealed.
+    let root = shared.backend.dirs.root.clone();
+    inputs.support = match blocking(move || Ok(extras::gather(&root, service))).await {
+        Ok(logs) => logs,
+        Err(err) => {
+            publish(&shared, None);
+            return Err(err);
+        }
+    };
     let (progress, mut stages) = watch::channel(ExportProgress::default());
     // The only notice the export sends: its temporary files could not be removed.
     let cleanup_failed = Arc::new(AtomicBool::new(false));
     let flag = cleanup_failed.clone();
-    let notices: NoticeSink = Arc::new(move |_| flag.store(true, Ordering::Relaxed));
+    let notifier = shared.backend.notifier.clone();
+    let notices: NoticeSink = Arc::new(move |notice| {
+        flag.store(true, Ordering::Relaxed);
+        // A failed operation has no ExportDone to carry a warning. A cleanup
+        // problem is still visible even if the initiating page was closed.
+        notifier.notify(notice, None);
+    });
     let request = ExportRequest {
-        dest: staging.clone(),
+        dest: dest.clone(),
         inputs,
         source: Source::Ui,
         progress,
@@ -150,25 +163,13 @@ pub(crate) async fn pack(
             publish(&state, Some(stage));
         }
     });
-    let result = tokio::select! {
-        () = cancel.cancelled() => Err(AppError::cancelled()),
-        result = export::export(&shared.backend.ops, request) => result,
-    };
+    let result = export::export_with_cancel(&shared.backend.ops, request, cancel).await;
     forward.abort();
     let _ = forward.await;
-    let result = match result {
-        Ok(done) => {
-            let root = shared.backend.dirs.root.clone();
-            place(staging, dest.clone(), root, service, None)
-                .await
-                .map(|added| (done, added))
-        }
-        Err(err) => Err(err),
-    };
     publish(&shared, None);
-    let (done, added) = result?;
+    let done = result?;
     tracing::info!(
-        entries = done.entries + added,
+        entries = done.entries,
         excluded = done.excluded.len(),
         "maintenance: diagnostics archive written"
     );
@@ -176,38 +177,6 @@ pub(crate) async fn pack(
         path: dest.display().to_string(),
         cleanup_failed: cleanup_failed.load(Ordering::Relaxed),
     })
-}
-
-/// The staging file of the pack bound for `dest`, in the same folder (the move stays a rename).
-fn staging_path(dest: &Path) -> PathBuf {
-    let name = dest.file_name().map(|n| n.to_string_lossy().into_owned());
-    dest.with_file_name(format!(".{}.pack", name.unwrap_or_default()))
-}
-
-/// Appends the journal of the data folder `root` and the service's lines (`extras::gather`;
-/// `user` = the Windows user name to mask, `None` = `%USERNAME%`) to the finished pack at
-/// `staging` and moves it over `dest`: how many entries were added. On a failure the staging
-/// file goes and `dest` keeps what it held.
-pub(crate) async fn place(
-    staging: PathBuf,
-    dest: PathBuf,
-    root: PathBuf,
-    service: Option<ServiceAnswer>,
-    user: Option<String>,
-) -> AppResult<usize> {
-    blocking(move || {
-        let extras = extras::gather(&root, service, user.as_deref());
-        let placed = extras::append(&staging, &extras, extras::zip_time())
-            .and_then(|()| std::fs::rename(&staging, &dest));
-        match placed {
-            Ok(()) => Ok(extras.len()),
-            Err(err) => {
-                let _ = std::fs::remove_file(&staging);
-                Err(AppError::from(err))
-            }
-        }
-    })
-    .await
 }
 
 /// This user's lines from the helper service while it is installed (through the one gate to

@@ -61,6 +61,19 @@ pub(super) fn write(
         log_tails(&mut a, dir)?;
     }
 
+    for (name, events) in [
+        ("events.1.jsonl", inputs.support.previous_events),
+        ("events.jsonl", inputs.support.events),
+    ] {
+        if let Some(text) = events {
+            a.events(name, &text)?;
+        }
+    }
+    if let Some(lines) = inputs.support.service {
+        let scrubbed = a.redactor.text(&lines, Policy::Log);
+        a.bytes("service-log.txt", scrubbed.as_bytes())?;
+    }
+
     a.stage(ExportStage::System)?;
     let info = system::system_info(
         &rfc3339_ms(now),
