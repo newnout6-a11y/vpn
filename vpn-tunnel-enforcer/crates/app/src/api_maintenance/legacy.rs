@@ -13,11 +13,9 @@ use vpnte_core::store::{Mode, ReadOnlyReason};
 use vpnte_ui::maintenance::{CorruptStore, LegacyDir, LegacyView};
 
 use super::{Shared, project, refused};
+use crate::import::receipt::{MARKER as MIGRATION_MARKER, Marker};
 use crate::support::blocking;
 
-/// The import's commit marker in the data root (written last by `app-import`): the old data is
-/// no longer needed once it exists.
-const MIGRATION_MARKER: &str = "migration.json";
 /// Id of the server list in [`CorruptStore::id`] (the only document holding secrets).
 const PROFILES: &str = "profiles";
 /// The size walk gives up after this many entries (the size is then shown as unknown).
@@ -35,7 +33,8 @@ fn read_view(shared: &Shared) -> LegacyView {
     let backend = &shared.backend;
     let data_dir = old_dir(&backend.dirs.legacy_electron);
     LegacyView {
-        secrets_pending: data_dir.is_some() && locked_at_import(&backend.dirs.root) > 0,
+        secrets_pending: data_dir.is_some()
+            && Marker::read(&backend.dirs.root).is_some_and(|m| m.locked > 0),
         data_dir,
         corrupt: corrupt_stores(backend.servers.mode()),
         cleanup_failures: cleanup_failures(&shared.backend.cleanup.snapshot()),
@@ -77,15 +76,6 @@ fn dir_size(dir: &Path) -> Option<u64> {
         }
     }
     Some(total)
-}
-
-/// Encrypted values the import could not open (`locked` of the import marker).
-fn locked_at_import(root: &Path) -> u64 {
-    std::fs::read(root.join(MIGRATION_MARKER))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|marker| marker.get("locked")?.as_u64())
-        .unwrap_or(0)
 }
 
 /// The server list opened read-only because its file is damaged (it holds keys, so the store
@@ -130,11 +120,11 @@ pub(crate) async fn delete(shared: Arc<Shared>) -> AppResult<()> {
 /// Removes `dirs.legacy_electron` when it is recognisably the old app's own folder: a plain
 /// directory (no link), apart from the new data dir, with the old app's files in it.
 pub(crate) fn remove_old_dir(dirs: &DataDirs) -> AppResult<()> {
-    if !dirs.root.join(MIGRATION_MARKER).is_file() {
+    let Some(marker) = Marker::read(&dirs.root) else {
         return Err(refused("app.maintenance.legacy.importPending"));
-    }
+    };
     // Keys the import could not open live only in the old files: they would go with the folder.
-    if locked_at_import(&dirs.root) > 0 {
+    if marker.locked > 0 {
         return Err(refused("app.maintenance.legacy.keysPending"));
     }
     let dir = &dirs.legacy_electron;
@@ -152,6 +142,9 @@ pub(crate) fn remove_old_dir(dirs: &DataDirs) -> AppResult<()> {
             "app.maintenance.legacy.notOldData",
         )));
     }
+    if !marker.covers(&OldDir::at(dir)) {
+        return Err(refused("app.maintenance.legacy.importPending"));
+    }
     std::fs::remove_dir_all(dir).map_err(io_failure)
 }
 
@@ -167,7 +160,7 @@ fn apart(dir: &Path, root: &Path) -> bool {
 /// The folder holds the old app's documents or its key file (`Local State`), and is not a data
 /// folder of this version (those carry the import marker and a `settings.json` of their own).
 fn looks_like_old_app(dir: &Path) -> bool {
-    !dir.join(MIGRATION_MARKER).exists()
+    matches!(dir.join(MIGRATION_MARKER).try_exists(), Ok(false))
         && (dir.join("Local State").is_file()
             || OldDir::at(dir)
                 .stores_present()

@@ -1,21 +1,17 @@
 //! The orchestration: marker, old directory, key, the steps, notes, marker.
-use std::collections::BTreeMap;
 use std::path::Path;
 
-use serde::Serialize;
 use serde_json::Value;
 use vpnte_automation::hardening;
 use vpnte_automation::tweaks::{self, legacy::LegacySources};
 use vpnte_base::Msg;
-use vpnte_base::types::{UnixMs, now_ms};
 use vpnte_core::legacy::{ChromiumKey, DocError, KeyError, LegacyDir};
 use vpnte_core::paths::{DataDirs, ENV_LEGACY_DIR};
-use vpnte_core::store::{Document, Store, write_atomic};
+use vpnte_core::store::{Document, Store};
 
+pub(super) use super::receipt::MARKER;
+use super::receipt::{Inputs, Marker, write_marker};
 use super::{ImportReport, steps};
-
-/// The commit marker in the data root, written last (storage §6.6).
-pub(super) const MARKER: &str = "migration.json";
 
 /// What the import reads from the machine besides the two directories, injected so that tests
 /// never touch this user's real state.
@@ -82,7 +78,7 @@ pub(super) fn run(dirs: &DataDirs, host: &Host<'_>) -> Option<ImportReport> {
         }
     };
     if present.is_empty() {
-        write_marker(&marker, &Marker::new("none", &adopted));
+        write_marker(&marker, &Marker::empty(&adopted));
         return (adopted != ImportReport::default()).then_some(adopted);
     }
     tracing::info!(stores = present.len(), "importing the old version's data");
@@ -105,6 +101,9 @@ pub(super) struct Ctx<'a> {
     /// Old files that could not be read and new documents that could not be written right now:
     /// no marker, the next start imports again.
     retry: Vec<String>,
+    /// Nonfatal skips (including conflicts) are not an authorization to discard old data.
+    skipped: usize,
+    inputs: Inputs,
 }
 
 impl<'a> Ctx<'a> {
@@ -126,17 +125,25 @@ impl<'a> Ctx<'a> {
             key,
             key_transient,
             retry: Vec::new(),
+            skipped: 0,
+            inputs: Inputs::new(),
         }
     }
 
     /// The old `store` with its secrets opened; `None` when absent or not importable (noted).
     pub fn open(&mut self, store: &str) -> Option<Value> {
         let file = format!("{store}.json");
-        match self.legacy.read(store) {
+        match self.legacy.read_stamped(store) {
             Ok(None) => None,
-            Ok(Some(doc)) => {
+            Ok(Some((doc, stamp))) => {
+                self.inputs.insert(file.clone(), stamp);
                 let opened = doc.open(self.key.as_ref());
                 self.report.locked += opened.locked.len() + opened.invalid.len();
+                // Do not publish a partial document just because Local State is busy today.
+                if self.key_transient && !opened.locked.is_empty() {
+                    self.retry.push(file);
+                    return None;
+                }
                 Some(opened.value)
             }
             // Held by another program, or a permission problem: worth another try.
@@ -146,6 +153,7 @@ impl<'a> Ctx<'a> {
                 None
             }
             Err(err) => {
+                self.skipped += 1;
                 tracing::warn!(%err, store, "old file not imported");
                 let key = match err {
                     DocError::Newer { .. } => "app.import.fileNewer",
@@ -170,9 +178,18 @@ impl<'a> Ctx<'a> {
         if self.retry.contains(&main) {
             return None;
         }
-        match self.legacy.read_backup(store) {
-            Ok(doc) => doc.map(|doc| doc.open(self.key.as_ref()).value),
+        match self.legacy.read_backup_stamped(store) {
+            Ok(doc) => doc.map(|(doc, stamp)| {
+                self.inputs.insert(format!("{main}.bak"), stamp);
+                doc.open(self.key.as_ref()).value
+            }),
+            Err(DocError::Io(err)) => {
+                tracing::warn!(%err, store, "old backup not readable");
+                self.retry.push(format!("{main}.bak"));
+                None
+            }
             Err(err) => {
+                self.skipped += 1;
                 tracing::warn!(%err, store, "old backup not imported");
                 None
             }
@@ -190,14 +207,33 @@ impl<'a> Ctx<'a> {
         if doc == T::default() {
             return;
         }
-        if self.root.join(T::FILE).exists() {
-            tracing::info!(file = T::FILE, "kept: the new data dir has it already");
-            return;
-        }
-        match Store::<T>::open(self.root).replace(doc) {
-            Ok(()) => self.imported(T::FILE, rows),
+        match Store::<T>::install_new(self.root, &doc) {
+            Ok(true) => self.imported(T::FILE, rows),
+            Ok(false) => self.kept(T::FILE),
             Err(err) => self.write_failed(T::FILE, &err),
         }
+    }
+
+    /// An existing target is not evidence that the old value made it to the new store.
+    pub fn kept(&mut self, file: &str) {
+        tracing::info!(file, "existing target kept; source not retired");
+        self.skipped += 1;
+        if file == vpnte_core::settings::Settings::FILE {
+            // Last document installed: a genuine edit, or interruption before the marker.
+            // Never replace, merge or stamp completion without evidence.
+            self.retry.push(file.to_owned());
+        }
+    }
+
+    pub fn waiting_for(&self, stores: &[&str]) -> bool {
+        self.retry.iter().any(|file| {
+            file.strip_suffix(".json")
+                .is_some_and(|s| stores.contains(&s))
+        })
+    }
+
+    pub fn ready(&self) -> bool {
+        self.retry.is_empty()
     }
 
     /// A new document could not be written: the next start imports again.
@@ -222,7 +258,10 @@ impl Ctx<'_> {
             self.note(Msg::new("app.import.leftovers").arg("files", leftovers.join(", ")));
         }
         if self.retry.is_empty() {
-            write_marker(marker, &Marker::new("electron", &self.report));
+            write_marker(
+                marker,
+                &Marker::electron(&self.report, self.skipped, self.inputs),
+            );
         } else {
             tracing::warn!(files = ?self.retry, "import incomplete; retried at the next start");
             let files = self.retry.join(", ");
@@ -238,45 +277,5 @@ impl Ctx<'_> {
             "old version's data imported"
         );
         self.report
-    }
-}
-
-/// `migration.json`: when and what was imported (no notes, no secrets).
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Marker {
-    schema_version: u32,
-    imported_at: UnixMs,
-    /// `electron` = the old directory was imported, `none` = there was nothing to import.
-    source: &'static str,
-    imported: BTreeMap<String, usize>,
-    locked: usize,
-    dropped: usize,
-}
-
-impl Marker {
-    fn new(source: &'static str, report: &ImportReport) -> Self {
-        Self {
-            schema_version: 1,
-            imported_at: now_ms(),
-            source,
-            imported: report.imported.iter().cloned().collect(),
-            locked: report.locked,
-            dropped: report.dropped,
-        }
-    }
-}
-
-/// Writes the marker atomically. A failure only means the next start imports again, which
-/// changes nothing that was written now.
-fn write_marker(path: &Path, marker: &Marker) {
-    let written = serde_json::to_vec_pretty(marker)
-        .map_err(std::io::Error::other)
-        .and_then(|mut bytes| {
-            bytes.push(b'\n');
-            write_atomic(path, &bytes)
-        });
-    if let Err(err) = written {
-        tracing::warn!(%err, "import marker not written; the import runs again next start");
     }
 }

@@ -18,7 +18,9 @@ use super::super::run::Ctx;
 pub(super) fn import(cx: &mut Ctx<'_>, settings: Option<&Value>) {
     let picker = cx.open("server-picker");
     let groups = cx.open("server-groups");
-    if picker.is_none() && groups.is_none() && settings.is_none() {
+    if cx.waiting_for(&["settings", "server-picker", "server-groups"])
+        || (picker.is_none() && groups.is_none() && settings.is_none())
+    {
         return;
     }
     let (mut doc, report) =
@@ -34,11 +36,14 @@ pub(super) fn import(cx: &mut Ctx<'_>, settings: Option<&Value>) {
     {
         return cx.write_failed(ServersDoc::FILE, &err);
     }
+    if doc.profiles.is_empty() && doc.groups.is_empty() {
+        return;
+    }
     let servers = Servers::open(cx.root);
     match servers.import_legacy(doc) {
         Ok(true) => {}
         Ok(false) => {
-            tracing::info!("kept: the new server list has entries already");
+            cx.kept(ServersDoc::FILE);
             return;
         }
         Err(err) => return cx.write_failed(ServersDoc::FILE, &err),

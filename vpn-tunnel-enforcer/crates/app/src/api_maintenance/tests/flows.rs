@@ -337,10 +337,27 @@ fn old_data_directory_is_removed_only_when_safe() {
         pending.user_msg().key,
         "app.maintenance.legacy.importPending"
     );
-    std::fs::write(dirs.root.join("migration.json"), r#"{"locked":2}"#).expect("marker");
+    let write =
+        |text: &str| std::fs::write(dirs.root.join("migration.json"), text).expect("marker");
+    for bad in ["{", "{}", r#"{"locked":0}"#, &" ".repeat(65_537)] {
+        write(bad);
+        assert_eq!(
+            remove_old_dir(&dirs)
+                .expect_err("not a receipt")
+                .user_msg()
+                .key,
+            "app.maintenance.legacy.importPending"
+        );
+    }
+    let mut previous = serde_json::json!({
+        "schemaVersion": 1, "source": "electron", "locked": 2, "dropped": 0,
+        "imported": {"settings.json":1}, "importedAt": vpnte_base::types::now_ms()
+    });
+    write(&previous.to_string());
     let keys = remove_old_dir(&dirs).expect_err("keys still in the old files");
     assert_eq!(keys.user_msg().key, "app.maintenance.legacy.keysPending");
-    std::fs::write(dirs.root.join("migration.json"), r#"{"locked":0}"#).expect("marker");
+    previous["locked"] = serde_json::json!(0);
+    write(&previous.to_string());
     let foreign = remove_old_dir(&dirs).expect_err("not the old app's folder");
     assert_eq!(foreign.kind, ErrorKind::Validation);
     assert!(
@@ -349,6 +366,13 @@ fn old_data_directory_is_removed_only_when_safe() {
     );
 
     std::fs::write(dirs.legacy_electron.join("Local State"), "{}").expect("key file");
+    assert!(
+        remove_old_dir(&dirs).is_err(),
+        "a key file alone proves no import"
+    );
+    std::fs::write(dirs.legacy_electron.join("settings.json"), "{}").expect("old settings");
+    previous["importedAt"] = serde_json::json!(vpnte_base::types::now_ms());
+    write(&previous.to_string());
     remove_old_dir(&dirs).expect("removed");
     assert!(!dirs.legacy_electron.exists());
     remove_old_dir(&dirs).expect("already gone is fine");

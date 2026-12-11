@@ -304,7 +304,11 @@ fn existing_new_documents_are_kept() {
     assert_eq!(std::fs::read(fx.new.0.join("settings.json")).unwrap(), mine);
     assert_eq!(rows(&report, "profiles.json"), Some(1));
 
-    std::fs::remove_file(fx.new.0.join(MARKER)).unwrap();
+    assert!(
+        !fx.new.0.join(MARKER).exists(),
+        "no evidence of settings import"
+    );
+    assert!(note(&report, "app.import.retry").is_some());
     let servers = std::fs::read(fx.new.0.join("profiles.json")).unwrap();
     let again = run(&fx.dirs(), &host(false)).unwrap();
     assert_eq!(rows(&again, "profiles.json"), None, "{again:?}");
@@ -335,6 +339,142 @@ fn a_held_old_file_is_retried_at_the_next_start() {
     assert_eq!(rows(&report, "settings.json"), Some(1));
     assert_eq!(fx.doc("settings.json")["locale"], "en");
     assert!(fx.new.0.join(MARKER).exists());
+}
+
+fn hold(fx: &Fixture, name: &str) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(fx.old.0.join(name))
+        .unwrap()
+}
+
+#[test]
+fn pending_preferences_survive_bootstrap_then_import() {
+    use vpnte_base::types::KillSwitchLevel;
+    use vpnte_core::settings::RoutingMode;
+    let fx = Fixture::new("deferred-boot");
+    fx.store(
+        "settings",
+        &json!({"settings":{"advancedMode":true, "routingMode":"soft"}}),
+    );
+    fx.store("granular-kill-switch", &json!({"killSwitchLevel":"strict"}));
+    fx.store("i18n", &json!({"locale":"en"}));
+    let before = fx.old_files();
+    let held = hold(&fx, "i18n.json");
+    for _ in 0..2 {
+        let report = run(&fx.dirs(), &host(false)).unwrap();
+        assert!(note(&report, "app.import.retry").is_some());
+        assert_eq!(rows(&report, "settings.json"), None);
+        let seed = crate::svc_core::startup_settings(&fx.new.0, false, KillSwitchLevel::Strict);
+        assert!(seed.read(|s| s.log_key.is_some()));
+        assert_eq!(seed.read(|s| s.routing_mode), RoutingMode::Soft);
+        assert_eq!(seed.read(|s| s.kill_switch), KillSwitchLevel::Strict);
+        seed.update(|s| s.kill_switch = KillSwitchLevel::Strict)
+            .unwrap();
+        assert!(
+            !seed.path().exists(),
+            "no bootstrap file to shadow the retry"
+        );
+        assert!(!fx.new.0.join(MARKER).exists());
+    }
+    drop(held);
+    let report = run(&fx.dirs(), &host(false)).unwrap();
+    assert_eq!(rows(&report, "settings.json"), Some(1));
+    let settings = crate::svc_core::startup_settings(&fx.new.0, false, KillSwitchLevel::Strict);
+    assert!(settings.read(|s| s.advanced_mode && s.log_key.is_some()));
+    assert_eq!(fx.doc("settings.json")["locale"], "en");
+    assert_eq!(fx.doc("settings.json")["killSwitch"], "strict");
+    assert_eq!(fx.old_files(), before);
+    assert!(run(&fx.dirs(), &host(false)).is_none());
+}
+
+#[test]
+fn a_real_edit_while_waiting_does_not_authorize_discard() {
+    use vpnte_base::types::KillSwitchLevel;
+    let fx = Fixture::new("actual-edit");
+    fx.store("settings", &json!({"settings":{"advancedMode":true}}));
+    fx.store("i18n", &json!({"locale":"en"}));
+    let held = hold(&fx, "i18n.json");
+    run(&fx.dirs(), &host(false)).unwrap();
+    let boot = crate::svc_core::startup_settings(&fx.new.0, false, KillSwitchLevel::Off);
+    boot.update(|s| s.minimize_to_tray = false).unwrap();
+    let mine = std::fs::read(boot.path()).unwrap();
+    drop(boot);
+    drop(held);
+    for _ in 0..2 {
+        let report = run(&fx.dirs(), &host(false)).unwrap();
+        assert!(note(&report, "app.import.retry").is_some());
+        assert_eq!(rows(&report, "settings.json"), None);
+        let boot = crate::svc_core::startup_settings(&fx.new.0, false, KillSwitchLevel::Off);
+        assert_eq!(std::fs::read(boot.path()).unwrap(), mine);
+        assert!(!fx.new.0.join(MARKER).exists());
+    }
+}
+
+#[test]
+fn held_group_store_never_publishes_incomplete_profiles() {
+    let fx = Fixture::new("deferred-profiles");
+    encrypted_install(&fx);
+    let before = fx.old_files();
+    let held = hold(&fx, "server-groups.json");
+    let report = run(&fx.dirs(), &host(false)).unwrap();
+    assert_eq!(rows(&report, "profiles.json"), None);
+    assert!(!fx.new.0.join("profiles.json").exists());
+    drop(held);
+    let report = run(&fx.dirs(), &host(false)).unwrap();
+    assert_eq!(rows(&report, "profiles.json"), Some(1));
+    assert_eq!(fx.doc("profiles.json")["activeProfileId"], "p1");
+    assert_eq!(fx.old_files(), before);
+}
+
+#[test]
+fn a_new_receipt_refuses_changed_or_partial_sources() {
+    use super::receipt::Marker;
+    use vpnte_core::legacy::LegacyDir;
+    let fx = Fixture::new("receipt");
+    let old = LegacyDir::at(&fx.old.0);
+    fx.store("i18n", &json!({"locale":"en"}));
+    run(&fx.dirs(), &host(false)).unwrap();
+    let marker = Marker::read(&fx.new.0).unwrap();
+    assert!(marker.covers(&old));
+    let valid = fx.doc(MARKER);
+    fx.store("i18n", &json!({"locale":"ru"}));
+    assert!(!marker.covers(&old));
+    fx.store("i18n", &json!({"locale":"en"}));
+    for (field, value) in [
+        ("locked", json!(1)),
+        ("dropped", json!(1)),
+        ("skipped", json!(1)),
+        ("source", json!("none")),
+        ("inputs", json!({})),
+        ("schemaVersion", json!(99)),
+    ] {
+        let mut partial = valid.clone();
+        partial[field] = value;
+        std::fs::write(fx.new.0.join(MARKER), partial.to_string()).unwrap();
+        assert!(
+            !Marker::read(&fx.new.0).is_some_and(|m| m.covers(&old)),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn an_interrupted_commit_does_not_guess_which_preferences_to_keep() {
+    let fx = Fixture::new("interrupted");
+    fx.store("settings", &json!({"settings":{"advancedMode":true}}));
+    run(&fx.dirs(), &host(false)).unwrap();
+    std::fs::remove_file(fx.new.0.join(MARKER)).unwrap();
+    let bytes = std::fs::read(fx.new.0.join("settings.json")).unwrap();
+    let report = run(&fx.dirs(), &host(false)).unwrap();
+    assert_eq!(rows(&report, "settings.json"), None);
+    assert_eq!(
+        std::fs::read(fx.new.0.join("settings.json")).unwrap(),
+        bytes
+    );
+    assert!(!fx.new.0.join(MARKER).exists());
 }
 
 /// Storage §7.3 "legacy direct path", offline: an empty old list with a direct input that the

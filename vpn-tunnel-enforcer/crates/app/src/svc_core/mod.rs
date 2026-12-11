@@ -16,7 +16,7 @@ use vpnte_core::ops::OperationRegistry;
 use vpnte_core::paths::DataDirs;
 use vpnte_core::redact;
 use vpnte_core::settings::{RoutingMode, Settings};
-use vpnte_core::store::{Document, Store};
+use vpnte_core::store::Store;
 use vpnte_engine::routing::RulesDoc;
 use vpnte_engine::routing::rulesets::{RuleSetService, RuleSetsDoc};
 use vpnte_probes::geo::Geo;
@@ -59,15 +59,12 @@ pub(crate) fn build_in(args: &Args, dirs: DataDirs) -> AppResult<Arc<Backend>> {
     );
 
     let import = crate::import::import_if_needed(&dirs);
-    let fresh = !dirs.root.join(Settings::FILE).exists();
-    let settings = Arc::new(Store::<Settings>::open(&dirs.root));
-    // Tunnel mode can run from the first start: the helper service is installed (NOADMIN §0, the
-    // installer adds it) or this process is elevated.
-    first_start(
-        &settings,
-        fresh,
+    let protection = Arc::new(Store::<ProtectionDoc>::open(&dirs.root));
+    let settings = Arc::new(startup_settings(
+        &dirs.root,
         elevated || crate::boot::service::installed(),
-    );
+        protection.read(|doc| doc.settings.level),
+    ));
     logging::set_debug(settings.read(|s| s.ui.debug_log));
 
     let ops = OperationRegistry::new();
@@ -81,7 +78,7 @@ pub(crate) fn build_in(args: &Args, dirs: DataDirs) -> AppResult<Arc<Backend>> {
             &dirs.root,
             dirs.resources.clone(),
         )),
-        protection: Arc::new(Store::<ProtectionDoc>::open(&dirs.root)),
+        protection,
         themes: Arc::new(Store::<ThemesDoc>::open(&dirs.root)),
         soft: Arc::new(Store::<SoftDoc>::open(&dirs.root)),
         cleanup: Arc::new(Store::<CleanupMarker>::open(&dirs.root)),
@@ -235,6 +232,40 @@ const APP: &[(&str, &str)] = &[
         include_str!("../../locales/p-fix-review2.en.json"),
     ),
 ];
+
+/// If an import is waiting for a file, keep bootstrap defaults and the log key in memory
+/// rather than claiming settings.json. Seed the protection mirror too: Guard::new otherwise
+/// materializes an empty preferences file. A later real edit is persisted normally and wins.
+pub(crate) fn startup_settings(
+    root: &std::path::Path,
+    can_tunnel: bool,
+    level: vpnte_base::types::KillSwitchLevel,
+) -> Store<Settings> {
+    let pending = !root.join(crate::import::receipt::MARKER).is_file();
+    let mut fresh = false;
+    let settings = Store::<Settings>::open_with_initial(root, || {
+        fresh = true;
+        let mut seed = Settings::default();
+        if pending {
+            seed.kill_switch = level;
+            if !can_tunnel {
+                seed.routing_mode = RoutingMode::Soft;
+            }
+            seed.ensure_log_key();
+        }
+        seed
+    });
+    if pending {
+        // Existing user data also stays byte-for-byte unchanged on a conflict. An
+        // ephemeral key need not be persisted merely to initialize diagnostics.
+        if let Some(key) = settings.snapshot().ensure_log_key() {
+            redact::set_ip_key(&key);
+        }
+    } else {
+        first_start(&settings, fresh, can_tunnel);
+    }
+    settings
+}
 
 /// First-start settings and the log pseudonym key. A read-only `settings.json` (newer version,
 /// unreadable) must not stop the start: the key then lives in memory only (B28).

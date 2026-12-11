@@ -8,6 +8,7 @@
 //! and DPAPI runs as the user.
 use vpnte_base::Msg;
 
+pub(crate) mod receipt;
 mod run;
 mod steps;
 #[cfg(test)]

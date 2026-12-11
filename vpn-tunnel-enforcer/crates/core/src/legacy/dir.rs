@@ -1,4 +1,5 @@
 //! The old Electron build's data dir, opened strictly read-only.
+use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -73,11 +74,26 @@ impl LegacyDir {
 
     /// Reads and admits `<store>.json`; `Ok(None)` when the file does not exist.
     pub fn read(&self, store: &str) -> Result<Option<LegacyDoc>, DocError> {
+        self.read_stamped(store).map(|d| d.map(|(doc, _)| doc))
+    }
+
+    /// The digest binds the migration receipt to the exact admitted input bytes, before
+    /// decryption. It is not an authentication tag and is never a substitute for user consent.
+    pub fn read_stamped(&self, store: &str) -> Result<Option<(LegacyDoc, String)>, DocError> {
         self.read_file(store, &format!("{store}.json"))
     }
 
     /// Reads `<store>.json.bak`, the previous good copy the live-check history kept (storage §2.4 H2).
     pub fn read_backup(&self, store: &str) -> Result<Option<LegacyDoc>, DocError> {
+        self.read_backup_stamped(store)
+            .map(|d| d.map(|(doc, _)| doc))
+    }
+
+    /// Like read_stamped for a rolling backup.
+    pub fn read_backup_stamped(
+        &self,
+        store: &str,
+    ) -> Result<Option<(LegacyDoc, String)>, DocError> {
         self.read_file(store, &format!("{store}.json.bak"))
     }
 
@@ -86,7 +102,7 @@ impl LegacyDir {
         chromium_key(&self.path)
     }
 
-    fn read_file(&self, store: &str, file: &str) -> Result<Option<LegacyDoc>, DocError> {
+    fn read_file(&self, store: &str, file: &str) -> Result<Option<(LegacyDoc, String)>, DocError> {
         if !STORES.iter().any(|(name, _)| *name == store) {
             return Err(DocError::Unregistered(store.to_owned()));
         }
@@ -106,6 +122,7 @@ impl LegacyDir {
         if bytes.len() as u64 > MAX_DOC_BYTES {
             return Err(DocError::TooLarge);
         }
-        LegacyDoc::parse(store, &bytes).map(Some)
+        let doc = LegacyDoc::parse(store, &bytes)?;
+        Ok(Some((doc, hex::encode(Sha256::digest(&bytes)))))
     }
 }

@@ -31,7 +31,7 @@ mod servers;
 /// learning cache its crate has no importer for; the install secret is generated anew).
 pub(super) fn all(cx: &mut Ctx<'_>) {
     let settings = cx.open("settings");
-    settings_docs(cx, settings.as_ref());
+    let pending = settings_docs(cx, settings.as_ref());
     servers::import(cx, settings.as_ref());
     rules(cx);
     history(cx);
@@ -39,11 +39,18 @@ pub(super) fn all(cx: &mut Ctx<'_>) {
     probes(cx);
     live_checks(cx);
     forensics(cx);
+    // Last document before the receipt: a transient failure elsewhere must not create
+    // settings that could be mistaken for a competing user edit on the next launch.
+    if cx.ready()
+        && let Some(settings) = pending
+    {
+        cx.write_new(settings, 1);
+    }
 }
 
 /// `settings.json` (with `i18n`, `themes`, `notification-prefs` and the kill-switch level of
 /// `granular-kill-switch`), `protection.json` and `themes.json`.
-fn settings_docs(cx: &mut Ctx<'_>, old: Option<&Value>) {
+fn settings_docs(cx: &mut Ctx<'_>, old: Option<&Value>) -> Option<Settings> {
     let granular = cx.open("granular-kill-switch");
     let i18n = cx.open("i18n");
     let themes = cx.open("themes");
@@ -56,7 +63,9 @@ fn settings_docs(cx: &mut Ctx<'_>, old: Option<&Value>) {
         .as_ref()
         .and_then(|g| g.get("killSwitchLevel"))
         .and_then(Value::as_str);
-    if old.is_some() || granular.is_some() {
+    if (old.is_some() || granular.is_some())
+        && !cx.waiting_for(&["settings", "granular-kill-switch"])
+    {
         let (protection, dropped) = ProtectionDoc::from_legacy(granular.as_ref(), flag);
         cx.report.dropped += dropped;
         let rows = protection.settings.exceptions.len().max(1);
@@ -69,8 +78,19 @@ fn settings_docs(cx: &mut Ctx<'_>, old: Option<&Value>) {
         let rows = doc.custom_themes.len();
         cx.write_new(doc, rows);
     }
-    if old.is_none() && i18n.is_none() && themes.is_none() && prefs.is_none() {
-        return;
+    if cx.waiting_for(&[
+        "settings",
+        "granular-kill-switch",
+        "i18n",
+        "themes",
+        "notification-prefs",
+    ]) || (old.is_none()
+        && granular.is_none()
+        && i18n.is_none()
+        && themes.is_none()
+        && prefs.is_none())
+    {
+        return None;
     }
     let (mut settings, warnings) = old.map(Settings::from_legacy).unwrap_or_default();
     cx.report.notes.extend(warnings);
@@ -87,7 +107,7 @@ fn settings_docs(cx: &mut Ctx<'_>, old: Option<&Value>) {
         cx.report.locked += 1;
     }
     unelevated(cx, &mut settings);
-    cx.write_new(settings, 1);
+    Some(settings)
 }
 
 /// NOADMIN §0 / §2: an app that is not elevated has no TUN and no WFP. The old app always ran
@@ -118,7 +138,9 @@ fn rules(cx: &mut Ctx<'_>) {
     let domain = cx.open("domain-routing");
     let dns = cx.open("dns-profiles");
     let split = cx.open("split-tunnel");
-    if domain.is_none() && dns.is_none() && split.is_none() {
+    if cx.waiting_for(&["domain-routing", "dns-profiles", "split-tunnel"])
+        || (domain.is_none() && dns.is_none() && split.is_none())
+    {
         return;
     }
     let (doc, warnings) = RulesDoc::from_legacy(domain.as_ref(), dns.as_ref(), split.as_ref());
