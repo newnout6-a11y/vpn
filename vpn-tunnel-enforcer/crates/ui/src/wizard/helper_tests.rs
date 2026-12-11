@@ -33,6 +33,7 @@ fn root() -> Element {
         model,
         check: use_job(),
         detect: use_job(),
+        apply: use_job(),
     };
     rsx! {
         StepBody { ctx, title_id: "wz-title".to_string() }

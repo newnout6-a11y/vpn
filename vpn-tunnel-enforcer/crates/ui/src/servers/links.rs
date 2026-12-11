@@ -180,19 +180,18 @@ fn finish_read(
     f.reading = false;
     match result {
         Ok(Some(text)) => {
-            f.input = text;
-            f.error = None;
-            f.from_link = false;
             // A QR code can name a different provider. Never send that provider
             // an earlier draft's headers or HWID; the chosen local group stays.
             if matches!(source, Source::QrFile | Source::QrScreen) {
+                f.input = text;
+                f.error = None;
+                f.from_link = false;
                 f.request = super::model::SubscriptionRequest {
                     from_outside: true,
                     ..Default::default()
                 };
             } else {
-                // A clipboard paste or a key file is like typing.
-                f.request.from_outside = false;
+                f.edit_input(text);
             }
         }
         Ok(None) => {}
@@ -234,6 +233,52 @@ mod tests {
             assert!(f.request.headers.is_empty());
             assert!(!f.request.send_hwid);
         }
+    }
+
+    #[test]
+    fn changing_provider_via_paste_or_file_leaves_request_data_behind() {
+        for source in [Source::Clipboard, Source::File] {
+            for new in [
+                "https://b.example/sub",
+                "http://a.example/sub",
+                "https://a.example:8080/sub",
+                "hiddify://import/https://b.example/new",
+                "key list",
+                "",
+            ] {
+                let mut f = draft();
+                finish_read(&mut f, source, Ok(Some(new.into())));
+                assert_eq!(f.target, draft().target);
+                assert_eq!(f.input, new);
+                assert_eq!(f.request, SubscriptionRequest::default());
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_correction_or_first_paste_keeps_the_chosen_request_data() {
+        for old in ["https://a.example/sub", ""] {
+            let mut f = draft();
+            f.input = old.into();
+            finish_read(
+                &mut f,
+                Source::Clipboard,
+                Ok(Some("https://A.example/new?q=1".into())),
+            );
+            assert_eq!(f.request, draft().request);
+        }
+    }
+
+    #[test]
+    fn a_duplicate_paste_does_not_change_the_origin_of_a_handed_over_link() {
+        let mut f = draft();
+        f.linked("https://a.example/sub".into());
+        finish_read(
+            &mut f,
+            Source::Clipboard,
+            Ok(Some(" https://a.example/sub ".into())),
+        );
+        assert!(f.request.from_outside && f.from_link);
     }
 
     #[test]

@@ -42,10 +42,7 @@ pub(crate) fn AddDialog() -> Element {
         .map(|&d| (d, device_label(d).to_owned()))
         .collect();
     let error = f.error.as_ref().map(|e| tr(&e.msg));
-    let help = f
-        .error
-        .as_ref()
-        .and_then(|e| help_for(&e.msg.key, f.request.send_hwid));
+    let help = current_help(&f);
     let blank = f.input.trim().is_empty();
     let mut close = move || {
         open.set(false);
@@ -92,12 +89,9 @@ pub(crate) fn AddDialog() -> Element {
                         TextArea {
                             value: f.input.clone(),
                             oninput: move |text: String| {
-                                let mut f = form.write();
-                                f.input = text;
-                                f.error = None;
-                                f.from_link = false;
-                                // Edited by hand: the user vouches for the address now.
-                                f.request.from_outside = false;
+                                if *open.peek() {
+                                    form.write().edit_input(text);
+                                }
                             },
                             rows: 4,
                             placeholder: t!("servers.addPlaceholder"),
@@ -117,7 +111,13 @@ pub(crate) fn AddDialog() -> Element {
                         Some(Help::HwidRetry) => rsx! {
                             Button { kind: ButtonKind::Ghost, small: true,
                                 onclick: move |_| {
-                                    if !form.peek().reading && !form.peek().busy {
+                                    // The old button can still dispatch after an edit.
+                                    let offered = {
+                                        let current = form.peek();
+                                        *open.peek() && !current.reading && !current.busy
+                                            && current_help(&current) == Some(Help::HwidRetry)
+                                    };
+                                    if offered {
                                         form.write().request.send_hwid = true;
                                         a_retry.add();
                                     }
@@ -201,6 +201,12 @@ pub(crate) const NEEDS_HWID: [&str; 4] = [
     "servers.fetch.said",
     "servers.fetch.placeholder",
 ];
+
+fn current_help(f: &super::state::AddForm) -> Option<Help> {
+    f.error
+        .as_ref()
+        .and_then(|e| help_for(&e.msg.key, f.request.send_hwid))
+}
 
 /// The help for the error `key`; the HWID retry only while the switch is off.
 pub(crate) fn help_for(key: &str, send_hwid: bool) -> Option<Help> {

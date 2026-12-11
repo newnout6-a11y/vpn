@@ -388,3 +388,49 @@ async fn an_open_comparison_discards_gone_disabled_and_placeholder_rows_before_s
     assert_eq!(&*api.batch_ids.borrow(), &["s1"]);
     assert_eq!(crate::servers::present::counts(&api.state.borrow()), (1, 4));
 }
+
+// AddDialog also mounts the native QR-on-screen toolbar on Windows.
+// Its desktop context is absent in a VirtualDom-only test.
+#[cfg(not(windows))]
+#[tokio::test(start_paused = true)]
+async fn stale_retry_on_add_does_not_enable_hwid_for_a_replacement() {
+    use crate::servers::add::AddDialog;
+    use crate::test_support::{attr, button, input};
+    use crate::widgets::{Toasts, UiError};
+    use dioxus::core::Mutations;
+
+    fn root() -> Element {
+        let api = use_context::<Rc<FakeApi>>();
+        let mut store = crate::servers::page::use_store(api.as_ref());
+        let toasts = Toasts::use_provider();
+        use_context_provider(|| {
+            store.add_open.set(true);
+            let mut add = store.add.write();
+            add.input = "https://panel.example/sub/hwid".into();
+            add.error = Some(UiError {
+                kind: ErrorKind::Validation,
+                msg: vpnte_base::Msg::new("servers.fetch.hwidRequired"),
+            });
+            drop(add);
+            Actions { store, api, toasts }
+        });
+        rsx! { AddDialog {} }
+    }
+
+    crate::test_locales::init_locales();
+    dioxus::html::set_event_converter(Box::new(dioxus::html::SerializedHtmlEventConverter));
+    let api = fake();
+    let mut dom = VirtualDom::new(root).with_root_context(api.clone());
+    let mut mount = Mutations::default();
+    dom.rebuild(&mut mount);
+    let retry = button(&dom, &mount, "ui.servers.add.hwidRetry");
+    let field = attr(&dom, &mount, "placeholder", "servers.addPlaceholder");
+    input(&dom, field, "https://other.example/new");
+    click(&dom, retry);
+    settle(&mut dom, 5, 10).await;
+    assert_eq!(
+        api.adds.get(),
+        0,
+        "stale button must not submit the edited draft"
+    );
+}

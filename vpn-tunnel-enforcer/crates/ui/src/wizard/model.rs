@@ -163,14 +163,16 @@ impl Model {
     }
 
     /// An edit: the text is no longer the checked one, and a check in flight no longer counts.
-    pub fn edit_key(&mut self, text: String) {
+    /// Returns whether there was a real edit (an identical input event must not cancel the job).
+    pub fn edit_key(&mut self, text: String) -> bool {
         if text == self.key_text.0 {
-            return;
+            return false;
         }
         self.key_text = KeyText(text);
         self.key = KeyStatus::Idle;
         self.send_hwid = false;
         self.seq += 1;
+        true
     }
 
     /// The provider serves this subscription only to devices that send their HWID, and the user
@@ -182,8 +184,13 @@ impl Model {
     }
 
     /// «Включить HWID и добавить»: the next check, and the import, send the HWID.
-    pub fn allow_hwid(&mut self) {
+    /// Ignore a queued click if the user has since changed the key or left that screen.
+    pub fn allow_hwid(&mut self) -> bool {
+        if self.step != Step::Connect || self.connection != Connection::Key || !self.hwid_offer() {
+            return false;
+        }
         self.send_hwid = true;
+        true
     }
 
     /// Starts a check of the trimmed text: `(seq, text, send_hwid)` for the backend, `None` when

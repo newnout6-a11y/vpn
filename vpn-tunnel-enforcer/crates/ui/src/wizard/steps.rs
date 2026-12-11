@@ -287,8 +287,9 @@ fn KeyPanel(ctx: Ctx) -> Element {
                 placeholder: t!("onboarding.importKeyPlaceholder"),
                 invalid: matches!(status, KeyStatus::Invalid | KeyStatus::Failed(_)),
                 oninput: move |v: String| {
-                    ctx.check.cancel();
-                    model.write().edit_key(v);
+                    if model.write().edit_key(v) {
+                        ctx.check.cancel();
+                    }
                 },
                 on_submit: move |_| on_submit(),
             }
@@ -343,8 +344,10 @@ fn KeyPanel(ctx: Ctx) -> Element {
                 kind: ButtonKind::Ghost,
                 small: true,
                 onclick: move |_| {
-                    model.write().allow_hwid();
-                    on_hwid();
+                    let allowed = !ctx.apply.running() && model.write().allow_hwid();
+                    if allowed {
+                        on_hwid();
+                    }
                 },
                 {t!("ui.servers.add.hwidRetry")}
             }

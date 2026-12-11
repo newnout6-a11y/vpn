@@ -201,7 +201,41 @@ pub(crate) struct AddForm {
     pub report: Option<ImportReport>,
 }
 
+/// Only carry request settings across edits of the same HTTP(S) provider. An
+/// opaque link, incomplete input or key list is not proof of the same origin.
+fn same_provider(old: &str, new: &str) -> bool {
+    let (Ok(a), Ok(b)) = (old.parse::<http::Uri>(), new.parse::<http::Uri>()) else {
+        return false;
+    };
+    matches!(a.scheme_str(), Some("http" | "https"))
+        && a.scheme() == b.scheme()
+        && a.authority()
+            .is_some_and(|host| !host.as_str().contains('@'))
+        && a.authority() == b.authority()
+}
+
 impl AddForm {
+    /// Manual input, file or clipboard. A corrected path on the same provider
+    /// keeps custom headers; a different provider must start without them.
+    pub(crate) fn edit_input(&mut self, text: String) {
+        if self.busy || self.reading {
+            return;
+        }
+        let old = self.input.trim();
+        if old != text.trim() {
+            if !old.is_empty()
+                && (self.request.send_hwid || !self.request.headers.is_empty())
+                && !same_provider(old, text.trim())
+            {
+                self.request = SubscriptionRequest::default();
+            }
+            self.error = None;
+            self.from_link = false;
+            self.request.from_outside = false;
+        }
+        self.input = text;
+    }
+
     /// After an import: the next paste starts its own group with the new-group defaults. The
     /// previous provider's headers (they may be tokens) and HWID choice never reach the next one.
     pub(crate) fn imported(&mut self) {

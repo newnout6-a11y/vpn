@@ -101,7 +101,7 @@ fn an_hwid_bound_subscription_is_added_after_the_click() {
     assert!(!hwid, "never before the click");
     m.end_check(seq, Err(Msg::new("servers.fetch.hwidRequired")));
     assert!(m.hwid_offer());
-    m.allow_hwid();
+    assert!(m.allow_hwid());
     assert!(!m.hwid_offer());
     let (seq, _, hwid) = m.begin_check().unwrap();
     assert!(hwid);
@@ -113,6 +113,7 @@ fn an_hwid_bound_subscription_is_added_after_the_click() {
     assert!(!hwid, "another subscription asks again");
     m.end_check(seq, Err(Msg::new("servers.fetch.network")));
     assert!(!m.hwid_offer(), "only for the HWID refusal");
+    assert!(!m.allow_hwid());
     assert!(!m.choices().send_hwid);
 }
 
@@ -373,4 +374,104 @@ async fn demo_finish_applies_only_changes_and_closes() {
     );
     api.reopen();
     assert!(api.state().borrow().open);
+}
+
+mod events {
+    use super::*;
+    use crate::test_support::{attr, button, click, input, settle};
+    use dioxus::core::{ElementId, Mutation, Mutations};
+    use dioxus::prelude::*;
+    use std::{rc::Rc, time::Duration};
+
+    const SUB: &str = "https://panel.example/sub/hwid";
+
+    fn root() -> Element {
+        rsx! { Wizard {} }
+    }
+
+    fn start() -> (VirtualDom, Rc<DemoWizardApi>, ElementId) {
+        crate::test_locales::init_locales();
+        dioxus::html::set_event_converter(Box::new(dioxus::html::SerializedHtmlEventConverter));
+        let demo = Rc::new(DemoWizardApi::new(DemoScene::Rerun));
+        let mut dom = VirtualDom::new(root).with_root_context(demo.clone() as Rc<dyn WizardApi>);
+        let mut initial = Mutations::default();
+        dom.rebuild(&mut initial);
+        let next = button(&dom, &initial, "onboarding.next");
+        (dom, demo, next)
+    }
+
+    async fn result(dom: &mut VirtualDom) -> Mutations {
+        settle(dom, 3, 10).await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let mut edits = Mutations::default();
+        for _ in 0..5 {
+            let _ = tokio::time::timeout(Duration::from_millis(20), dom.wait_for_work()).await;
+            dom.render_immediate(&mut edits);
+        }
+        edits
+    }
+
+    async fn checking() -> (VirtualDom, Rc<DemoWizardApi>, ElementId) {
+        let (mut dom, demo, next) = start();
+        click(&dom, next);
+        let mut step = Mutations::default();
+        dom.render_immediate(&mut step);
+        let field = attr(
+            &dom,
+            &step,
+            "placeholder",
+            "onboarding.importKeyPlaceholder",
+        );
+        let check = button(&dom, &step, "ui.wizard.connect.check");
+        input(&dom, field, SUB);
+        settle(&mut dom, 3, 10).await;
+        click(&dom, check);
+        settle(&mut dom, 3, 10).await;
+        assert!(demo.log().borrow().iter().any(|x| x == "check"));
+        (dom, demo, field)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_retry_never_sends_hwid_for_a_replacement() {
+        let (mut dom, demo, field) = checking().await;
+        let edits = result(&mut dom).await;
+        let retry = button(&dom, &edits, "ui.servers.add.hwidRetry");
+        input(&dom, field, "https://other.example/new");
+        click(&dom, retry);
+        result(&mut dom).await;
+        assert!(!demo.log().borrow().iter().any(|x| x == "check:hwid"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn duplicate_input_keeps_the_check_and_its_retry() {
+        let (mut dom, demo, field) = checking().await;
+        input(&dom, field, SUB);
+        let edits = result(&mut dom).await;
+        let retry = button(&dom, &edits, "ui.servers.add.hwidRetry");
+        click(&dom, retry);
+        result(&mut dom).await;
+        assert_eq!(
+            demo.log()
+                .borrow()
+                .iter()
+                .filter(|x| x.as_str() == "check:hwid")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_double_click_only_advances_one_screen() {
+        let (mut dom, _demo, next) = start();
+        click(&dom, next);
+        click(&dom, next);
+        let mut step = Mutations::default();
+        dom.render_immediate(&mut step);
+        let label = dom.in_runtime(|| crate::lang::translate_now("ui.wizard.connect.title", &[]));
+        assert!(
+            step.edits
+                .iter()
+                .any(|m| matches!(m,Mutation::CreateTextNode{value,..} if *value == label))
+        );
+    }
 }

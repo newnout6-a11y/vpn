@@ -7,7 +7,7 @@ use dioxus::prelude::*;
 
 use super::model::{Model, Step};
 use super::steps::StepBody;
-use super::{WizardApi, WizardState};
+use super::{Connection, WizardApi, WizardState};
 use crate::lang::{LANG, tr};
 use crate::t;
 use crate::widgets::{Button, ButtonKind, IconButton, IconGlyph, JobSlot, use_dom_id, use_job};
@@ -18,6 +18,7 @@ pub(super) struct Ctx {
     pub model: Signal<Model>,
     pub check: JobSlot<()>,
     pub detect: JobSlot<()>,
+    pub apply: JobSlot<()>,
 }
 
 /// Which of the two applying actions is running (both share one slot: never both at once).
@@ -43,7 +44,11 @@ pub(super) fn start_detection(api: Rc<dyn WizardApi>, ctx: Ctx) {
 /// Checks the key text; an edit cancels the run and the model drops a late answer anyway.
 pub(super) fn start_check(api: Rc<dyn WizardApi>, ctx: Ctx) {
     let mut model = ctx.model;
-    if ctx.check.running() {
+    if ctx.check.running()
+        || ctx.apply.running()
+        || model.peek().step != Step::Connect
+        || model.peek().connection != Connection::Key
+    {
         return;
     }
     let Some((seq, text, send_hwid)) = model.write().begin_check() else {
@@ -60,8 +65,20 @@ pub(super) fn start_check(api: Rc<dyn WizardApi>, ctx: Ctx) {
 
 /// After a successful finish or skip the wizard closes at once; the app confirms with
 /// `open: false`, and a later `open: true` is a new opening.
-fn close(mut state: Signal<WizardState>) {
-    state.write().open = false;
+fn close(mut state: Signal<WizardState>, ctx: Ctx) {
+    if state.peek().open {
+        state.write().open = false;
+        reset(ctx, &state.peek());
+    }
+}
+
+/// A closed overlay stays mounted. Drop the key and cancel a pending subscription check
+/// immediately, rather than waiting until the next opening.
+fn reset(mut ctx: Ctx, state: &WizardState) {
+    ctx.check.cancel();
+    ctx.detect.cancel();
+    ctx.apply.clear();
+    ctx.model.set(Model::new(*LANG.peek(), &state.current));
 }
 
 /// The first-run wizard. Renders nothing while [`super::WizardState::open`] is `false`; put it into
@@ -86,32 +103,35 @@ pub fn Wizard() -> Element {
         model,
         check,
         detect,
+        apply,
     };
     use_future(move || {
         let mut rx = rx.clone();
         async move {
             while rx.changed().await.is_ok() {
                 let next = rx.borrow_and_update().clone();
-                if next.open && !state.peek().open {
-                    // a fresh wizard each time it opens, from the settings as they are now
-                    check.cancel();
-                    detect.cancel();
-                    apply.clear();
-                    model.set(Model::new(*LANG.peek(), &next.current));
+                if next.open != state.peek().open {
+                    reset(ctx, &next);
                 }
                 state.set(next);
             }
         }
     });
+    let step = model.read().step;
+    // A second click can arrive before the first one has repainted the footer.
+    let can_act = move || state.peek().open && !apply.running() && model.peek().step == step;
     let finish = {
         let api = api.clone();
         move |_| {
+            if !can_act() || step != Step::Done || check.running() {
+                return;
+            }
             let choices = model.peek().choices();
             let api = api.clone();
             applying.set(Apply::Finish);
             apply.start(move |_| async move {
                 api.finish(choices).await?;
-                close(state);
+                close(state, ctx);
                 Ok(())
             });
         }
@@ -119,12 +139,15 @@ pub fn Wizard() -> Element {
     let skip = {
         let api = api.clone();
         move |_| {
+            if !can_act() || step == Step::Done {
+                return;
+            }
             let lang = model.peek().lang;
             let api = api.clone();
             applying.set(Apply::Skip);
             apply.start(move |_| async move {
                 api.skip(lang).await?;
-                close(state);
+                close(state, ctx);
                 Ok(())
             });
         }
@@ -132,6 +155,9 @@ pub fn Wizard() -> Element {
     let next = {
         let api = api.clone();
         move |_| {
+            if !can_act() {
+                return;
+            }
             model.write().forward();
             if model.peek().wants_detection() {
                 start_detection(api.clone(), ctx);
@@ -143,7 +169,6 @@ pub fn Wizard() -> Element {
     if !state.read().open {
         return rsx! {};
     }
-    let step = model.read().step;
     let busy = apply.running();
     let finishing = busy && applying() == Apply::Finish;
     let skipping = busy && applying() == Apply::Skip;
@@ -197,7 +222,9 @@ pub fn Wizard() -> Element {
                                 kind: ButtonKind::Ghost,
                                 disabled: busy,
                                 onclick: move |_| {
-                                    model.write().backward();
+                                    if can_act() {
+                                        model.write().backward();
+                                    }
                                 },
                                 {t!("onboarding.back")}
                             }
