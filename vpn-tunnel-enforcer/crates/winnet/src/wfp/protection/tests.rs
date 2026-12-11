@@ -720,4 +720,99 @@ fn changes_touch_only_what_differs() {
     assert_eq!(fake.0.lock().churn, [(0, 2), (4, 4), (2, 0)]);
 }
 
+/// A status read must not turn a stale plan into a verified claim, or itself
+/// modify the filters. Leave repair to the ordinary watchdog.
+#[test]
+fn status_cannot_confirm_a_lost_session_from_cached_ids() {
+    let (p, fake) = protection(KillSwitchLevel::Standard);
+    p.startup().unwrap();
+    p.connect_begin(&[], &[TUN_V4.into()]).unwrap();
+    p.tun_up(3).unwrap();
+    let before = p.filter_status();
+    assert_eq!(before.kill_switch, KillSwitchState::Engaged);
+    let writes = fake.0.lock().churn.clone();
+    fake.0.lock().lose_session = true;
+    let lost = p.filter_status();
+    assert_eq!(lost.kill_switch, KillSwitchState::Failed);
+    assert_eq!(
+        (lost.bfe_running, lost.dynamic_filters),
+        (Some(false), None)
+    );
+    assert_eq!(lost.last_verified, before.last_verified);
+    assert_eq!(p.filter_status().kill_switch, KillSwitchState::Failed);
+    assert_eq!(fake.0.lock().churn, writes);
+    p.watchdog_tick();
+    assert_eq!(p.filter_status().kill_switch, KillSwitchState::Engaged);
+}
+
+#[test]
+fn status_checks_identity_not_just_a_count_for_leak_protection() {
+    let (p, fake) = protection(KillSwitchLevel::Off);
+    p.startup().unwrap();
+    p.connect_begin(&[], &[TUN_V4.into()]).unwrap();
+    p.tun_up(4).unwrap();
+    let before = p.filter_status();
+    assert!(before.leak_protection_active);
+    {
+        let mut world = fake.0.lock();
+        let (_, spec) = world.dynamic.pop_first().unwrap();
+        world.dynamic.insert(u64::MAX, spec);
+    }
+    let changed = p.filter_status();
+    assert_eq!(changed.dynamic_filters, before.dynamic_filters);
+    assert_eq!(changed.kill_switch, KillSwitchState::Off);
+    assert!(!changed.leak_protection_active);
+    assert_eq!(changed.last_verified, before.last_verified);
+}
+
+#[test]
+fn a_failed_reset_does_not_report_a_nonexistent_persistent_set() {
+    let (p, fake) = with_service(KillSwitchLevel::Strict);
+    p.startup().unwrap();
+    let store = Store::failing();
+    assert!(matches!(
+        p.reset(&|s| store.persist(s)),
+        Err(ProtectionError::Persist(_))
+    ));
+    assert!(fake.groups(true).is_empty());
+    assert_eq!(p.settings().level, KillSwitchLevel::Strict);
+    assert_eq!(p.filter_status().kill_switch, KillSwitchState::Failed);
+    p.watchdog_tick();
+    assert!(fake.has(true, "block4"));
+    assert_eq!(p.filter_status().kill_switch, KillSwitchState::Blocking);
+}
+
+#[test]
+fn repeated_strict_after_a_failed_change_retries_without_resaving() {
+    let (p, fake) = with_service(KillSwitchLevel::Off);
+    p.startup().unwrap();
+    let store = Store::default();
+    let set = || p.set_level(KillSwitchLevel::Strict, &|s| store.persist(s));
+    fake.0.lock().fail_persistent = true;
+    assert!(set().is_err());
+    assert!(set().is_err(), "a saved choice is not a completed change");
+    assert!(fake.groups(true).is_empty());
+    fake.0.lock().fail_persistent = false;
+    set().unwrap();
+    assert!(fake.has(true, "block4"));
+    let writes = fake.0.lock().churn.clone();
+    set().unwrap();
+    assert_eq!(fake.0.lock().churn, writes);
+    assert_eq!(store.levels(), [KillSwitchLevel::Strict]);
+}
+
+#[test]
+fn an_unarmed_first_connect_stays_unarmed_when_status_is_unreadable() {
+    let (p, fake) = protection(KillSwitchLevel::Standard);
+    p.startup().unwrap();
+    p.connect_begin(&[], &[TUN_V4.into()]).unwrap();
+    let writes = fake.0.lock().churn.clone();
+    fake.0.lock().lose_session = true;
+    let status = p.filter_status();
+    assert_eq!(status.kill_switch, KillSwitchState::Armed);
+    assert_eq!(status.dynamic_filters, None);
+    assert_eq!(fake.0.lock().churn, writes);
+    assert!(!fake.has(false, "block4"));
+}
+
 mod owners;

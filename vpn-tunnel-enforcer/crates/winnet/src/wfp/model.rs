@@ -200,7 +200,8 @@ pub enum KillSwitchState {
     Engaged,
     /// Filters without a tunnel: traffic outside the VPN is blocked.
     Blocking,
-    /// The last change could not be applied (see `ProtectionStatus::last_error`).
+    /// The last change failed (see `ProtectionStatus::last_error`), or
+    /// the current read-back cannot confirm the selected active set.
     Failed,
 }
 

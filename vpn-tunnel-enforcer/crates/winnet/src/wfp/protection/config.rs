@@ -18,16 +18,24 @@ impl Protection {
         persist: Persist,
     ) -> Result<(), ProtectionError> {
         let mut g = self.inner.lock();
-        if g.settings.level == level {
+        let same = g.settings.level == level;
+        let always = g.persistent_block(level);
+        // Always is saved before applying. A repeated explicit request after
+        // a failed apply must retry the missing step, not report false success.
+        if same && (!always || g.last_error.is_none()) {
             return Ok(());
         }
         let prev = g.target();
         let mut next = prev.clone();
         next.settings.level = level;
-        if g.persistent_block(level) {
-            persist(&next.settings).map_err(persist_failed)?;
-            g.settings.level = level;
-            let (d, skipped) = g.plan(&next)?;
+        if always {
+            if !same {
+                persist(&next.settings).map_err(persist_failed)?;
+                g.settings.level = level;
+            }
+            let (d, skipped) = g
+                .plan(&next)
+                .inspect_err(|e| g.last_error = Some(e.clone()))?;
             g.sync(&d, true)?;
             self.note_skipped(&mut g, skipped);
             return Ok(());
@@ -145,7 +153,9 @@ impl Protection {
         if g.level_in_force() == KillSwitchLevel::Strict {
             let mut next = g.settings.clone();
             next.level = KillSwitchLevel::Off;
-            persist(&next).map_err(persist_failed)?;
+            persist(&next)
+                .map_err(persist_failed)
+                .inspect_err(|e| g.last_error = Some(e.clone()))?;
             g.settings.level = KillSwitchLevel::Off;
         }
         Ok(report)
