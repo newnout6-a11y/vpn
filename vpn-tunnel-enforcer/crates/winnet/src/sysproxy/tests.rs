@@ -33,6 +33,24 @@ fn the_config_is_camel_case_with_defaults() {
     );
 }
 
+/// The preflight alone, with no system read or write.
+#[test]
+fn all_proxy_text_must_round_trip_through_wininet() {
+    let valid = ProxyConfig {
+        server: "127.0.0.1:8000".into(),
+        bypass: "localhost;example.invalid".into(),
+        pac_url: String::new(),
+        ..ProxyConfig::default()
+    };
+    validate_strings(&valid).unwrap();
+    for field in 0..3 {
+        let mut bad = valid.clone();
+        let text = [&mut bad.server, &mut bad.bypass, &mut bad.pac_url];
+        text[field].push_str("\0suffix");
+        assert!(validate_strings(&bad).is_err());
+    }
+}
+
 /// Writes a test proxy, reads it back, and puts back exactly what was there.
 #[test]
 #[ignore = "changes system state"]

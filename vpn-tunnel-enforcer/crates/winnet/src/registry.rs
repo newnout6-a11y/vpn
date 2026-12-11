@@ -430,19 +430,27 @@ fn encode(value: &Value) -> Result<(REG_VALUE_TYPE, Vec<u8>)> {
 }
 
 fn decode(kind: REG_VALUE_TYPE, data: Vec<u8>) -> Result<Value> {
-    // Strings may lack their terminator or carry several; text ends at the first NUL like for
-    // every C consumer (Explorer reading the environment, for one).
-    let units = || -> Vec<u16> {
-        let (pairs, _odd_byte) = data.as_chunks::<2>();
-        pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect()
+    // A missing terminator or extra NUL padding is harmless. An incomplete
+    // UTF-16 unit or nonzero data hidden past a terminator cannot round-trip
+    // through the typed journal, so do not adopt a partial baseline.
+    let units = || -> Result<Vec<u16>> {
+        let (pairs, odd) = data.as_chunks::<2>();
+        if !odd.is_empty() {
+            return Err(ERROR_INVALID_DATA.into());
+        }
+        Ok(pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect())
     };
     let text =
         |units: &[u16]| String::from_utf16(units).map_err(|_| Error::from(ERROR_INVALID_DATA));
     let until_nul = |units: &[u16]| units.iter().position(|&u| u == 0).unwrap_or(units.len());
     match kind {
         REG_SZ | REG_EXPAND_SZ => {
-            let units = units();
-            let s = text(&units[..until_nul(&units)])?;
+            let units = units()?;
+            let end = until_nul(&units);
+            if units[end..].iter().any(|&u| u != 0) {
+                return Err(ERROR_INVALID_DATA.into());
+            }
+            let s = text(&units[..end])?;
             Ok(if kind == REG_SZ {
                 Value::Sz(s)
             } else {
@@ -450,12 +458,18 @@ fn decode(kind: REG_VALUE_TYPE, data: Vec<u8>) -> Result<Value> {
             })
         }
         REG_MULTI_SZ => {
-            let units = units();
-            let items = units
-                .split(|&u| u == 0)
-                .take_while(|item| !item.is_empty())
-                .map(text)
-                .collect::<Result<Vec<_>>>()?;
+            let units = units()?;
+            let mut fields = units.split(|&u| u == 0);
+            let mut items = Vec::new();
+            for item in fields.by_ref() {
+                if item.is_empty() {
+                    break;
+                }
+                items.push(text(item)?);
+            }
+            if fields.any(|item| !item.is_empty()) {
+                return Err(ERROR_INVALID_DATA.into());
+            }
             Ok(Value::MultiSz(items))
         }
         REG_DWORD => {

@@ -5,7 +5,9 @@
 //! the two disagreeing. Per user, no elevation (unless a machine-wide proxy policy is set, which
 //! then refuses the write). Blocking: call from a blocking thread.
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, GlobalFree, HGLOBAL};
+use windows::Win32::Foundation::{
+    ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, GlobalFree, HGLOBAL,
+};
 use windows::Win32::Networking::WinInet::{
     INTERNET_OPTION_PER_CONNECTION_OPTION, INTERNET_OPTION_REFRESH,
     INTERNET_OPTION_SETTINGS_CHANGED, INTERNET_PER_CONN, INTERNET_PER_CONN_AUTOCONFIG_URL,
@@ -47,19 +49,33 @@ pub fn read() -> Result<ProxyConfig> {
     query(&mut options)?;
     // SAFETY: a successful query left a WinINet-allocated string (or null) in every slot.
     let [server, bypass, pac_url] = options.map(|o| unsafe { take_string(o.Value.pszValue) });
+    // All three buffers have already been released, even on a decode error.
     Ok(ProxyConfig {
         use_proxy: flags & PROXY_TYPE_PROXY != 0,
-        server,
-        bypass,
+        server: server?,
+        bypass: bypass?,
         use_pac: flags & PROXY_TYPE_AUTO_PROXY_URL != 0,
-        pac_url,
+        pac_url: pac_url?,
         auto_detect: flags & PROXY_TYPE_AUTO_DETECT != 0,
     })
+}
+
+/// WinINet consumes NUL-terminated strings. A saved value containing a NUL
+/// would otherwise be silently truncated and could not be restored exactly.
+fn validate_strings(config: &ProxyConfig) -> Result<()> {
+    if [&config.server, &config.bypass, &config.pac_url]
+        .iter()
+        .any(|s| s.contains('\0'))
+    {
+        return Err(ERROR_INVALID_PARAMETER.into());
+    }
+    Ok(())
 }
 
 /// Writes every field, then tells running WinINet clients to reload: `SETTINGS_CHANGED`, then
 /// `REFRESH`, stopping at the first failure, which is the answer (the old app's order).
 pub fn write(config: &ProxyConfig) -> Result<()> {
+    validate_strings(config)?;
     let mut flags = PROXY_TYPE_DIRECT;
     for (on, flag) in [
         (config.use_proxy, PROXY_TYPE_PROXY),
@@ -159,12 +175,13 @@ fn query(options: &mut [INTERNET_PER_CONN_OPTIONW]) -> Result<()> {
 ///
 /// # Safety
 /// `value` is null or a NUL-terminated string WinINet allocated for this caller, not used again.
-unsafe fn take_string(value: PWSTR) -> String {
+unsafe fn take_string(value: PWSTR) -> Result<String> {
     if value.is_null() {
-        return String::new();
+        return Ok(String::new());
     }
-    // SAFETY: guaranteed by the caller.
-    let text = unsafe { win::read_wide(value.0) };
+    // SAFETY: guaranteed by the caller. Reject unpaired UTF-16 instead of
+    // silently saving a replacement character in the rollback journal.
+    let text = unsafe { value.to_string() }.map_err(|_| ERROR_INVALID_DATA.into());
     // SAFETY: WinINet allocates query results with GlobalAlloc; freed exactly once. The wrapper
     // reports the documented null result of a successful free as an error, so it is ignored.
     let _ = unsafe { GlobalFree(Some(HGLOBAL(value.0.cast()))) };

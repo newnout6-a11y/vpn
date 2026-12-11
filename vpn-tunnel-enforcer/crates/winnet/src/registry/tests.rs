@@ -124,6 +124,23 @@ fn enumerates_and_deletes_trees() {
     assert!(!delete_key(Hive::CurrentUser, &t.path, View::Native).unwrap());
 }
 
+#[test]
+fn malformed_typed_strings_are_not_partial_restore_points() {
+    for kind in [REG_SZ, REG_EXPAND_SZ, REG_MULTI_SZ] {
+        assert!(decode(kind, vec![b'a', 0, b'b']).is_err());
+        assert!(decode(kind, vec![0, 0xD8]).is_err());
+        assert!(decode(kind, vec![b'a', 0, 0, 0, 0, 0, b'b', 0]).is_err());
+        let plain = decode(kind, vec![b'a', 0]).unwrap();
+        let padded = decode(kind, vec![b'a', 0, 0, 0, 0, 0]).unwrap();
+        assert_eq!(plain, padded);
+    }
+    assert!(decode(REG_SZ, vec![b'a', 0, 0, 0, b'b', 0]).is_err());
+    assert_eq!(
+        decode(REG_MULTI_SZ, vec![b'a', 0, 0, 0, b'b', 0]).unwrap(),
+        Value::MultiSz(vec!["a".into(), "b".into()])
+    );
+}
+
 /// Checked on the guard itself: a regression here must not get the chance to wipe HKCU.
 #[test]
 fn deleting_a_hive_root_is_refused() {
