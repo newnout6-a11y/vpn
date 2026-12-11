@@ -40,6 +40,19 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
+        ["reconfirm-protection", "--ticket", ticket, "--level", word] => {
+            let Some(level) = per_user::parse_recovery_level(word) else {
+                return usage();
+            };
+            if !per_user::valid_recovery_ticket(ticket) {
+                return usage();
+            }
+            install::system_dlls_only();
+            match block_on(per_user::confirm_current(ticket, level)) {
+                Ok(Ok(())) => ExitCode::SUCCESS,
+                _ => ExitCode::FAILURE,
+            }
+        }
         ["run"] => match scm::dispatch::dispatch(run) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {

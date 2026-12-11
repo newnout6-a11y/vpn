@@ -14,7 +14,7 @@ use vpnte_tunnel::lifecycle::SessionView;
 use vpnte_ui::settings as ui;
 
 use super::project::{self, dns_view, domains_view, kill_switch_view, notifications_view};
-use super::{Shared, actions, auto, wizard};
+use super::{Shared, actions, auto, recovery, wizard};
 use crate::services::{Backend, KillSwitchStatus, TunnelOps};
 use crate::support::{changed, changed_opt};
 
@@ -68,32 +68,61 @@ async fn run(shared: Arc<Shared>, tunnel: Option<Arc<dyn TunnelOps>>) {
         wizard::open(&shared).await;
     }
 
+    let mut recovery = recovery::Projection::default();
+    let mut recovery_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + recovery::REFRESH,
+        recovery::REFRESH,
+    );
+    recovery_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut kill_dirty = true;
+    let mut recovery_due = true;
+    let mut was_passive = false;
     loop {
         let (snap, sess) = tunnel_now(tunnel.as_deref());
         publish_stores(&shared, &snap, sess.as_ref());
-        if kill_dirty && let Some(tunnel) = &tunnel {
-            let status = tunnel.kill_switch().await;
-            publish(
-                &shared.kill,
-                kill_switch_view(&status, &snap, tunnel.always_available()),
-            );
+        if (kill_dirty || recovery_due)
+            && let Some(tunnel) = &tunnel
+        {
+            let state = recovery::read().await;
+            let passive = recovery.required(&state);
+            let (mut view, newly_verified) = if !passive && kill_dirty {
+                let status = tunnel.kill_switch().await;
+                let verified = status.wfp.as_ref().and_then(|status| {
+                    (status.dynamic_filters.is_some()
+                        && status.persistent_filters.is_some()
+                        && status.last_verified.is_some()
+                        && status.kill_switch != vpnte_winnet::wfp::KillSwitchState::Failed)
+                        .then_some(status.level)
+                });
+                (
+                    kill_switch_view(&status, &snap, tunnel.always_available()),
+                    verified,
+                )
+            } else {
+                (shared.kill.borrow().clone(), None)
+            };
+            if kill_dirty || was_passive || !matches!(state, recovery::Read::Known(None)) {
+                recovery.set(&mut view, state, newly_verified);
+            }
+            publish(&shared.kill, view);
+            was_passive = passive;
         }
-        kill_dirty = tokio::select! {
+        (kill_dirty, recovery_due) = tokio::select! {
             () = backend.shutdown.cancelled() => break,
-            () = changed(&mut settings) => false,
-            () = changed(&mut rules) => false,
-            () = changed(&mut soft) => false,
-            () = changed(&mut themes) => false,
-            () = changed(&mut protection) => true,
-            () = changed_opt(&mut snapshot) => true,
-            () = changed_opt(&mut session) => true,
-            () = shared.dirty.notified() => true,
-            () = changed_opt(&mut adaptive) => false,
-            () = changed_opt(&mut rotation) => false,
-            () = changed_opt(&mut launch) => false,
-            () = servers_changed(&mut servers) => false,
-            () = changed(&mut lists) => false,
+            () = changed(&mut settings) => (false, false),
+            () = changed(&mut rules) => (false, false),
+            () = changed(&mut soft) => (false, false),
+            () = changed(&mut themes) => (false, false),
+            () = changed(&mut protection) => (true, false),
+            () = changed_opt(&mut snapshot) => (true, false),
+            () = changed_opt(&mut session) => (true, false),
+            () = shared.dirty.notified() => (true, false),
+            _ = recovery_tick.tick() => (false, true),
+            () = changed_opt(&mut adaptive) => (false, false),
+            () = changed_opt(&mut rotation) => (false, false),
+            () = changed_opt(&mut launch) => (false, false),
+            () = servers_changed(&mut servers) => (false, false),
+            () = changed(&mut lists) => (false, false),
         };
         tokio::time::sleep(DEBOUNCE).await;
     }

@@ -204,6 +204,7 @@ pub fn kill_switch_view(
             .as_ref()
             .is_some_and(|w| w.hyperv_warning().is_some()),
         always_available: always,
+        recovery: None,
     }
 }
 

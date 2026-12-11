@@ -6,7 +6,7 @@
 //! Actions return `AppResult`; `ErrorKind::Cancelled` (a dismissed dialog) is never shown.
 use async_trait::async_trait;
 use tokio::sync::watch;
-use vpnte_base::AppResult;
+use vpnte_base::{AppError, AppResult, ErrorKind};
 
 use super::model::*;
 
@@ -54,6 +54,11 @@ pub trait SettingsApi: 'static {
     // ── kill switch ──
     /// Applies, verifies and persists the level; on failure the level stays as it was.
     async fn set_kill_switch_level(&self, level: KillSwitchLevel) -> AppResult<()>;
+    /// Explicit replacement with a backend-issued offer. The backend must authenticate the
+    /// caller, revalidate the offer and prefer the original if it has become readable.
+    async fn recover_policy(&self, _ticket: String, _level: KillSwitchLevel) -> AppResult<()> {
+        Err(AppError::new(ErrorKind::Conflict))
+    }
     /// Validates strictly (the error says why) and applies.
     async fn add_exception(
         &self,

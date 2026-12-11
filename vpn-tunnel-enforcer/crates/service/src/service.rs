@@ -3,6 +3,10 @@
 //! in an overlapped `ConnectNamedPipe`, the runtime actor on its inbox, and the WFP watchdog with
 //! the re-checks on wake / network change and the leak self-test (`recheck`) runs only while a
 //! session's filters are held ([`crate::watchdog`]).
+mod boot_policy;
+mod claim;
+mod passive_clients;
+
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -131,10 +135,44 @@ async fn serve(
         return 1;
     };
     let files = DataFiles::new(&data);
+    // Claim this service endpoint before reading policy or preparing an owner. A running
+    // service keeps its filters; no failed competing process can run startup or shutdown.
+    let desk = host::recovery_state::RecoveryDesk::new(DataFiles::new(&data));
+    let (mut listener, reader) = match claim::before_protection(
+        || Listener::bind(&PipeConfig::production()),
+        || {
+            let desk = desk.clone();
+            boot_policy::Reader::new(move || {
+                desk.read_primary(|b| boot_policy::decode_slice(b).is_some())
+            })
+        },
+    ) {
+        Ok(claimed) => claimed,
+        Err(err) => {
+            tracing::error!(error=%err, "service endpoint is unavailable; leaving protection unchanged");
+            return 2;
+        }
+    };
+    let Some((saved, announced)) = boot_policy::acquire(
+        || reader.clone().read(),
+        &control.stop,
+        || {
+            tracing::warn!(
+                "machine protection policy is unconfirmed; leaving network state unchanged"
+            );
+            control.running();
+        },
+        |stop| passive_clients::serve_with(&mut listener, stop, Some(desk.clone())),
+    )
+    .await
+    else {
+        control.stopping(Duration::from_secs(2));
+        return 0;
+    };
+    drop(reader); // No further reads; the idle policy worker is released.
     if files.secure().is_err() {
         return 1;
     }
-    let _ = std::fs::create_dir_all(&files.logs);
     // Without its log the service still runs (a full or broken disk must not stop the tunnel).
     let _ = crate::logs::init(&files.private);
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "service starting");
@@ -170,6 +208,10 @@ async fn serve(
     // This service owns our filters (owner decision 12.11.2026): "Always" is kept here, under a
     // provider registered with the service's name, and "If the VPN drops" is static, so its block
     // outlives a crash of the service until Windows restarts it (research killswitch §5.4).
+    if control.stop.is_cancelled() {
+        return 0;
+    }
+    let recovered = saved.recovered.then(|| saved.settings.clone());
     let protection = Arc::new(Protection::in_service(
         EnginePaths {
             singbox: singbox.clone(),
@@ -177,7 +219,7 @@ async fn serve(
             external_proxy: None,
         },
         exe.clone(),
-        host::load_settings(&files.protection),
+        saved.settings,
         paths::SERVICE_NAME,
     ));
     // "Always" filters are re-applied; a crashed run's held block is taken over, the rest of it
@@ -237,7 +279,8 @@ async fn serve(
         starts,
         in_flight.clone(),
     );
-    let wfp = WfpKillSwitch::new(protection.clone(), files.protection.clone());
+    let wfp = WfpKillSwitch::new(protection.clone(), files.protection.clone())
+        .with_recovered_settings(recovered);
     let deps = HostDeps {
         runtime: Arc::new(judged),
         kill_switch: Arc::new(Counted::new(wfp, in_flight.clone())),
@@ -247,14 +290,6 @@ async fn serve(
         on_last_user: last_user(removing.clone(), control.stop.clone()),
         service_version: env!("CARGO_PKG_VERSION").to_owned(),
         refuse_tunnel: fault.as_ref().map(FolderFault::msg),
-    };
-    let listener = match Listener::bind(&PipeConfig::production()) {
-        Ok(listener) => listener,
-        Err(err) => {
-            tracing::error!(error = %err, "pipe not created (another instance or a squatter?)");
-            protection.shutdown();
-            return 2;
-        }
     };
     let host = Host::new(deps);
     crate::logs::attribute({
@@ -301,7 +336,9 @@ async fn serve(
     if let Some(Ok(AtStart::Trial(_))) = at_start {
         tokio::spawn(settle_trial(swap_files, control.stop.clone()));
     }
-    control.running();
+    if !announced {
+        control.running();
+    }
     tracing::info!("service running");
     let elevated = vpnte_winnet::elevation::is_elevated();
     tokio::spawn(warm_pins(
@@ -315,9 +352,11 @@ async fn serve(
         let cancel = control.stop.child_token();
         tokio::spawn(resume_session(host.clone(), protection.clone(), cancel));
     }
-    host.serve(listener, control.stop.clone()).await;
+    host.serve_claimed(&mut listener, control.stop.clone())
+        .await;
     control.stopping(Duration::from_secs(15));
     finish(&runtime, &protection, &exe, removing.load(Ordering::SeqCst)).await;
+    drop(listener); // Cleanup finished: a later service may now claim this endpoint.
     if restart.load(Ordering::SeqCst) {
         RESTART_EXIT
     } else {

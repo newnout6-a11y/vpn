@@ -99,3 +99,37 @@ async fn an_elevated_app_works_in_process_without_a_line() {
     assert!(seen.shows(&text(&dom, "ui.settings.browser.apply")));
     assert!(seen.shows(&text(&dom, "killSwitch.addException")));
 }
+
+#[tokio::test]
+async fn only_a_current_recovery_offer_replaces_normal_kill_switch_controls() {
+    use super::PolicyRecoveryView;
+
+    crate::test_locales::init_locales();
+    let api = DemoSettingsApi::new("default", ThemeMode::default());
+    api.set_always_available(true);
+    api.publish_test_recovery(Some(PolicyRecoveryView {
+        ticket: "test-offer".into(),
+    }));
+    let helper: Rc<dyn HelperApi> = Rc::new(DemoHelper::new(HelperScene::Installed));
+    let mut dom = VirtualDom::new(Root)
+        .with_root_context(api.clone() as Rc<dyn SettingsApi>)
+        .with_root_context(helper);
+    let initial = shown(&mut dom).await;
+    assert!(initial.shows(&text(&dom, "ui.settings.killSwitch.recoveryTitle")));
+    assert!(initial.shows(&text(&dom, "ui.settings.killSwitch.recoveryNone")));
+    assert!(!initial.shows(&text(&dom, "ui.settings.killSwitch.recoveryConfirmAction")));
+    assert!(!initial.shows(&text(&dom, "killSwitch.addException")));
+
+    // The service regained a verified current choice while the pane was open.
+    api.publish_test_recovery(None);
+    let mut after = Shown::default();
+    for _ in 0..6 {
+        tokio::select! {
+            () = dom.wait_for_work() => {}
+            () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+        }
+        dom.render_immediate(&mut after);
+    }
+    assert!(!after.shows(&text(&dom, "ui.settings.killSwitch.recoveryTitle")));
+    assert!(after.shows(&text(&dom, "killSwitch.addException")));
+}

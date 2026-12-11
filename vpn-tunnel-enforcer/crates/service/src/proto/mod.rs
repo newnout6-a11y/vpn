@@ -18,7 +18,7 @@
 use serde::{Deserialize, Serialize};
 use vpnte_base::Msg;
 use vpnte_base::error::ErrorKind;
-use vpnte_base::types::{AdaptiveMode, ClientDevice, EnginePref, ProxyKind};
+use vpnte_base::types::{AdaptiveMode, ClientDevice, EnginePref, KillSwitchLevel, ProxyKind};
 use vpnte_engine::routing::dns::DnsAddr;
 use vpnte_engine::routing::domain::DomainRule;
 use vpnte_engine::routing::rulesets::handover::RuleSetFiles;
@@ -93,6 +93,13 @@ pub enum Request {
     Inputs(Box<RoutingInputs>),
     /// Current tunnel and protection state.
     Status,
+    /// Read-only capability: first frame, no controller or per-user registration.
+    PolicyRecovery,
+    /// A dedicated local elevated broker, never an ordinary settings edit.
+    ConfirmPolicyRecovery {
+        ticket: String,
+        level: KillSwitchLevel,
+    },
     /// Applies the kill-switch settings (level, toggles, app / IP exceptions).
     KillSwitch(Box<ProtectionSettings>),
     /// Removes protection leftovers (refused while a session runs).
@@ -339,6 +346,8 @@ pub enum Reply {
     Switched(Option<SwitchReceiptWire>),
     /// To `Status`.
     Status(Box<StatusReply>),
+    /// Opaque generation of one eligible missing-policy case, or no offered action.
+    PolicyRecovery { ticket: Option<String> },
     /// To `Inputs`, `KillSwitch`, `ForgetMe` (`removing`: this was the last user).
     Done { removing: bool },
     /// To `Cleanup`: protection objects removed.

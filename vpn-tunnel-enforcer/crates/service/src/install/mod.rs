@@ -17,6 +17,7 @@ use crate::users::Users;
 pub mod entry;
 mod firewall;
 pub mod flow;
+mod fresh;
 pub mod image;
 pub mod pins;
 mod registered;
@@ -100,9 +101,15 @@ pub fn install(source: &Source) -> AppResult<PathBuf> {
     // Everything is read and checked before anything changes: a missing or changed file fails the
     // install while the old service still runs on its own, untouched files.
     let files = pins::read_all(&source.resources)?;
+    // Absence must be established before disabling/stopping the service or securing any root.
+    // Do not turn a temporary inability to check a candidate fresh machine into an
+    // "upgrade": creating its roots now would permanently lose the fresh-install evidence.
+    // Existing installations return Ok(None) without needing a new-install WFP census.
+    let fresh = fresh::Fresh::preflight().map_err(failed)?;
     flow::install(&System {
         files: &files,
         exe: &source.exe,
+        fresh,
     })
 }
 
@@ -114,6 +121,7 @@ pub fn uninstall() -> AppResult<()> {
     flow::uninstall(&System {
         files: &[],
         exe: &[],
+        fresh: None,
     })
 }
 
@@ -121,6 +129,7 @@ pub fn uninstall() -> AppResult<()> {
 struct System<'a> {
     files: &'a [(&'static str, Vec<u8>)],
     exe: &'a [u8],
+    fresh: Option<fresh::Fresh>,
 }
 
 impl flow::Machine for System<'_> {
@@ -143,7 +152,7 @@ impl flow::Machine for System<'_> {
     }
 
     fn place(&self) -> AppResult<PathBuf> {
-        place(self.files, self.exe)
+        place(self.files, self.exe, self.fresh.as_ref())
     }
 
     fn remove_wfp(&self) -> AppResult<()> {
@@ -194,11 +203,21 @@ impl flow::Machine for System<'_> {
 
 /// The files in place, the data folder and the installing user ready, the service registered
 /// (automatic start again). Runs after the old service stopped for good.
-fn place(files: &[(&str, Vec<u8>)], service_exe: &[u8]) -> AppResult<PathBuf> {
+fn place(
+    files: &[(&str, Vec<u8>)],
+    service_exe: &[u8],
+    fresh: Option<&fresh::Fresh>,
+) -> AppResult<PathBuf> {
     let bytes = files.iter().map(|(_, bytes)| bytes.len()).sum::<usize>() + service_exe.len();
     let dir = paths::install_dir().map_err(failed)?;
     let dir = dir.as_path();
-    paths::secure_dir(dir).map_err(failed)?;
+    let data = paths::data_dir().map_err(failed)?;
+    let data = DataFiles::new(&data);
+    if let Some(fresh) = fresh {
+        fresh.reserve(dir, &data).map_err(failed)?;
+    } else {
+        paths::secure_dir(dir).map_err(failed)?;
+    }
     // The stopped service's process and its engines may still be exiting for a moment: every
     // replace is retried.
     for (name, bytes) in files {
@@ -214,13 +233,14 @@ fn place(files: &[(&str, Vec<u8>)], service_exe: &[u8]) -> AppResult<PathBuf> {
     // folder it would refuse fails the install with the file and the reason.
     crate::service::trusted_install(dir, &exe)
         .map_err(|fault| failed(std::io::Error::other(fault.to_string())))?;
-    let data = paths::data_dir().map_err(failed)?;
-    let files = DataFiles::new(&data);
-    files.secure().map_err(failed)?;
+    data.secure().map_err(failed)?;
+    if let Some(fresh) = fresh {
+        fresh.seed(&data).map_err(failed)?;
+    }
     // The person installing counts as a user from now on, also if he only ever uses proxy mode:
     // another account's uninstall must not remove the service under him (review service-b5).
     if let Some(sid) = crate::users::session_user()
-        && let Err(err) = Users::open(&files.users).add(&sid)
+        && let Err(err) = Users::open(&data.users).add(&sid)
     {
         tracing::warn!(error = %err, "installing user not recorded");
     }

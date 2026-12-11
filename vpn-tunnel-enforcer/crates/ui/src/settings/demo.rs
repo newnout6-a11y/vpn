@@ -216,6 +216,7 @@ impl DemoSettingsApi {
             hyperv_unfiltered: failures,
             // The demo has no helper service: "Always" shows as unavailable.
             always_available: false,
+            recovery: None,
         };
         let servers = vec![
             server(
@@ -344,6 +345,11 @@ impl DemoSettingsApi {
     /// The live settings (for tests of the fake itself).
     pub fn live(&self) -> SettingsView {
         self.state.borrow().settings.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_test_recovery(&self, recovery: Option<PolicyRecoveryView>) {
+        self.kill.send_modify(|view| view.recovery = recovery);
     }
 
     /// «Всегда» is offered where the helper service keeps it (the demo's helper scene: an

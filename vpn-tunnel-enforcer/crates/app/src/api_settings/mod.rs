@@ -15,6 +15,7 @@ mod bypass;
 mod launch;
 mod project;
 mod pump;
+mod recovery;
 mod rules;
 mod save;
 mod service;

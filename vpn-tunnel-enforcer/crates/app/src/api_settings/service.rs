@@ -6,7 +6,7 @@ use tokio::sync::watch;
 use vpnte_base::AppResult;
 use vpnte_ui::settings::*;
 
-use super::{SettingsService, Shared, actions, auto, rules, save, wizard};
+use super::{SettingsService, Shared, actions, auto, recovery, rules, save, wizard};
 use crate::services::Backend;
 use crate::support::files::pick_program;
 use crate::support::{blocking, detached, unavailable};
@@ -109,6 +109,10 @@ impl SettingsApi for SettingsService {
 
     async fn set_kill_switch_level(&self, level: KillSwitchLevel) -> AppResult<()> {
         actions::set_kill_switch_level(self.shared(), level).await
+    }
+
+    async fn recover_policy(&self, ticket: String, level: KillSwitchLevel) -> AppResult<()> {
+        detached(recovery::recover(self.0.clone(), ticket, level)).await
     }
 
     async fn add_exception(

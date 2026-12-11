@@ -3,6 +3,11 @@
 //! installer and the app never elevate themselves), the same for `uninstall` when Settings >
 //! Apps removes the service (it starts the entry's command unelevated), and the per-user
 //! uninstaller's leave (`ForgetMe` over the pipe, no prompt).
+#[path = "per_user_recovery.rs"]
+mod recovery;
+pub use recovery::{
+    confirm_current, parse_recovery_level, request_policy_recovery, valid_recovery_ticket,
+};
 use std::path::Path;
 use std::time::Duration;
 

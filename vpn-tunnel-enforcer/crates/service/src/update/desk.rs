@@ -66,10 +66,12 @@ impl Checked {
     /// fixr3-b2).
     fn stands_in(&self, version: Version) -> Option<bool> {
         match &self.read {
+            // No request was made. Recheck the current block even for the same release;
+            // read_feed still refuses network access while protection is holding it.
+            Read::Skipped => None,
             _ if self.version == version => Some(self.ok),
             Read::Feed(feed) => (!offers(feed, version)).then_some(true),
             Read::Failed => Some(false),
-            Read::Skipped => None,
         }
     }
 }

@@ -256,7 +256,7 @@ impl Fsm {
 
     /// `e` proves nothing of ours is left running or applied.
     pub fn can_confirm_stop(&self, e: Option<Evidence>) -> bool {
-        e.is_some_and(|e| !e.running && e.pid.is_none() && !e.soft_applied)
+        e.is_some_and(|e| !e.running && e.pid.is_none() && !e.soft_applied && !e.held)
     }
 
     fn running_op(&self) -> Option<&OpMeta> {
@@ -321,7 +321,9 @@ impl Fsm {
                 s.transition.is_none()
                     && match s.state {
                         // A live process or applied proxy we do not account for.
-                        TunnelState::Disconnected => e.running || e.pid.is_some() || e.soft_applied,
+                        TunnelState::Disconnected => {
+                            e.running || e.pid.is_some() || e.soft_applied || e.held
+                        }
                         TunnelState::Connected => {
                             !if s.mode == Some(TunnelMode::Soft) {
                                 e.soft_ready()

@@ -121,13 +121,23 @@ impl Host {
             Upstream::Server(server) => Some(server),
             Upstream::LocalProxy { .. } => None,
         })?;
-        let settings = validate::protection(&start.protection).map_err(refused)?;
-        let level = settings.level;
+        let level = self
+            .deps
+            .kill_switch
+            .recovered_settings()
+            .map_or(start.protection.level, |settings| settings.level);
+        let settings = if self.deps.kill_switch.recovered_settings().is_some() {
+            None
+        } else {
+            Some(validate::protection(&start.protection).map_err(refused)?)
+        };
         let (kill_switch, inputs) = (self.deps.kill_switch.clone(), self.deps.inputs.clone());
         let (routing, owner) = (start.routing.clone(), client.user.clone());
         let offer = self
             .serialized(async move {
-                kill_switch.apply(settings).await?;
+                if let Some(settings) = settings {
+                    kill_switch.apply(settings).await?;
+                }
                 inputs.set(&routing, level, &owner);
                 Ok(inputs.offer(facts))
             })
@@ -223,8 +233,21 @@ impl Host {
                 .await?;
                 Ok(Reply::Done { removing: false })
             }
+            Request::PolicyRecovery => Ok(Reply::PolicyRecovery { ticket: None }),
+            Request::ConfirmPolicyRecovery { .. } => Err(WireError::new(
+                ErrorCode::Refused,
+                ErrorKind::Conflict,
+                "winnet.wfp.error.levelUnconfirmed",
+            )),
             Request::Status => Ok(Reply::Status(Box::new(self.status(client).await))),
             Request::KillSwitch(settings) => {
+                if let Some(recovered) = self.deps.kill_switch.recovered_settings() {
+                    return if recovered == settings.as_ref() {
+                        Ok(Reply::Done { removing: false })
+                    } else {
+                        Err(refused(super::killswitch::recovered_policy_conflict()))
+                    };
+                }
                 let settings = validate::protection(&settings).map_err(refused)?;
                 let (kill_switch, inputs) =
                     (self.deps.kill_switch.clone(), self.deps.inputs.clone());
@@ -238,6 +261,9 @@ impl Host {
                 Ok(Reply::Done { removing: false })
             }
             Request::Cleanup => {
+                if self.deps.kill_switch.recovered_settings().is_some() {
+                    return Err(refused(super::killswitch::recovered_policy_conflict()));
+                }
                 let kill_switch = self.deps.kill_switch.clone();
                 let report = self
                     .serialized(async move { kill_switch.cleanup().await })
@@ -303,7 +329,11 @@ impl Host {
     /// stays recorded, so his retry repeats it) and the uninstaller is told so: strict filters
     /// must never outlive the service that can remove them (review 4555679938).
     pub(super) async fn forget(&self, client: &ClientInfo) -> Result<Reply, WireError> {
+        let recovered = self.deps.kill_switch.recovered_settings().is_some();
         if self.deps.users.is_last(&client.user) {
+            if recovered {
+                return Err(refused(super::killswitch::recovered_policy_conflict()));
+            }
             let receipt = self.deps.runtime.stop(StopOptions::default()).await;
             tracing::info!(ok = receipt.ok, "the last user leaves: tunnel stopped");
             let kill_switch = self.deps.kill_switch.clone();
@@ -323,7 +353,11 @@ impl Host {
         // speed3 H3: the server names his ended sessions resolved go with him.
         vpnte_core::resolve::forget(&client.user);
         self.deps.inputs.forget(&client.user).await;
-        Ok(Reply::Done { removing })
+        // Never schedule self-removal for a recovered machine policy, including when a
+        // concurrent SID change made this leave the last one after the check above.
+        Ok(Reply::Done {
+            removing: removing && !recovered,
+        })
     }
 
     /// The runtime's last exit and fault (an engine's stderr tail, a server's error) and the

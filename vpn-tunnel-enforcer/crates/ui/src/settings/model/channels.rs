@@ -21,6 +21,21 @@ pub struct KillSwitchView {
     /// "Always" can be kept safe here (the helper service); otherwise it is shown disabled and a
     /// stored "Always" works as "If the VPN drops".
     pub always_available: bool,
+    /// Present only when the backend attests that the prior saved choice cannot be recovered.
+    /// Transient/read-back errors must not populate it.
+    pub recovery: Option<PolicyRecoveryView>,
+}
+
+/// An opaque, short-lived recovery offer issued by the backend. It grants no authority.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PolicyRecoveryView {
+    pub ticket: String,
+}
+
+impl std::fmt::Debug for PolicyRecoveryView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PolicyRecoveryView").finish_non_exhaustive()
+    }
 }
 
 /// What the WFP filters are doing now.

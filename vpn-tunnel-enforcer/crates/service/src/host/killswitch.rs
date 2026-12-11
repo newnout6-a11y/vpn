@@ -7,16 +7,59 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tokio::sync::broadcast;
 use vpnte_base::types::{KillSwitchLevel, Notice};
-use vpnte_base::{AppError, AppResult};
+use vpnte_base::{AppError, AppResult, ErrorKind, Msg};
 use vpnte_winnet::wfp::{Protection, ProtectionSettings, RemoveReport};
 
 use crate::proto::ProtectionWire;
+
+/// The complete committed policy and the provenance needed by the active host.
+pub struct SavedPolicy {
+    pub settings: ProtectionSettings,
+    pub recovered: bool,
+}
+
+pub fn encode_recovered_policy(level: KillSwitchLevel) -> serde_json::Result<Vec<u8>> {
+    let settings = ProtectionSettings {
+        level,
+        ..Default::default()
+    };
+    let mut value = serde_json::to_value(settings)?;
+    value["recoveredByAdministrator"] = true.into();
+    serde_json::to_vec(&value)
+}
+
+pub fn decode_policy(bytes: &[u8]) -> Option<SavedPolicy> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Header {
+        level: KillSwitchLevel,
+        #[serde(default)]
+        recovered_by_administrator: bool,
+    }
+    let header: Header = serde_json::from_slice(bytes).ok()?;
+    let settings: ProtectionSettings = serde_json::from_slice(bytes).ok()?;
+    (settings.level == header.level).then_some(SavedPolicy {
+        settings,
+        recovered: header.recovered_by_administrator,
+    })
+}
+
+pub(super) fn recovered_policy_conflict() -> AppError {
+    AppError::msg(
+        ErrorKind::Conflict,
+        Msg::new("winnet.wfp.error.levelUnconfirmed"),
+    )
+}
 
 /// What the host needs from the kill switch.
 #[async_trait]
 pub trait KillSwitch: Send + Sync {
     /// Applies validated settings (toggles, exceptions, level) and persists them.
     async fn apply(&self, settings: ProtectionSettings) -> AppResult<()>;
+    /// A machine policy established by an administrator after recovery.
+    fn recovered_settings(&self) -> Option<&ProtectionSettings> {
+        None
+    }
     /// The stored level.
     fn level(&self) -> KillSwitchLevel;
     /// The level the filters enforce: a stored `strict` works as `standard` until "Always" can
@@ -38,32 +81,23 @@ pub trait KillSwitch: Send + Sync {
 pub struct WfpKillSwitch {
     protection: Arc<Protection>,
     store: PathBuf,
+    recovered: Option<ProtectionSettings>,
 }
 
 impl WfpKillSwitch {
     /// Wraps a started `protection`; settings changes are saved to `store`.
     pub fn new(protection: Arc<Protection>, store: PathBuf) -> Self {
-        Self { protection, store }
+        Self {
+            protection,
+            store,
+            recovered: None,
+        }
     }
-}
 
-/// The persisted settings: `Default` (kill switch off) when there are none. A file that exists
-/// but cannot be read whole (a power loss mid-write, damage) fails closed: level `strict`, so the
-/// start-up never lifts a block because of it (review service-a9).
-pub fn load_settings(store: &Path) -> ProtectionSettings {
-    let bytes = match std::fs::read(store) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ProtectionSettings::default(),
-        Err(e) => return unreadable(store, &e),
-    };
-    serde_json::from_slice(&bytes).unwrap_or_else(|e| unreadable(store, &e))
-}
-
-fn unreadable(store: &Path, error: &dyn std::fmt::Display) -> ProtectionSettings {
-    tracing::error!(path = %store.display(), %error, "kill-switch settings unreadable: strict");
-    ProtectionSettings {
-        level: KillSwitchLevel::Strict,
-        ..ProtectionSettings::default()
+    /// Called at the boot handoff with settings from the same committed snapshot.
+    pub fn with_recovered_settings(mut self, settings: Option<ProtectionSettings>) -> Self {
+        self.recovered = settings;
+        self
     }
 }
 
@@ -83,6 +117,13 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 #[async_trait]
 impl KillSwitch for WfpKillSwitch {
     async fn apply(&self, settings: ProtectionSettings) -> AppResult<()> {
+        if let Some(recovered) = self.recovered_settings() {
+            return if recovered == &settings {
+                Ok(())
+            } else {
+                Err(recovered_policy_conflict())
+            };
+        }
         let (protection, store) = (self.protection.clone(), self.store.clone());
         blocking(move || {
             let persist = |s: &ProtectionSettings| save_settings(&store, s);
@@ -92,6 +133,10 @@ impl KillSwitch for WfpKillSwitch {
             save_settings(&store, &protection.settings())
         })
         .await?
+    }
+
+    fn recovered_settings(&self) -> Option<&ProtectionSettings> {
+        self.recovered.as_ref()
     }
 
     fn level(&self) -> KillSwitchLevel {
@@ -115,6 +160,9 @@ impl KillSwitch for WfpKillSwitch {
     }
 
     async fn cleanup(&self) -> AppResult<RemoveReport> {
+        if self.recovered_settings().is_some() {
+            return Err(recovered_policy_conflict());
+        }
         let (protection, store) = (self.protection.clone(), self.store.clone());
         blocking(move || {
             let persist = |s: &ProtectionSettings| save_settings(&store, s);
@@ -124,6 +172,9 @@ impl KillSwitch for WfpKillSwitch {
     }
 
     async fn remove_all(&self) -> AppResult<()> {
+        if self.recovered_settings().is_some() {
+            return Err(recovered_policy_conflict());
+        }
         let (protection, store) = (self.protection.clone(), self.store.clone());
         blocking(move || {
             let persist = |s: &ProtectionSettings| save_settings(&store, s);
@@ -139,25 +190,49 @@ impl KillSwitch for WfpKillSwitch {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Review service-a9: no file is "off", a damaged one is "strict", a saved one reads back.
     #[test]
-    fn damaged_settings_fail_closed() {
-        let dir = std::env::temp_dir().join(format!("vpnte-ks-store-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir");
-        let store = dir.join("protection.json");
-        let _ = std::fs::remove_file(&store);
-        assert_eq!(load_settings(&store).level, KillSwitchLevel::Off);
-        for torn in [&b""[..], b"\0\0\0\0", br#"{"level":"str"#] {
-            std::fs::write(&store, torn).expect("torn file");
-            assert_eq!(load_settings(&store).level, KillSwitchLevel::Strict);
+    fn recovered_provenance_round_trips_without_reclassifying_legacy_documents() {
+        for level in [
+            KillSwitchLevel::Off,
+            KillSwitchLevel::Standard,
+            KillSwitchLevel::Strict,
+        ] {
+            let bytes = encode_recovered_policy(level).unwrap();
+            let saved = decode_policy(&bytes).unwrap();
+            assert!(saved.recovered);
+            assert_eq!(saved.settings.level, level);
+            assert_eq!(
+                serde_json::from_slice::<ProtectionSettings>(&bytes).unwrap(),
+                saved.settings
+            );
+            let old = serde_json::to_vec(&saved.settings).unwrap();
+            assert!(!decode_policy(&old).unwrap().recovered);
         }
-        let standard = ProtectionSettings {
+        for invalid in [
+            br#"{}"#.as_slice(),
+            br#"{"recoveredByAdministrator":true}"#,
+            br#"{"level":"strict","recoveredByAdministrator":null}"#,
+            br#"{"level":"strict","recoveredByAdministrator":"true"}"#,
+            br#"{"level":"strict","recoveredByAdministrator":true,"recoveredByAdministrator":false}"#,
+        ] {
+            assert!(decode_policy(invalid).is_none(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn a_saved_explicit_choice_round_trips_without_a_fallback() {
+        let dir = std::env::temp_dir().join(format!("vpnte-canonical-save-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let p = dir.join("protection.json");
+        let wanted = ProtectionSettings {
             level: KillSwitchLevel::Standard,
-            ..ProtectionSettings::default()
+            allow_lan: false,
+            ..Default::default()
         };
-        save_settings(&store, &standard).expect("save");
-        assert_eq!(load_settings(&store).level, KillSwitchLevel::Standard);
-        let _ = std::fs::remove_dir_all(&dir);
+        save_settings(&p, &wanted).unwrap();
+        let reread: ProtectionSettings =
+            serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(reread, wanted);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

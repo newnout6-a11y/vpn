@@ -3,6 +3,8 @@
 //! Folders come from the known-folder registry (`SHGetKnownFolderPath`), never from environment
 //! variables: the elevated install runs with the user's environment, and `%ProgramFiles%`
 //! pointed at a user folder would make SYSTEM run a user-writable exe.
+mod data;
+
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -82,13 +84,25 @@ impl DataFiles {
         }
     }
 
-    /// Creates or re-secures the data folder, its private part and the engine logs.
+    /// Read only a plain committed policy reached through confirmed service-owned folders.
+    /// A failed descriptor query and an unsafe directory are equally unusable evidence, but
+    /// neither is a reason to recreate that directory and destroy the prior policy.
+    pub fn read_committed_policy(&self) -> io::Result<Vec<u8>> {
+        data::plain_trusted(&self.root, true, sddl::path_admin_only)?;
+        data::plain_trusted(&self.private, true, sddl::path_admin_only)?;
+        data::plain_trusted(&self.protection, false, sddl::path_admin_only)?;
+        data::read_bounded(
+            std::fs::File::open(&self.protection)?,
+            4 * crate::proto::frame::MAX_FRAME,
+        )
+    }
+    /// Creates missing directories; never deletes prior machine data to establish trust.
     pub fn secure(&self) -> io::Result<()> {
-        secure_dir(&self.root)?;
-        secure_dir_as(&self.private, sddl::PRIVATE_DIR_SDDL)?;
+        secure_data_dir(&self.root, sddl::ADMIN_ONLY_DIR_SDDL)?;
+        secure_data_dir(&self.private, sddl::PRIVATE_DIR_SDDL)?;
         // Best effort, as the logs folder always was: the tunnel runs without it and the next
         // start tries again (users cannot change it inside the secured root anyway).
-        if let Err(err) = secure_dir_as(&self.logs, sddl::PRIVATE_DIR_SDDL) {
+        if let Err(err) = secure_data_dir(&self.logs, sddl::PRIVATE_DIR_SDDL) {
             tracing::warn!(error = %err, "engine logs folder not secured");
         }
         Ok(())
@@ -113,6 +127,21 @@ pub fn secure_dir(dir: &Path) -> io::Result<()> {
     secure_dir_as(dir, sddl::ADMIN_ONLY_DIR_SDDL)
 }
 
+fn secure_data_dir(dir: &Path, folder_sddl: &str) -> io::Result<()> {
+    data::ensure_dir(
+        dir,
+        sddl::path_admin_only,
+        || create_secured_dir(dir, folder_sddl),
+        || {
+            if folder_sddl == sddl::PRIVATE_DIR_SDDL && !sddl::path_private(dir) {
+                set_dacl(dir, folder_sddl)
+            } else {
+                Ok(())
+            }
+        },
+    )
+}
+
 fn secure_dir_as(dir: &Path, folder_sddl: &str) -> io::Result<()> {
     if dir.exists() {
         if sddl::path_admin_only(dir) {
@@ -133,6 +162,12 @@ fn secure_dir_as(dir: &Path, folder_sddl: &str) -> io::Result<()> {
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    create_secured_dir(dir, folder_sddl)
+}
+
+/// CreateDirectoryW never replaces a racing writer. For service data, a checked parent
+/// already exists (known folder, root or private folder); do not recursively follow links.
+fn create_secured_dir(dir: &Path, folder_sddl: &str) -> io::Result<()> {
     let sd = SecurityDescriptor::from_sddl(folder_sddl).map_err(io::Error::other)?;
     let attributes = sd.attributes();
     // SAFETY: valid path and attributes (pointing at `sd`, alive for the call).

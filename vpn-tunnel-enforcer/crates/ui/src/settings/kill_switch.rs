@@ -10,11 +10,14 @@ use super::model::{ExceptionKind, KillSwitchLevel, ProtectionStatus, RoutingMode
 use super::{ActionError, use_api, use_ctx};
 use crate::helper::{Ability, Feature, HelperLine, use_capability};
 use crate::lang::tr;
+use crate::pages::use_page_active;
 use crate::t;
 use crate::widgets::{
     Badge, Button, ButtonKind, Field, IconButton, IconGlyph, Panel, Segmented, Spinner, TextInput,
     Tone, UiError, use_job,
 };
+
+mod recovery;
 
 /// The choices in page order.
 const LEVELS: [KillSwitchLevel; 3] = [
@@ -76,11 +79,12 @@ pub(super) fn KillSwitch() -> Element {
     let job = use_job::<()>();
     let mut pending = use_signal(|| None::<KillSwitchLevel>);
     let kill = ctx.kill.read().clone();
+    let active = use_page_active();
     let routing = ctx.view().routing_mode;
     let applying = job.running();
     let shown = pending().filter(|_| applying).unwrap_or(kill.level);
     let set_level = use_callback(move |level: KillSwitchLevel| {
-        if level == ctx.kill.peek().level {
+        if ctx.kill.peek().recovery.is_some() || level == ctx.kill.peek().level {
             return;
         }
         pending.set(Some(level));
@@ -111,6 +115,19 @@ pub(super) fn KillSwitch() -> Element {
         .as_ref()
         .is_some_and(|c| c.kill_switch == Ability::NeedsService);
     let wfp = cap.is_none_or(|c| c.kill_switch.works());
+    if let Some(offer) = kill.recovery {
+        return rsx! {
+            Panel { title: t!("settings.killSwitch"), id: "set-kill-switch",
+                if active() {
+                    recovery::RecoveryPanel {
+                        key: "{offer.ticket}",
+                        offer,
+                        always_available: kill.always_available,
+                    }
+                }
+            }
+        };
+    }
     rsx! {
         Panel { title: t!("settings.killSwitch"), id: "set-kill-switch",
             div { class: "set-choices", role: "radiogroup", aria_label: t!("settings.killSwitch"),

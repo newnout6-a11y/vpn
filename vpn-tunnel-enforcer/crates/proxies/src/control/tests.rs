@@ -805,6 +805,52 @@ async fn stop_healthcheck_and_list() {
     );
 }
 
+/// An explicitly malformed slot must not run an operation on slot 1.
+#[tokio::test]
+async fn control_slot_rejects_non_scalar_without_calling_ops() {
+    let fake = fake();
+    let shared = shared(&fake);
+    for (method, path) in [
+        ("POST", "/stop"),
+        ("POST", "/healthcheck"),
+        ("POST", "/start"),
+        ("POST", "/rotate"),
+        ("POST", "/connect"),
+        ("POST", "/trigger"),
+    ] {
+        for body in [
+            r#"{"slot":null}"#,
+            r#"{"slot":false}"#,
+            r#"{"slot":[]}"#,
+            r#"{"slot":{}}"#,
+        ] {
+            let response = call(&shared, method, path, body).await;
+            assert_eq!(response.status, 400, "{path} {body}");
+        }
+    }
+    assert!(fake.calls().is_empty());
+
+    for (path, body) in [
+        ("/stop", "{}"),
+        ("/stop", r#"{"slot":""}"#),
+        ("/stop?slot=2", r#"{"slot":null}"#),
+        ("/stop", r#"{"slot":3}"#),
+        ("/stop", r#"{"slot":"4"}"#),
+    ] {
+        assert_eq!(call(&shared, "POST", path, body).await.status, 200);
+    }
+    assert_eq!(
+        fake.calls(),
+        [
+            Call::Stop(Slot::DEFAULT, StopReason::Api),
+            Call::Stop(Slot::DEFAULT, StopReason::Api),
+            Call::Stop(Slot::new(2).unwrap(), StopReason::Api),
+            Call::Stop(Slot::new(3).unwrap(), StopReason::Api),
+            Call::Stop(Slot::new(4).unwrap(), StopReason::Api),
+        ]
+    );
+}
+
 /// `VPNTE_CONTROL_PORT`: a valid port disables the fallback; unset, blank or invalid = 17873
 /// with the fallback.
 #[test]

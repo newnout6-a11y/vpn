@@ -69,6 +69,34 @@ pub(super) async fn run(
             id: fid,
             request: Request::EngineLog(log),
         }) => return own_log(&host, pipe, fid, Some(log)).await,
+        Ok(ClientFrame {
+            id: fid,
+            request: Request::PolicyRecovery,
+        }) => {
+            if !ident::client(&pipe).is_ok_and(|c| (host.deps.check)(&c)) {
+                return refuse(pipe, fid, ErrorCode::Refused).await;
+            }
+            return answer_and_close(
+                pipe,
+                &ServerFrame::Reply {
+                    id: fid,
+                    reply: Box::new(Reply::PolicyRecovery { ticket: None }),
+                },
+            )
+            .await;
+        }
+        Ok(ClientFrame {
+            id: fid,
+            request: Request::ConfirmPolicyRecovery { .. },
+        }) => {
+            return refuse_with(
+                pipe,
+                fid,
+                ErrorCode::Refused,
+                "winnet.wfp.error.levelUnconfirmed",
+            )
+            .await;
+        }
         Ok(other) => return refuse(pipe, other.id, ErrorCode::HelloFirst).await,
         Err(_) => match frame::request_id(&body) {
             Some(fid) => return refuse(pipe, fid, ErrorCode::BadRequest).await,

@@ -571,6 +571,24 @@ async fn a_blocking_kill_switch_without_a_tunnel_keeps_the_service_quiet() {
     assert_eq!(tunnel.memory.reads.load(Ordering::SeqCst), 1);
 }
 
+/// A blocked check read nothing. Asking for the same release on the same service should
+/// be silent while blocked, then read once immediately when a TUN is available.
+#[tokio::test]
+async fn a_skipped_same_release_check_retries_only_when_the_tunnel_returns() {
+    let s = setup(true);
+    s.publish_next(9, b"next exe");
+    s.always.store(true, Ordering::SeqCst);
+    for _ in 0..2 {
+        s.ask(take(NEXT), false).await;
+        assert_eq!(s.settled().await.phase, UpdatePhase::Idle);
+        assert_eq!(s.memory.reads.load(Ordering::SeqCst), 0);
+    }
+    s.tunnel(true);
+    s.ask(take(NEXT), false).await;
+    s.settled().await;
+    assert_eq!(s.memory.reads.load(Ordering::SeqCst), 1);
+}
+
 /// svcupd-b3: a `Take` whose version does not parse is dropped before anything logs it.
 #[tokio::test]
 async fn a_take_without_a_valid_version_is_ignored() {

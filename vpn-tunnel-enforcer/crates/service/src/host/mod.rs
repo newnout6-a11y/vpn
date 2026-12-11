@@ -26,6 +26,9 @@ mod conn;
 mod inputs;
 pub mod killswitch;
 mod memory;
+pub(crate) mod passive;
+pub(crate) mod recovery_authority;
+pub(crate) mod recovery_state;
 mod requests;
 mod resume;
 
@@ -33,7 +36,7 @@ mod resume;
 mod tests;
 
 pub use inputs::SharedInputs;
-pub use killswitch::{KillSwitch, WfpKillSwitch, load_settings};
+pub use killswitch::{KillSwitch, WfpKillSwitch};
 pub use requests::untrusted_folder;
 
 /// How long a new connection may take to send its `Hello`.
@@ -165,6 +168,15 @@ impl Host {
 
     /// Accepts connections until `cancel`; each runs on its own task.
     pub async fn serve(self: Arc<Self>, mut listener: Listener, cancel: CancellationToken) {
+        self.serve_claimed(&mut listener, cancel).await
+    }
+
+    /// The owning service retains the exclusive endpoint until network cleanup has ended.
+    pub(crate) async fn serve_claimed(
+        self: Arc<Self>,
+        listener: &mut Listener,
+        cancel: CancellationToken,
+    ) {
         // Everything this process asks over HTTPS (DoH, exit proofs) may run under the kill
         // switch's DNS block, where Windows' online certificate check stalls (lab F-3).
         vpnte_base::http::verify_offline();

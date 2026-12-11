@@ -25,6 +25,8 @@ pub enum ServerCheck {
     /// The server is the installed service: the process the SCM runs for it, or a process running
     /// this image (the installed service exe from the SCM).
     Image(PathBuf),
+    /// Only the actual running SCM process may accept an elevated recovery request.
+    ScmProcess,
     /// No check: a private test pipe.
     Any,
 }
@@ -101,8 +103,19 @@ impl Client {
                 Err(e) => return Err(open_failed(&e)),
             }
         };
-        if let ServerCheck::Image(expected) = check {
-            verify_server(&pipe, expected)?;
+        match check {
+            ServerCheck::Image(expected) => verify_server(&pipe, expected)?,
+            ServerCheck::ScmProcess => {
+                let server = super::ident::server_pid(&pipe).ok();
+                let service = crate::scm::manage::process_id().ok().flatten();
+                if !matches!((server,service),(Some(pid),Some(actual)) if pid!=0 && pid==actual) {
+                    return Err(AppError::msg(
+                        ErrorKind::Permission,
+                        Msg::new("service.pipe.notOurs"),
+                    ));
+                }
+            }
+            ServerCheck::Any => {}
         }
         let (reader, writer) = tokio::io::split(pipe);
         Ok(Self {

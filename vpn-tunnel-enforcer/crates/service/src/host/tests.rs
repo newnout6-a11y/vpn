@@ -39,6 +39,7 @@ struct FakeRuntime {
     events: broadcast::Sender<TunnelEvent>,
     stops: Mutex<Vec<StopOptions>>,
     starts: Mutex<Vec<StartRequest>>,
+    switches: Mutex<Vec<StartRequest>>,
 }
 
 impl FakeRuntime {
@@ -48,6 +49,7 @@ impl FakeRuntime {
             events: broadcast::channel(64).0,
             stops: Mutex::new(Vec::new()),
             starts: Mutex::new(Vec::new()),
+            switches: Mutex::new(Vec::new()),
         })
     }
 
@@ -137,10 +139,11 @@ impl Runtime for FakeRuntime {
 
     async fn switch_upstream(
         &self,
-        _: StartRequest,
+        req: StartRequest,
         _: CancellationToken,
         _: OwnerCheck,
     ) -> Option<SwitchReceipt> {
+        self.switches.lock().push(req);
         None
     }
 
@@ -162,6 +165,9 @@ impl Runtime for FakeRuntime {
 }
 
 struct FakeKillSwitch {
+    recovered: Option<ProtectionSettings>,
+    cleanups: AtomicU32,
+    removals: AtomicU32,
     level: Mutex<KillSwitchLevel>,
     /// "Always" can be kept safe (`Protection::set_always_available`).
     always: AtomicBool,
@@ -183,6 +189,9 @@ impl KillSwitch for FakeKillSwitch {
         *self.level.lock() = settings.level;
         Ok(())
     }
+    fn recovered_settings(&self) -> Option<&ProtectionSettings> {
+        self.recovered.as_ref()
+    }
     fn level(&self) -> KillSwitchLevel {
         *self.level.lock()
     }
@@ -198,6 +207,7 @@ impl KillSwitch for FakeKillSwitch {
         self.notices.subscribe()
     }
     async fn cleanup(&self) -> AppResult<RemoveReport> {
+        self.cleanups.fetch_add(1, Ordering::SeqCst);
         Ok(RemoveReport {
             filters: 0,
             sublayer: false,
@@ -205,6 +215,7 @@ impl KillSwitch for FakeKillSwitch {
         })
     }
     async fn remove_all(&self) -> AppResult<()> {
+        self.removals.fetch_add(1, Ordering::SeqCst);
         if self.stuck.load(Ordering::SeqCst) {
             return Err(vpnte_base::AppError::new(ErrorKind::Internal));
         }
@@ -238,6 +249,10 @@ impl Drop for Harness {
 }
 
 fn harness() -> Harness {
+    harness_with_recovered(None)
+}
+
+fn harness_with_recovered(recovered: Option<ProtectionSettings>) -> Harness {
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let name = format!(r"\\.\pipe\vpnte-test-{}-{n}", std::process::id());
     let dir = std::env::temp_dir().join(format!("vpnte-svc-host-{}-{n}", std::process::id()));
@@ -249,7 +264,10 @@ fn harness() -> Harness {
     let listener = Listener::bind(&config).expect("bind a private pipe");
     let runtime = FakeRuntime::new();
     let kill = Arc::new(FakeKillSwitch {
-        level: Mutex::new(KillSwitchLevel::Off),
+        level: Mutex::new(recovered.as_ref().map_or(KillSwitchLevel::Off, |s| s.level)),
+        recovered,
+        cleanups: AtomicU32::new(0),
+        removals: AtomicU32::new(0),
         always: AtomicBool::new(false),
         notices: broadcast::channel(8).0,
         gate: watch::channel(true).0,
@@ -514,6 +532,9 @@ async fn another_user_ends_a_kept_session_first() {
         (KillSwitchLevel::Strict, true, true),
     ] {
         let kill = Arc::new(FakeKillSwitch {
+            recovered: None,
+            cleanups: AtomicU32::new(0),
+            removals: AtomicU32::new(0),
             level: Mutex::new(level),
             always: AtomicBool::new(always),
             notices: broadcast::channel(8).0,
@@ -647,4 +668,71 @@ async fn the_last_user_forgetting_triggers_removal_once() {
         Reply::Done { removing: false }
     );
     assert_eq!(h.removed.load(Ordering::SeqCst), 1);
+}
+
+/// Test the host decision and calls against recording fakes, not live WFP.
+#[tokio::test]
+async fn a_recovered_machine_policy_is_stable_across_ordinary_session_actions() {
+    let approved = ProtectionSettings {
+        level: KillSwitchLevel::Strict,
+        ..Default::default()
+    };
+    let h = harness_with_recovered(Some(approved.clone()));
+    let mut client = connect(&h).await;
+    client.hello("2.0.0").await.expect("hello");
+    let Request::Start(payload) = local_start(KillSwitchLevel::Off) else {
+        unreachable!()
+    };
+    for req in [
+        Request::Start(payload.clone()),
+        Request::Restart(payload.clone()),
+        Request::Switch(payload),
+    ] {
+        client.call(req).await.expect("session operation");
+    }
+    assert_eq!(
+        h.runtime
+            .starts
+            .lock()
+            .iter()
+            .map(|r| r.kill_switch)
+            .collect::<Vec<_>>(),
+        [KillSwitchLevel::Strict; 2]
+    );
+    assert_eq!(
+        h.runtime.switches.lock()[0].kill_switch,
+        KillSwitchLevel::Strict
+    );
+    client
+        .call(Request::KillSwitch(Box::new(approved.clone())))
+        .await
+        .expect("identical policy is a no-op");
+    let incompatible = ProtectionSettings {
+        leak_protection: false,
+        ..approved
+    };
+    for req in [
+        Request::KillSwitch(Box::new(incompatible)),
+        Request::Cleanup,
+        Request::ForgetMe,
+    ] {
+        let error = client
+            .call(req)
+            .await
+            .expect_err("ordinary operation must not modify this policy");
+        assert_eq!(code(error), ErrorCode::Refused);
+    }
+    assert_eq!(h.kill.level(), KillSwitchLevel::Strict);
+    assert_eq!(h.kill.applying.load(Ordering::SeqCst), 0);
+    assert_eq!(h.kill.cleanups.load(Ordering::SeqCst), 0);
+    assert_eq!(h.kill.removals.load(Ordering::SeqCst), 0);
+    assert!(h.runtime.stops.lock().is_empty());
+    assert_eq!(h.host.deps.users.len(), 1);
+    assert_eq!(h.removed.load(Ordering::SeqCst), 0);
+    client
+        .call(Request::Stop(crate::proto::StopTunnel::default()))
+        .await
+        .expect("Stop remains a session action");
+    assert_eq!(h.runtime.stops.lock().len(), 1);
+    assert_eq!(h.kill.level(), KillSwitchLevel::Strict);
 }

@@ -145,25 +145,22 @@ impl Tally {
 }
 
 fn replay(journal: &AdapterJournal) -> Replayed {
+    replay_with(journal, netcfg::present, restore_adapter)
+}
+
+fn replay_with(
+    journal: &AdapterJournal,
+    present: impl Fn(windows::core::GUID) -> Result<bool, String>,
+    mut restore: impl FnMut(&mut Tally, &AdapterRecord),
+) -> Replayed {
     let mut t = Tally::default();
     for r in &journal.adapters {
         let name = &r.alias;
-        if !netcfg::present(r.guid) {
+        match present(r.guid) {
+            Ok(true) => restore(&mut t, r),
             // H-06: a removed NIC has nothing left to restore.
-            t.ok(format!("{name}: adapter gone"), false);
-            continue;
-        }
-        let plan = plan_adapter(r);
-        if plan.enable_ipv6 {
-            match netcfg::enable_ipv6(r.guid) {
-                Ok(true) => t.ok(format!("{name}: IPv6 re-enabled"), true),
-                Ok(false) => t.ok(format!("{name}: IPv6 already enabled"), false),
-                Err(e) => t.fail(format!("{name}: IPv6 not re-enabled: {e}")),
-            }
-        }
-        if let Some(target) = &plan.dns {
-            let forced = r.forced_dns_to.as_deref().unwrap_or_default();
-            dns(&mut t, name, r.guid, target, forced);
+            Ok(false) => t.ok(format!("{name}: adapter gone"), false),
+            Err(e) => t.fail(format!("{name}: adapters unreadable: {e}")),
         }
     }
     let note = transition_note(&journal.transition);
@@ -171,6 +168,22 @@ fn replay(journal: &AdapterJournal) -> Replayed {
     t.lines
         .extend(journal.skipped.iter().map(|s| format!("{s}: skipped")));
     t.finish(note.is_none() && journal.skipped.is_empty())
+}
+
+fn restore_adapter(t: &mut Tally, r: &AdapterRecord) {
+    let name = &r.alias;
+    let plan = plan_adapter(r);
+    if plan.enable_ipv6 {
+        match netcfg::enable_ipv6(r.guid) {
+            Ok(true) => t.ok(format!("{name}: IPv6 re-enabled"), true),
+            Ok(false) => t.ok(format!("{name}: IPv6 already enabled"), false),
+            Err(e) => t.fail(format!("{name}: IPv6 not re-enabled: {e}")),
+        }
+    }
+    if let Some(target) = &plan.dns {
+        let forced = r.forced_dns_to.as_deref().unwrap_or_default();
+        dns(t, name, r.guid, target, forced);
+    }
 }
 
 fn dns(
@@ -244,25 +257,41 @@ pub(crate) fn tun_leftover(journals: &Journals) -> Replayed {
             };
         }
     };
-    let alias = &owner.alias;
+    tun_presence(&owner.alias, listed.map(|a| a.status), || {
+        netcfg::present(owner.guid)
+    })
+}
+
+fn tun_presence(
+    alias: &str,
+    listed: Option<AdapterStatus>,
+    present: impl FnOnce() -> Result<bool, String>,
+) -> Replayed {
     let (outcome, detail) = match listed {
-        Some(a) if a.status == AdapterStatus::Disabled => (
+        Some(AdapterStatus::Disabled) => (
             Outcome::Skipped,
             format!("disabled leftover adapter {alias}: remove it in Device Manager"),
+        ),
+        Some(AdapterStatus::NotPresent) => (
+            Outcome::Skipped,
+            format!("inactive leftover adapter {alias}: remove it in Device Manager"),
         ),
         Some(_) => (
             Outcome::Done,
             format!("adapter {alias} present and enabled"),
         ),
-        None if netcfg::present(owner.guid) => (
-            Outcome::Skipped,
-            format!("inactive leftover adapter {alias}: remove it in Device Manager"),
-        ),
-        None => (Outcome::Done, format!("adapter {alias} gone")),
+        None => match present() {
+            Ok(true) => (
+                Outcome::Skipped,
+                format!("inactive leftover adapter {alias}: remove it in Device Manager"),
+            ),
+            Ok(false) => (Outcome::Done, format!("adapter {alias} gone")),
+            Err(e) => (Outcome::Failed, format!("adapters unreadable: {e}")),
+        },
     };
     Replayed {
         journal_done: outcome == Outcome::Done,
-        record: StepRecord::new(step, outcome, detail),
+        record: StepRecord::new(StepId::TunAdapter, outcome, detail),
     }
 }
 
@@ -366,6 +395,65 @@ mod tests {
             dns_action(&[], &[], &[v4("192.168.1.1")]),
             DnsAction::Changed
         );
+    }
+
+    #[test]
+    fn unreadable_adapter_keeps_the_journal_and_does_not_strand_a_neighbor() {
+        let unreadable = record(DnsSource::Dhcp, &[], None);
+        let mut gone = unreadable.clone();
+        gone.guid = GUID::from_u128(2);
+        gone.alias = "Removed".into();
+        let mut live = unreadable.clone();
+        live.guid = GUID::from_u128(3);
+        live.alias = "Live".into();
+        let journal = AdapterJournal {
+            adapters: vec![unreadable, gone, live],
+            transition: Transition::default(),
+            smart_name_resolution: None,
+            parallel_a_aaaa: None,
+            skipped: Vec::new(),
+        };
+        let mut restored = Vec::new();
+        let outcome = replay_with(
+            &journal,
+            |guid| match guid.to_u128() {
+                1 => Err("GetIfTable2 failed".into()),
+                2 => Ok(false),
+                3 => Ok(true),
+                _ => unreachable!(),
+            },
+            |_, row| restored.push(row.guid),
+        );
+        assert_eq!(restored, [GUID::from_u128(3)]);
+        assert_eq!(outcome.record.outcome, Outcome::Failed);
+        assert!(outcome.record.detail.contains("Removed: adapter gone"));
+        assert!(!outcome.journal_done);
+
+        let known = replay_with(&journal, |_| Ok(false), |_, _| panic!("write"));
+        assert_eq!(known.record.outcome, Outcome::Done);
+        assert!(known.journal_done);
+    }
+
+    #[test]
+    fn unlisted_tun_needs_a_successful_presence_check_to_discard_the_journal() {
+        for (presence, expected, journal_done) in [
+            (Err("GetIfTable2 failed".into()), Outcome::Failed, false),
+            (Ok(true), Outcome::Skipped, false),
+            (Ok(false), Outcome::Done, true),
+        ] {
+            let result = tun_presence("old", None, || presence);
+            assert_eq!(result.record.outcome, expected);
+            assert_eq!(result.journal_done, journal_done);
+        }
+        let disabled = tun_presence("old", Some(AdapterStatus::Disabled), || panic!("read"));
+        assert_eq!(disabled.record.outcome, Outcome::Skipped);
+        assert!(!disabled.journal_done);
+        let inactive = tun_presence("old", Some(AdapterStatus::NotPresent), || panic!("read"));
+        assert_eq!(inactive.record.outcome, Outcome::Skipped);
+        assert!(!inactive.journal_done);
+        let enabled = tun_presence("old", Some(AdapterStatus::Up), || panic!("read"));
+        assert_eq!(enabled.record.outcome, Outcome::Done);
+        assert!(enabled.journal_done);
     }
 
     #[test]
