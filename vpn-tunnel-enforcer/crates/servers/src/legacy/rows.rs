@@ -29,6 +29,10 @@ pub(super) fn import_row(
             reason,
         });
     };
+    if is_locked(old) {
+        report.locked += 1;
+        return None;
+    }
     if !old.is_object() {
         skip(report, Msg::new("servers.legacy.rowUnreadable"));
         return None;

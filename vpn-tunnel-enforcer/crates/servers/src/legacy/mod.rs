@@ -1,9 +1,10 @@
 //! One-time import of the Electron server list (servers spec §2.3, storage §2.4 A2-A3). Input: the
 //! `server-picker`, `server-groups` and `settings` documents already opened by `vpnte_core::legacy`
 //! (secrets replaced by their plaintext, a `{"__vpnteLocked": true}` stand-in or `null`). Ids are
-//! kept; nothing under the old data directory is touched. The app adopts the result with
-//! [`crate::store::Servers::import_legacy`], then passes [`LegacyReport::direct`] (if any) to
-//! `Servers::import_legacy_direct` of the `refresh` module (it may have to fetch a subscription).
+//! kept; nothing under the old data directory is touched. Stage [`LegacyReport::direct`]
+//! before [`crate::store::Servers::import_legacy`]: [`ServersDoc::add_legacy_keys`] for
+//! keys, or a deferred subscription for a URL. Never take a kept list as permission
+//! to remove old settings.
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
@@ -126,10 +127,9 @@ pub fn from_legacy(
         (picker, "profiles", "servers.legacy.rowUnreadable"),
         (groups, "groups", "servers.legacy.groupUnreadable"),
     ] {
-        if doc
-            .and_then(|d| d.get(key))
-            .is_some_and(|v| !v.is_null() && !v.is_array())
-        {
+        if doc.is_some_and(|d| {
+            !d.is_object() || d.get(key).is_some_and(|v| !v.is_null() && !v.is_array())
+        }) {
             report.skipped.push(LegacySkip {
                 name: String::new(),
                 reason: Msg::new(reason),
@@ -160,7 +160,12 @@ pub fn from_legacy(
         doc.profiles.push(row);
     }
     if rows.is_empty() {
-        if cache.accepted {
+        if settings
+            .and_then(|s| s.pointer("/settings/directVpnInput"))
+            .is_some_and(is_locked)
+        {
+            report.locked += 1;
+        } else if cache.accepted {
             cache.migrate(&mut doc, now, &mut report);
         } else {
             report.direct = cache.direct();
@@ -215,6 +220,10 @@ fn read_groups(doc: Option<&Value>, now: UnixMs, report: &mut LegacyReport) -> V
         }
         let name = clean_group_name(item.get("name").and_then(Value::as_str).unwrap_or(""));
         let was_manual = item.get("source").and_then(Value::as_str) == Some("manual");
+        if !was_manual && item.get("sourceUrl").is_some_and(is_locked) {
+            report.locked += 1;
+            continue;
+        }
         let (url, linked) = item
             .get("sourceUrl")
             .filter(|_| !was_manual)

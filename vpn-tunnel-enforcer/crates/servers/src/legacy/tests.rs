@@ -400,6 +400,23 @@ fn reasons(report: &LegacyReport) -> Vec<(&str, &str)> {
         .collect()
 }
 
+#[test]
+fn malformed_roots_and_locked_fields_do_not_look_like_empty_stores() {
+    let locked = json!({"__vpnteLocked": true});
+    let groups = json!({"groups": [
+        {"id":"g1", "source":"subscription", "sourceUrl":locked}
+    ]});
+    let settings = json!({"settings":{"directVpnInput":locked}});
+    let (doc, report) = from_legacy(Some(&json!([])), Some(&groups), Some(&settings), NOW);
+    assert_eq!(report.locked, 2);
+    assert_eq!(reasons(&report), [("", "servers.legacy.rowUnreadable")]);
+    assert_eq!(doc, ServersDoc::default());
+    let picker = json!({"profiles":[locked]});
+    let (_, report) = from_legacy(Some(&picker), Some(&json!("not a group list")), None, NOW);
+    assert_eq!(report.locked, 1);
+    assert_eq!(reasons(&report), [("", "servers.legacy.groupUnreadable")]);
+}
+
 /// Rows whose key waits for the old app's key are counted, broken ones reported by name; a
 /// selection that was not imported is dropped.
 #[test]

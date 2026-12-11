@@ -8,8 +8,8 @@ use vpnte_profiles::model::{Profile, SubscriptionMeta};
 
 use super::{AddReport, AddTarget, FirstFetch, Servers, group_not_found};
 use crate::model::{
-    ArchiveReason, FetchState, GroupId, Origin, RowTricks, ServerGroup, ServerRow, ServersDoc,
-    clean_group_name, host_name,
+    ArchiveReason, FetchState, GroupId, GroupKind, Origin, RowTricks, ServerGroup, ServerRow,
+    ServersDoc, clean_group_name, host_name,
 };
 
 impl Servers {
@@ -34,7 +34,7 @@ impl Servers {
         legacy_selected: Option<usize>,
     ) -> AppResult<Option<AddReport>> {
         self.update(|doc| {
-            if legacy_selected.is_some() && (!doc.groups.is_empty() || !doc.profiles.is_empty()) {
+            if legacy_selected.is_some() && !doc.accepts_legacy_import() {
                 return Ok(None);
             }
             add_rows(doc, profiles, target, hidden, first_fetch, legacy_selected).map(Some)
@@ -131,6 +131,12 @@ fn add_rows(
 }
 
 impl ServersDoc {
+    /// Even a document reduced to selection or per-group metadata can belong to a newer
+    /// interrupted migration. It is not ours to overwrite or to declare migrated.
+    pub(crate) fn accepts_legacy_import(&self) -> bool {
+        self == &Self::default()
+    }
+
     /// Stage the old direct-input keys alongside the converted groups *before* calling
     /// [`Servers::import_legacy`]. No writes, no network, no partial mutation on error.
     pub fn add_legacy_keys(&mut self, profiles: Vec<Profile>, selected: usize) -> AppResult<()> {
@@ -201,11 +207,23 @@ pub fn subscription_name(url: &url::Url, info: &SubscriptionMeta) -> String {
 // --- one-time import ---
 impl Servers {
     /// One-time Electron import: adopts `doc` (built by [`crate::legacy::from_legacy`]) when the
-    /// list is still empty. Returns false, changing nothing, when there is data already.
+    /// document is still empty. False = kept existing data, not a successful migration.
+    /// Verify the subscription secrets as well as the keys staged by the importer.
     pub fn import_legacy(&self, doc: ServersDoc) -> AppResult<bool> {
         self.update(|current| {
-            if !current.groups.is_empty() || !current.profiles.is_empty() {
+            if !current.accepts_legacy_import() {
                 return Ok(false);
+            }
+            for group in &doc.groups {
+                if let GroupKind::Subscription { url, .. } = &group.kind {
+                    url.verify().map_err(AppError::internal)?;
+                }
+                for value in [group.headers.as_ref(), group.fallback.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    value.verify().map_err(AppError::internal)?;
+                }
             }
             *current = doc;
             Ok(true)

@@ -917,6 +917,53 @@ fn legacy_import_only_into_an_empty_list() {
 }
 
 #[test]
+fn legacy_import_never_overwrites_orphaned_metadata_or_accepts_locked_urls() {
+    use crate::model::{GroupKind, ServerGroup};
+    let (dir, s) = open();
+    let path = dir.0.join("profiles.json");
+    let mut group = ServerGroup::manual("pending".into(), 1);
+    group.kind = GroupKind::Subscription {
+        url: Secret::from_stored("dpapi:v1:AAAA".into()),
+        device: ClientDevice::Pc,
+    };
+    let mut bad = ServersDoc::default();
+    bad.groups.push(group);
+    bad.add_legacy_keys(three(), 0).unwrap();
+    let mut events = s.subscribe();
+    assert!(s.import_legacy(bad).is_err());
+    assert!(events.try_recv().is_err());
+    assert!(!path.exists());
+    assert!(s.read(ServersDoc::accepts_legacy_import));
+
+    let mut doc = ServersDoc::default();
+    doc.add_legacy_keys(three(), 0).unwrap();
+    for kind in 0..4 {
+        s.update(|saved| {
+            *saved = ServersDoc::default();
+            match kind {
+                0 => saved.active_profile_id = Some("old".into()),
+                1 => {
+                    saved.linked.insert("old".into());
+                }
+                2 => {
+                    saved.device_ids.insert("old".into(), "fixture".into());
+                }
+                _ => {
+                    saved.fetch_notes.insert("old".into(), Default::default());
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let mut events = s.subscribe();
+        assert!(!s.import_legacy(doc.clone()).unwrap());
+        assert!(events.try_recv().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}
+
+#[test]
 fn legacy_direct_keys_and_groups_are_staged_then_persisted_once() {
     let (dir, s) = open();
     let mut doc = ServersDoc::default();

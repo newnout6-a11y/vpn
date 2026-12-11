@@ -293,7 +293,7 @@ impl Servers {
         direct: &LegacyDirect,
         cancel: CancellationToken,
     ) -> AppResult<Option<AddOutcome>> {
-        if self.read(|doc| !doc.groups.is_empty() || !doc.profiles.is_empty()) {
+        if !self.read(ServersDoc::accepts_legacy_import) {
             return Ok(None);
         }
         let Some(input) = direct.input.expose() else {
