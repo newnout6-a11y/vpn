@@ -5,7 +5,7 @@ use serde_json::{Map, Value};
 
 use super::yaml::Node;
 use super::{Obj, Proto, TlsMode, invalid, parse_u32};
-use crate::common::fields::{UTLS_FINGERPRINTS, XHTTP_MODES, sha256_pin};
+use crate::common::fields::{UTLS_FINGERPRINTS, XHTTP_MODES, diagnostic_label, sha256_pin};
 use crate::model::{Ech, Host, Note, Reality, SkipReason, Tls, Transport};
 
 /// Keys that only describe TLS; read (and ignored) even when TLS ends up off.
@@ -220,7 +220,11 @@ pub(super) fn read_transport(
             Transport::TcpHttpHeader { host, path }
         }
         "xhttp" | "splithttp" => xhttp(obj, notes)?,
-        other => return Err(SkipReason::UnsupportedTransport(other.to_owned())),
+        other => {
+            return Err(SkipReason::UnsupportedTransport(
+                diagnostic_label(other).into(),
+            ));
+        }
     };
     let read = read.into_inner();
     if let Some(opts) = opts {
@@ -254,7 +258,10 @@ fn xhttp(obj: &Obj, notes: &mut Vec<Note>) -> Result<Transport, SkipReason> {
     if let Some(mode) = &mode
         && !XHTTP_MODES.contains(&mode.as_str())
     {
-        return Err(invalid(format!("unknown XHTTP mode {mode}")));
+        return Err(invalid(format!(
+            "unknown XHTTP mode {}",
+            diagnostic_label(mode)
+        )));
     }
     let mut extra = Map::new();
     for (key, value) in opts.and_then(Node::as_map).unwrap_or_default() {

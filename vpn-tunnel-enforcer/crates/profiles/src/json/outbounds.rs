@@ -9,7 +9,7 @@ use super::singbox::{self, Input, SUPPORTED};
 use super::values::text;
 use super::xray::{self, Doc};
 use super::{EXCERPT_CHARS, Out};
-use crate::common::fields::{clean_name, display_name};
+use crate::common::fields::{clean_name, diagnostic_hint, diagnostic_label, display_name};
 use crate::model::SkipReason;
 
 /// Tags that say nothing about the server; the document's remarks name the profile instead.
@@ -66,20 +66,19 @@ pub(super) fn candidates<'a>(
                 }
                 continue;
             }
-            if xray_item(o, remarks, ctx, out) {
+            if ignored(o) || xray_item(o, remarks, ctx, out) {
                 continue;
             }
-            // Routing helpers, listeners and incomplete typed entries are not wrappers.
-            // Never mine their tags, annotations or client lists for link-shaped text.
-            if o.contains_key("listen")
-                || o.get("users").is_some_and(Value::is_array)
-                || ((o.contains_key("type") || o.contains_key("protocol"))
-                    && !super::PREFERRED
-                        .iter()
-                        .any(|key| *key != "server" && o.contains_key(*key)))
-            {
+            if unclaimed(o, ctx.is_some(), out) {
                 continue;
             }
+        } else if ctx.is_some() && !(item.is_string() || item.is_array()) {
+            // Null/number/bool in an explicit outbounds/endpoints list is a
+            // malformed entry. Do not flag arbitrary JSON metadata arrays.
+            out.push(Err(malformed("expected an outbound object")), || {
+                "outbound".into()
+            });
+            continue;
         }
         if let Some(depth) = item_depth {
             super::walk(item, depth, remarks, out);
@@ -96,6 +95,71 @@ pub(super) fn candidates<'a>(
     out.len() > before
 }
 
+fn malformed(detail: &str) -> SkipReason {
+    SkipReason::Invalid {
+        scheme: "json".into(),
+        detail: detail.into(),
+    }
+}
+
+/// A malformed sibling in a real outbound list must not authorize removing
+/// absent servers. Still leave ordinary wrappers and metadata to their owner.
+/// Never mine routing helpers, listener settings or labels for link-shaped text.
+fn unclaimed(o: &Map<String, Value>, explicit: bool, out: &mut Out) -> bool {
+    let ty = text(o, &["type"]).map(|s| s.trim().to_ascii_lowercase());
+    let wrapper = super::PREFERRED
+        .iter()
+        .any(|key| *key != "server" && o.contains_key(*key));
+    if wrapper {
+        return false;
+    }
+    let reason = match ty.as_deref() {
+        Some(kind) if SUPPORTED.contains(&kind) && (explicit || o.contains_key("server_port")) => {
+            malformed("missing server address")
+        }
+        Some(kind) if o.contains_key("server_port") || (explicit && o.contains_key("server")) => {
+            SkipReason::UnknownScheme(diagnostic_label(kind).into())
+        }
+        _ if xray::protocol(o).is_some() && (explicit || o.contains_key("settings")) => {
+            malformed("missing outbound settings")
+        }
+        _ if o.contains_key("server_port") && o.contains_key("server") => {
+            malformed("missing outbound type")
+        }
+        _ if explicit && text(o, &["type", "protocol"]).is_none() => {
+            malformed("missing outbound type")
+        }
+        _ => return o.contains_key("type") || o.contains_key("protocol"),
+    };
+    out.push(Err(reason), || excerpt(o));
+    true
+}
+
+/// These objects can have "outbounds" arrays of tag names. Never feed their
+/// labels or listener configuration back into the general JSON scanner.
+pub(super) fn ignored(o: &Map<String, Value>) -> bool {
+    if !o.contains_key("type") && !o.contains_key("protocol") {
+        // A provider wrapper can have top-level listen/users metadata next
+        // to independent outbounds; only a typed listener is a dead end.
+        return false;
+    }
+    inbound(o)
+        || (o.contains_key("protocol") && xray::inbound(o))
+        || text(o, &["type"]).is_some_and(|ty| {
+            matches!(
+                ty.trim().to_ascii_lowercase().as_str(),
+                "direct" | "block" | "dns" | "selector" | "urltest"
+            )
+        })
+        || text(o, &["protocol"]).is_some_and(xray::routing_helper)
+}
+
+fn inbound(o: &Map<String, Value>) -> bool {
+    o.contains_key("listen")
+        || o.contains_key("listen_port")
+        || o.get("users").is_some_and(Value::is_array)
+}
+
 fn xray_item(
     o: &Map<String, Value>,
     remarks: Option<&str>,
@@ -107,7 +171,10 @@ fn xray_item(
     }
     if xray::protocol(o).is_none() {
         if let Some(name) = xray::unknown_proxy(o) {
-            out.push(Err(SkipReason::UnknownScheme(name)), || excerpt(o));
+            out.push(
+                Err(SkipReason::UnknownScheme(diagnostic_label(&name).into())),
+                || excerpt(o),
+            );
             return true;
         }
         return false;
@@ -131,10 +198,10 @@ fn xray_item(
 fn singbox_type(o: &Map<String, Value>) -> Option<&'static str> {
     let kind = text(o, &["type"])?.trim().to_ascii_lowercase();
     let kind = *SUPPORTED.iter().find(|s| **s == kind)?;
-    let inbound = o.contains_key("listen") || o.get("users").is_some_and(Value::is_array);
+    let is_inbound = inbound(o);
     let addressed = o.contains_key("server") || (kind == "wireguard" && o.contains_key("peers"));
     let chained_ss = kind == "shadowsocks" && o.contains_key("detour");
-    (!inbound && (addressed || chained_ss)).then_some(kind)
+    (!is_inbound && (addressed || chained_ss)).then_some(kind)
 }
 
 fn singbox_item(
@@ -219,13 +286,14 @@ fn excerpt(o: &Map<String, Value>) -> String {
         .or_else(|| settings?.get("address")?.as_str())
         .or_else(|| settings?.pointer("/peers/0/endpoint")?.as_str());
     let mut s = text(o, &["type", "protocol"])
+        .map(diagnostic_label)
         .unwrap_or("outbound")
         .to_owned();
-    if let Some(tag) = text(o, &["tag"]) {
+    if let Some(tag) = text(o, &["tag"]).and_then(diagnostic_hint) {
         s.push(' ');
         s.push_str(tag);
     }
-    if let Some(address) = address {
+    if let Some(address) = address.and_then(diagnostic_hint) {
         s.push_str(" @ ");
         s.push_str(address);
     }

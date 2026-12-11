@@ -9,7 +9,7 @@ use super::values::{
     duration_secs, flag, port, positive_u32, rounded_positive, text, text_or_number,
 };
 use super::wireguard;
-use crate::common::fields::{HY2_OBFS_TYPES, port_range};
+use crate::common::fields::{HY2_OBFS_TYPES, diagnostic_label, port_range};
 use crate::model::{
     Host, Hy2Obfs, Kind, Note, Profile, ShadowTlsLayer, SkipReason, Source, SsPlugin, Tls,
 };
@@ -345,7 +345,9 @@ fn shadowsocks(
                 name
             };
             if !SS_PLUGINS.contains(&name) {
-                return Err(SkipReason::UnsupportedPlugin(name.to_owned()));
+                return Err(SkipReason::UnsupportedPlugin(
+                    diagnostic_label(name).to_owned(),
+                ));
             }
             Some(SsPlugin {
                 name: name.to_owned(),

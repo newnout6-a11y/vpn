@@ -10,7 +10,10 @@ use std::cell::Cell;
 
 use serde_json::{Map, Value};
 
-use crate::common::fields::{clean_name, display_name, parse_host, parse_port, reality_conflict};
+use crate::common::fields::{
+    clean_name, diagnostic_hint, diagnostic_label, diagnostic_notes, display_name, parse_host,
+    parse_port, reality_conflict,
+};
 use crate::model::{
     DialPrefs, Host, Kind, Mux, Note, ParseReport, Profile, SkipReason, Skipped, Source, Tls,
 };
@@ -150,7 +153,8 @@ fn proxy(item: &Node) -> Result<Profile, SkipReason> {
         .str("type")
         .map(|t| t.trim().to_ascii_lowercase())
         .ok_or_else(|| invalid("entry without type"))?;
-    let proto = Proto::from_type(&ty).ok_or_else(|| SkipReason::UnknownScheme(ty.clone()))?;
+    let proto = Proto::from_type(&ty)
+        .ok_or_else(|| SkipReason::UnknownScheme(diagnostic_label(&ty).into()))?;
     let name = clean_name(obj.str("name").unwrap_or_default());
     let server = match obj.str("server") {
         Some(raw) => {
@@ -215,6 +219,7 @@ fn proxy(item: &Node) -> Result<Profile, SkipReason> {
             draft.notes.push(Note::UnsupportedField(key.to_owned()));
         }
     }
+    diagnostic_notes(&mut draft.notes);
     let profile = Profile {
         name: if name.is_empty() {
             display_name(kind.label()).to_owned()
@@ -369,8 +374,16 @@ fn invalid(detail: impl Into<String>) -> SkipReason {
 
 /// Excerpt shown next to a skipped entry: its name and type, never credentials.
 fn excerpt(item: &Node, index: usize) -> String {
-    let ty = item.get("type").and_then(Node::as_str).unwrap_or("?");
-    let text = match item.get("name").and_then(Node::as_str) {
+    let ty = item
+        .get("type")
+        .and_then(Node::as_str)
+        .map(diagnostic_label)
+        .unwrap_or("?");
+    let text = match item
+        .get("name")
+        .and_then(Node::as_str)
+        .and_then(diagnostic_hint)
+    {
         Some(name) => format!("{} ({ty})", clean_name(name)),
         None => format!("#{index} ({ty})"),
     };

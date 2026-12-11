@@ -14,6 +14,63 @@ fn names(r: &ParseReport) -> Vec<&str> {
     r.profiles.iter().map(|p| p.name.as_str()).collect()
 }
 
+#[test]
+fn malformed_labels_are_not_printed_as_urls_or_credentials() {
+    let url = "https://user:PRIVATE@proxy.example/p?key=PRIVATE";
+    let r = parse(json!({"outbounds":[
+        {"protocol":url, "tag":url, "settings":{"address":url}},
+        {"type":"trojan","tag":url,"server":url,"server_port":80},
+        {"type":"shadowsocks","server":"s.example","server_port":80,"method":"aes-128-gcm","password":"p","plugin":url},
+        {"type":"vless","server":"v.example","server_port":80,"uuid":UUID,"transport":{"type":url}}
+    ]}));
+    assert_eq!(r.skipped.len(), 4);
+    for skip in &r.skipped {
+        assert!(
+            !format!("{} {:?}", skip.excerpt, skip.reason)
+                .to_ascii_lowercase()
+                .contains("private")
+        );
+    }
+}
+
+#[test]
+fn malformed_typed_siblings_cannot_make_an_incomplete_feed_look_complete() {
+    let r = parse(json!({"outbounds":[
+        {"type":"socks","tag":"OK","server":"a.example","server_port":80},
+        {"type":"direct","tag":"direct"},
+        {"type":"selector","outbounds":["OK","direct"]},
+        {"protocol":"dns","settings":{"address":"dns.example"}},
+        {"type":"http","listen_port":8080},
+        {"protocol":"socks","port":8080},
+        {"type":"socks","server_port":80},
+        {"type":"future","server":"b.example","server_port":80},
+        {"type":"trojan","password":"fake"},
+        {"server":"b.example","server_port":443},
+        {"protocol":"socks","settings":null},
+        null
+    ]}));
+    assert_eq!(names(&r), ["OK"]);
+    assert_eq!(r.skipped.len(), 6);
+    assert_eq!(
+        r.skipped[1].reason,
+        SkipReason::UnknownScheme("future".into())
+    );
+}
+
+#[test]
+fn malformed_field_keys_are_not_saved_as_credential_bearing_notes() {
+    let field = "https://user:PRIVATE@proxy.example/p?key=PRIVATE";
+    let r =
+        parse(json!({"type":"socks","tag":"OK","server":"a.example","server_port":80,(field):1}));
+    assert_eq!(names(&r), ["OK"]);
+    assert!(
+        r.profiles[0]
+            .notes
+            .contains(&Note::UnsupportedField("unknown".into()))
+    );
+    assert!(!format!("{:?}", r.profiles[0].notes).contains("PRIVATE"));
+}
+
 /// Xray VLESS outbound in the classic `vnext` shape.
 fn xray_vless(tag: &str, address: &str, port: u16, users: Value) -> Value {
     json!({
@@ -716,6 +773,7 @@ fn wrappers_and_strings() {
     let text = doc.to_string();
     for input in [
         json!({ "ok": true, "data": { "config": doc.clone() } }),
+        json!({ "users": [], "listen": "127.0.0.1", "config": doc.clone() }),
         json!({ "result": text.clone() }),
         json!({ "subscription": b64(&text) }),
         json!({ "anything": b64(&b64(&text)) }),
@@ -748,6 +806,16 @@ fn inbounds_are_ignored() {
     let inbound = json!({ "type": "vless", "tag": "in", "listen": "::", "listen_port": 443, "users": [{ "uuid": UUID }] });
     let r = parse(json!({ "inbounds": [inbound.clone()], "extra": [inbound] }));
     assert_eq!((r.profiles.len(), r.skipped.len()), (0, 0));
+    let label = "trojan://fake@not-a-key.example:443#Name";
+    for metadata in [
+        json!({"type":"selector","outbounds":[label]}),
+        json!({"type":"urltest","outbounds":[label]}),
+        json!({"protocol":"freedom","tag":label}),
+        json!({"type":"socks","listen_port":1080,"tag":label}),
+    ] {
+        let r = parse(metadata);
+        assert!(r.profiles.is_empty() && r.skipped.is_empty());
+    }
 }
 
 /// RU 2026 plan: a REALITY key naming a fingerprint current servers refuse gets a Note from every

@@ -17,6 +17,40 @@ fn tls(p: &Profile) -> &Tls {
     p.tls.as_ref().expect("TLS on")
 }
 
+#[test]
+fn malformed_labels_are_not_printed_as_urls_or_credentials() {
+    let url = "https://user:PRIVATE@proxy.example/p?key=PRIVATE";
+    let r = report(&format!(
+        "proxies:\n- {{name: '{url}', type: '{url}'}}\n- {{type: ss, server: s.example, port: 1, cipher: '{url}'}}\n- {{type: ss, server: s.example, port: 1, cipher: none, plugin: '{url}'}}\n- {{type: vless, server: v.example, port: 1, uuid: u, network: '{url}'}}\n"
+    ));
+    assert_eq!(r.skipped.len(), 4);
+    for skip in &r.skipped {
+        assert!(
+            !format!("{} {:?}", skip.excerpt, skip.reason)
+                .to_ascii_lowercase()
+                .contains("private")
+        );
+    }
+}
+
+#[test]
+fn alias_nesting_obeys_the_same_depth_limit_as_a_literal_node() {
+    let base = format!("{}x{}", "[".repeat(16), "]".repeat(16));
+    let limit = |depth: usize| {
+        report(&format!(
+            "base: &s {base}\nproxies:\n- {{name: OK, type: http, server: a.example, port: 1}}\n- {{name: alias, type: http, server: b.example, port: 1, custom: {}*s{}}}\n",
+            "[".repeat(depth),
+            "]".repeat(depth)
+        ))
+    };
+    assert_eq!(limit(14).profiles.len(), 2);
+    let r = limit(15);
+    assert_eq!(r.profiles.len(), 1);
+    assert!(
+        matches!(&r.skipped[0].reason, SkipReason::Invalid{detail,..} if detail.contains("deeper"))
+    );
+}
+
 /// P-23 (verifier): column-0 list items are the usual mihomo style and must import (old: 0).
 #[test]
 fn column_zero_items_import() {

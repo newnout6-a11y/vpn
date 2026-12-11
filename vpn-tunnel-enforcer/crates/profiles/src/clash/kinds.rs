@@ -4,7 +4,7 @@ use std::net::IpAddr;
 use super::yaml::Node;
 use super::{Draft, Obj, Proto, invalid, parse_mbps, parse_u32};
 use crate::awg::AwgReader;
-use crate::common::fields::{HY2_OBFS_TYPES, parse_host, parse_port, port_range};
+use crate::common::fields::{HY2_OBFS_TYPES, diagnostic_label, parse_host, parse_port, port_range};
 use crate::common::wg;
 use crate::model::{
     Awg, Host, Hy2Obfs, Kind, Note, ShadowTlsLayer, SkipReason, SsPlugin, Tls, WgPeer, WireGuard,
@@ -157,7 +157,12 @@ fn shadowsocks(obj: &Obj, draft: &mut Draft) -> Result<Kind, SkipReason> {
         "chacha20-poly1305" => "chacha20-ietf-poly1305".to_owned(),
         "xchacha20-poly1305" => "xchacha20-ietf-poly1305".to_owned(),
         m if SS_METHODS.contains(&m) => method,
-        _ => return Err(invalid(format!("ss: unsupported cipher {method}"))),
+        _ => {
+            return Err(invalid(format!(
+                "ss: unsupported cipher {}",
+                diagnostic_label(&method)
+            )));
+        }
     };
     let password = match obj.str("password") {
         Some(p) => p.to_owned(),
@@ -172,7 +177,10 @@ fn shadowsocks(obj: &Obj, draft: &mut Draft) -> Result<Kind, SkipReason> {
         (Some(true), None | Some("0" | "1")) => Some(1),
         (Some(true), Some("2")) => Some(2),
         (Some(true), Some(v)) => {
-            return Err(invalid(format!("ss: unknown udp-over-tcp-version {v}")));
+            return Err(invalid(format!(
+                "ss: unknown udp-over-tcp-version {}",
+                diagnostic_label(v)
+            )));
         }
         _ => None,
     };
@@ -185,7 +193,10 @@ fn shadowsocks(obj: &Obj, draft: &mut Draft) -> Result<Kind, SkipReason> {
         Some("obfs" | "simple-obfs" | "obfs-local") => {
             let mode = opt("mode").unwrap_or("http").to_ascii_lowercase();
             if !matches!(mode.as_str(), "http" | "tls") {
-                return Err(SkipReason::UnsupportedPlugin(format!("obfs ({mode})")));
+                return Err(SkipReason::UnsupportedPlugin(format!(
+                    "obfs ({})",
+                    diagnostic_label(&mode)
+                )));
             }
             // mihomo's default host; sing-box would send none.
             let host = sip003_escape(opt("host").unwrap_or("bing.com"));
@@ -233,7 +244,11 @@ fn shadowsocks(obj: &Obj, draft: &mut Draft) -> Result<Kind, SkipReason> {
                 server_name,
             });
         }
-        Some(other) => return Err(SkipReason::UnsupportedPlugin(other.to_owned())),
+        Some(other) => {
+            return Err(SkipReason::UnsupportedPlugin(
+                diagnostic_label(other).to_owned(),
+            ));
+        }
     }
     Ok(Kind::Shadowsocks {
         method,
@@ -253,7 +268,8 @@ fn v2ray_plugin(opts: Option<&Node>, notes: &mut Vec<Note>) -> Result<SsPlugin, 
         .to_ascii_lowercase();
     if mode != "websocket" || get("v2ray-http-upgrade").and_then(Node::as_bool) == Some(true) {
         return Err(SkipReason::UnsupportedPlugin(format!(
-            "v2ray-plugin ({mode})"
+            "v2ray-plugin ({})",
+            diagnostic_label(&mode)
         )));
     }
     let mut parts = vec!["mode=websocket".to_owned()];
@@ -324,7 +340,12 @@ fn hysteria2(obj: &Obj, draft: &mut Draft) -> Result<Kind, SkipReason> {
             }
             Some(Hy2Obfs { kind, password })
         }
-        Some(kind) => return Err(invalid(format!("hysteria2: unknown obfs {kind}"))),
+        Some(kind) => {
+            return Err(invalid(format!(
+                "hysteria2: unknown obfs {}",
+                diagnostic_label(&kind)
+            )));
+        }
     };
     Ok(Kind::Hysteria2 {
         password,

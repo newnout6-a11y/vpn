@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 
 use super::parts::{header_host, leading_slash, xhttp};
 use super::values::{boolean, list, text};
-use crate::common::fields::sha256_pin;
+use crate::common::fields::{diagnostic_label, sha256_pin};
 use crate::model::{Ech, Reality, SkipReason, Tls, Transport};
 
 /// Sub-object `key` of `o`, or an empty map.
@@ -162,7 +162,11 @@ pub(crate) fn transport(stream: &Map<String, Value>) -> Result<Option<Transport>
         },
         // The Hysteria protocol brings its own QUIC stream.
         "hysteria" => return Ok(None),
-        other => return Err(SkipReason::UnsupportedTransport(other.to_owned())),
+        other => {
+            return Err(SkipReason::UnsupportedTransport(
+                diagnostic_label(other).into(),
+            ));
+        }
     };
     Ok(Some(transport))
 }

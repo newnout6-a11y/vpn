@@ -90,8 +90,8 @@ pub(super) fn read_root(text: &str, key: &str) -> Result<Option<Node>, YamlError
 
 struct Reader<'a> {
     parser: Parser<'a, StrInput<'a>>,
-    /// Anchored nodes with their cost in bytes (the cost of each alias copy).
-    anchors: HashMap<usize, (Node, usize)>,
+    /// Anchored nodes and the materialized shape copied by each alias.
+    anchors: HashMap<usize, (Node, Shape)>,
     used: usize,
     found: bool,
 }
@@ -191,7 +191,6 @@ impl<'a> Reader<'a> {
         if depth > MAX_DEPTH {
             return Err(YamlError::TooDeep);
         }
-        let before = self.used;
         spend(&mut self.used, NODE_BYTES)?;
         let (node, anchor) = match ev {
             Event::Scalar(text, style, anchor, _) => {
@@ -232,9 +231,13 @@ impl<'a> Reader<'a> {
                 (Node::Map(pairs), anchor)
             }
             Event::Alias(id) => {
-                let (node, cost) = self.anchors.get(&id).ok_or(YamlError::UnknownAlias)?;
-                // Paid before the copy is made.
-                spend(&mut self.used, *cost)?;
+                let (node, shape) = self.anchors.get(&id).ok_or(YamlError::UnknownAlias)?;
+                // A reference consumes the depth of the expanded value, not just
+                // its one event in the input. Check before recursively cloning.
+                if depth - 1 + shape.height > MAX_DEPTH {
+                    return Err(YamlError::TooDeep);
+                }
+                spend(&mut self.used, shape.bytes)?;
                 (node.clone(), 0)
             }
             _ => {
@@ -245,8 +248,9 @@ impl<'a> Reader<'a> {
             }
         };
         if anchor != 0 {
-            self.anchors
-                .insert(anchor, (node.clone(), self.used - before));
+            let shape = node.shape();
+            spend(&mut self.used, shape.bytes)?;
+            self.anchors.insert(anchor, (node.clone(), shape));
         }
         Ok(node)
     }
@@ -317,7 +321,40 @@ fn merge_into(pairs: &mut Vec<(String, Node)>, merges: Vec<Node>) {
     }
 }
 
+struct Shape {
+    bytes: usize,
+    height: usize,
+}
+
 impl Node {
+    /// Compute once per anchor, never once per reference. Count the resulting
+    /// tree, not intermediate merges or copies stored in other anchors.
+    fn shape(&self) -> Shape {
+        let mut shape = Shape {
+            bytes: NODE_BYTES,
+            height: 1,
+        };
+        let mut include = |key_bytes: usize, node: &Node| {
+            let child = node.shape();
+            shape.bytes += key_bytes + child.bytes;
+            shape.height = shape.height.max(1 + child.height);
+        };
+        match self {
+            Node::Scalar { text, .. } => shape.bytes += text.len(),
+            Node::Seq(items) => {
+                for item in items {
+                    include(0, item);
+                }
+            }
+            Node::Map(pairs) => {
+                for (key, value) in pairs {
+                    include(NODE_BYTES + key.len(), value);
+                }
+            }
+        }
+        shape
+    }
+
     /// True for a plain `~`, `null` or empty scalar.
     pub(super) fn is_null(&self) -> bool {
         matches!(self, Node::Scalar { text, plain: true } if is_null_text(text))

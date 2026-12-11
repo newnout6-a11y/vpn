@@ -36,22 +36,28 @@ pub(crate) fn protocol(raw: &Map<String, Value>) -> Option<&'static str> {
     })
 }
 
+pub(super) fn routing_helper(protocol: &str) -> bool {
+    matches!(
+        protocol.trim().to_ascii_lowercase().as_str(),
+        "freedom" | "blackhole" | "dns" | "loopback"
+    )
+}
+
 /// The protocol name of an outbound that points at a server but speaks a protocol this app does
 /// not import (it gets a skip reason instead of vanishing); `None` for the routing helpers
 /// (`freedom`, `blackhole`, `dns`, `loopback`) and for inbounds.
 pub(crate) fn unknown_proxy(raw: &Map<String, Value>) -> Option<String> {
-    const HELPERS: [&str; 4] = ["freedom", "blackhole", "dns", "loopback"];
     let p = text(raw, &["protocol"])?.trim().to_ascii_lowercase();
     let settings = sub(raw, "settings");
     let server = ["vnext", "servers", "address", "peers"]
         .iter()
         .any(|k| settings.contains_key(*k));
-    (server && !HELPERS.contains(&p.as_str()) && !inbound(raw)).then_some(p)
+    (server && !routing_helper(&p) && !inbound(raw)).then_some(p)
 }
 
 /// An Xray inbound (a server config's listener) that sits outside `inbounds`: outbounds have no
 /// top-level `port` / `listen` and no `clients`.
-fn inbound(raw: &Map<String, Value>) -> bool {
+pub(super) fn inbound(raw: &Map<String, Value>) -> bool {
     raw.contains_key("port")
         || raw.contains_key("listen")
         || sub(raw, "settings").contains_key("clients")

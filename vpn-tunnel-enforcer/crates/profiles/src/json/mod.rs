@@ -155,12 +155,15 @@ impl Out<'_> {
     }
 
     fn push(&mut self, result: Result<Profile, SkipReason>, excerpt: impl FnOnce() -> String) {
-        let result = result.and_then(|p| match reality_conflict(&p) {
+        let result = result.and_then(|mut p| match reality_conflict(&p) {
             Some(detail) => Err(SkipReason::Invalid {
                 scheme: p.kind.label().to_owned(),
                 detail: detail.to_owned(),
             }),
-            None => Ok(p),
+            None => {
+                crate::common::fields::diagnostic_notes(&mut p.notes);
+                Ok(p)
+            }
         });
         self.send(result.map_err(|reason| Skipped {
             excerpt: excerpt(),
@@ -212,6 +215,9 @@ fn object(
     inherited: Option<&str>,
     out: &mut Out,
 ) -> bool {
+    if outbounds::ignored(o) {
+        return false;
+    }
     let remarks = text(o, &["remarks", "ps", "name"]).or(inherited);
     let lists = ["outbounds", "endpoints"]
         .into_iter()

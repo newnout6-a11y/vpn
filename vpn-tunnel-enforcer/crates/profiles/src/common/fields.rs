@@ -4,7 +4,7 @@ use std::net::IpAddr;
 
 use vpnte_base::types::ClientDevice;
 
-use crate::model::{Host, Kind, Profile, Transport};
+use crate::model::{Host, Kind, Note, Profile, Transport};
 
 /// Why no engine can run the profile's REALITY (`None`: fine or no REALITY). REALITY is a TCP
 /// camouflage that sends the cover site's own hello: it cannot run over QUIC (Hysteria2, TUIC,
@@ -82,6 +82,31 @@ pub(crate) fn diagnostic_label(raw: &str) -> &str {
         raw
     } else {
         "unknown"
+    }
+}
+
+/// A label is optional context for a failed import. Never return userinfo,
+/// query strings or URLs (including escaped ones) in place of a name.
+pub(crate) fn diagnostic_hint(raw: &str) -> Option<&str> {
+    let raw = raw.trim();
+    (!raw.is_empty()
+        && raw.len() <= NAME_MAX_CHARS * 4
+        && !raw.contains(['@', '?', '/', '\\', '=', '%'])
+        && !raw.chars().any(char::is_control))
+    .then_some(raw)
+}
+
+/// Dropped key names are free-form input. The original options and any
+/// fields carried by the profile are deliberately not changed.
+pub(crate) fn diagnostic_notes(notes: &mut [Note]) {
+    for note in notes {
+        if let Note::UnsupportedField(path)
+        | Note::FileReferenceDropped(path)
+        | Note::DialFieldDropped(path) = note
+            && (path.len() > 160 || diagnostic_hint(path).is_none())
+        {
+            *path = "unknown".to_owned();
+        }
     }
 }
 

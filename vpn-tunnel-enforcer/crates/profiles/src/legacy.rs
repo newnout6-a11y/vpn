@@ -99,6 +99,7 @@ pub fn from_legacy(
     } else if profile.name.is_empty() {
         profile.name = display_name(profile.kind.label()).to_owned();
     }
+    crate::common::fields::diagnostic_notes(&mut profile.notes);
     Ok(profile)
 }
 

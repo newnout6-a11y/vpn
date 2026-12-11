@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 
 use super::scan::{Scan, join};
 use super::values::{boolean, duration_secs, flag, list, positive_u32, text};
-use crate::common::fields::{XHTTP_MODES, parse_host};
+use crate::common::fields::{XHTTP_MODES, diagnostic_label, parse_host};
 use crate::model::{DialPrefs, Ech, Mux, Reality, SkipReason, Tls, Transport};
 
 const TLS_TYPED: &[&str] = &[
@@ -219,7 +219,11 @@ pub(crate) fn transport(
             // Clash imports kept the mode under `method`.
             xhttp(o, &["mode", "method"])?
         }
-        other => return Err(SkipReason::UnsupportedTransport(other.to_owned())),
+        other => {
+            return Err(SkipReason::UnsupportedTransport(
+                diagnostic_label(other).into(),
+            ));
+        }
     };
     Ok(Some(transport))
 }
