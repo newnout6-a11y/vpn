@@ -122,39 +122,26 @@ pub async fn wait_owned_tun(
 }
 
 async fn wait_owned_with<F: Future<Output = windows::core::Result<Vec<GaaRow>>>>(
-    mut read: impl FnMut() -> F,
+    read: impl FnMut() -> F,
     alias: &str,
     v4: Ipv4Net,
     v6: Option<Ipv6Net>,
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<OwnedTun, TunAdapterError> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if cancel.is_cancelled() {
-            return Err(TunAdapterError::Cancelled);
-        }
-        let last_error = match read().await {
-            Ok(rows) => match find_owned(&rows, alias, v4, v6) {
-                Some(tun) => return Ok(tun),
-                None => None,
-            },
-            Err(err) => Some(err),
-        };
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(TunAdapterError::Timeout {
-                alias: alias.to_owned(),
-                v4,
-                waited: timeout,
-                last_error,
-            });
-        }
-        tokio::select! {
-            () = cancel.cancelled() => return Err(TunAdapterError::Cancelled),
-            () = tokio::time::sleep(FIND_POLL.min(deadline - now)) => {}
-        }
-    }
+    poll_table(read, FIND_POLL, timeout, cancel, |rows| {
+        find_owned(rows, alias, v4, v6)
+    })
+    .await
+    .map_err(|why| match why {
+        PollEnd::Cancelled => TunAdapterError::Cancelled,
+        PollEnd::Timeout(last_error) => TunAdapterError::Timeout {
+            alias: alias.to_owned(),
+            v4,
+            waited: timeout,
+            last_error,
+        },
+    })
 }
 
 /// Waits until none of `aliases` carries one of our TUN addresses (current or legacy IPv4 prefix,
@@ -170,30 +157,72 @@ pub async fn wait_released(
 }
 
 async fn wait_released_with<F: Future<Output = windows::core::Result<Vec<GaaRow>>>>(
-    mut read: impl FnMut() -> F,
+    read: impl FnMut() -> F,
     aliases: &[String],
     v6: Option<Ipv6Net>,
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Release {
+    match poll_table(read, RELEASE_POLL, timeout, cancel, |rows| {
+        (!owned_present(rows, aliases, v6)).then_some(())
+    })
+    .await
+    {
+        Ok(()) => Release::Released,
+        Err(PollEnd::Cancelled) => Release::Cancelled,
+        Err(PollEnd::Timeout(_)) => Release::Unverified,
+    }
+}
+
+enum PollEnd {
+    Cancelled,
+    Timeout(Option<windows::core::Error>),
+}
+
+/// Include each read in the deadline, not just the gaps between polls. The
+/// underlying read-only IP Helper job may still finish on the blocking pool,
+/// but no expired/cancelled wait will consume its result. A transient failure
+/// never proves release; retry until a real snapshot or the same deadline.
+async fn poll_table<T, F: Future<Output = windows::core::Result<Vec<GaaRow>>>>(
+    mut read: impl FnMut() -> F,
+    interval: Duration,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    accept: impl Fn(&[GaaRow]) -> Option<T>,
+) -> Result<T, PollEnd> {
     let deadline = Instant::now() + timeout;
+    let mut last_error = None;
     loop {
         if cancel.is_cancelled() {
-            return Release::Cancelled;
+            return Err(PollEnd::Cancelled);
         }
-        match read().await {
-            Ok(rows) if !owned_present(&rows, aliases, v6) => return Release::Released,
-            Ok(_) => {}
-            // A failed read is not proof of release.
-            Err(_) => return Release::Unverified,
+        if Instant::now() >= deadline {
+            return Err(PollEnd::Timeout(last_error));
         }
-        let now = Instant::now();
-        if now >= deadline {
-            return Release::Unverified;
+        let result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(PollEnd::Cancelled),
+            () = tokio::time::sleep_until(deadline) => return Err(PollEnd::Timeout(last_error)),
+            rows = read() => rows,
+        };
+        // A ready reader can itself finish in the cancellation/deadline poll.
+        if cancel.is_cancelled() {
+            return Err(PollEnd::Cancelled);
         }
+        if Instant::now() >= deadline {
+            return Err(PollEnd::Timeout(last_error));
+        }
+        last_error = match result {
+            Ok(rows) => match accept(&rows) {
+                Some(value) => return Ok(value),
+                None => None,
+            },
+            Err(err) => Some(err),
+        };
+        let next = (Instant::now() + interval).min(deadline);
         tokio::select! {
-            () = cancel.cancelled() => return Release::Cancelled,
-            () = tokio::time::sleep(RELEASE_POLL.min(deadline - now)) => {}
+            () = cancel.cancelled() => return Err(PollEnd::Cancelled),
+            () = tokio::time::sleep_until(next) => {}
         }
     }
 }

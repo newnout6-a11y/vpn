@@ -139,7 +139,7 @@ async fn release_vectors() {
             failing,
             &all_aliases(),
             None,
-            LONG,
+            SHORT,
             &CancellationToken::new()
         )
         .await,
@@ -410,4 +410,83 @@ fn the_settle_read_names_the_dad_state() {
         lo.dad_state.is_none() && lo.dad_transmits.is_some(),
         "{lo:?}"
     );
+}
+
+/// Blocking IP Helper jobs may still be queued while a cancel or the deadline
+/// arrives. A late successful table must never be published as a new TUN.
+#[tokio::test]
+async fn cancellation_interrupts_a_pending_ip_helper_read() {
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    let start = wait_owned_with(
+        || async {
+            trigger.cancel();
+            std::future::pending::<Rows>().await
+        },
+        "Ethernet 5",
+        TUN_V4,
+        None,
+        LONG,
+        &cancel,
+    );
+    let result = tokio::time::timeout(Duration::from_secs(2), start)
+        .await
+        .expect("cancelled start remained blocked on the read");
+    assert!(matches!(result, Err(TunAdapterError::Cancelled)));
+
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    let aliases = all_aliases();
+    let stop = wait_released_with(
+        || async {
+            trigger.cancel();
+            std::future::pending::<Rows>().await
+        },
+        &aliases,
+        None,
+        LONG,
+        &cancel,
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), stop)
+            .await
+            .expect("cancelled stop remained blocked on the read"),
+        Release::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn late_reads_cannot_publish_ownership_or_release() {
+    let cancel = CancellationToken::new();
+    let late = || async {
+        tokio::time::sleep(SHORT * 3).await;
+        Ok(vec![ours()])
+    };
+    assert!(matches!(
+        wait_owned_with(late, "Ethernet 5", TUN_V4, None, SHORT, &cancel).await,
+        Err(TunAdapterError::Timeout { .. })
+    ));
+    let late = || async {
+        tokio::time::sleep(SHORT * 3).await;
+        Ok(Vec::new())
+    };
+    assert_eq!(
+        wait_released_with(late, &all_aliases(), None, SHORT, &cancel).await,
+        Release::Unverified
+    );
+}
+
+#[tokio::test]
+async fn one_transient_read_does_not_force_a_second_disconnect() {
+    let reads = Cell::new(0);
+    let read = counting(&reads, |n| match n {
+        1 => Err(windows::core::Error::from_hresult(
+            windows::Win32::Foundation::E_FAIL,
+        )),
+        2 => Ok(vec![ours()]),
+        _ => Ok(Vec::new()),
+    });
+    let outcome =
+        wait_released_with(read, &all_aliases(), None, LONG, &CancellationToken::new()).await;
+    assert_eq!((outcome, reads.get()), (Release::Released, 3));
 }
