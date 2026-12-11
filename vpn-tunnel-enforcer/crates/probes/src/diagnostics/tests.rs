@@ -183,6 +183,21 @@ fn routing_verdicts() {
     );
 }
 
+/// A mapped IPv4 address is not a second egress. A different ordinary exit
+/// remains an ordinary split; a missing echo remains inconclusive.
+#[test]
+fn routing_compares_canonical_ips() {
+    let direct = Some(ip("198.51.100.10"));
+    let mapped = Some(ip("::ffff:198.51.100.10"));
+    let exit = Some(ip("192.0.2.18"));
+    let (v, _, split, _) = derive_routing_verdict(true, mapped, direct, false, None, false);
+    assert_eq!((v, split), (RoutingVerdict::Leak, false));
+    let (v, _, split, ru) = derive_routing_verdict(true, exit, direct, true, mapped, false);
+    assert_eq!((v, split, ru), (RoutingVerdict::Ok, true, Some(true)));
+    let (v, _, split, _) = derive_routing_verdict(true, exit, None, false, None, false);
+    assert_eq!((v, split), (RoutingVerdict::Inconclusive, false));
+}
+
 /// Owner logs O-6 (15.11): another default-route VPN carries the direct path (its own RU
 /// routing sends the Russian host out by a third address): Ok with a calm note, never Partial;
 /// the Russian host on our own exit stays a real Partial there too.

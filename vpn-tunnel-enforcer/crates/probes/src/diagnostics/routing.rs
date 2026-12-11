@@ -83,6 +83,8 @@ pub fn derive_routing_verdict(
             None,
         );
     };
+    // IPv4 and its mapped IPv6 spelling describe the same egress.
+    let (vpn, direct, ru) = (net::unmap(vpn), net::unmap(direct), ru.map(net::unmap));
     if vpn == direct {
         return (
             Leak,
