@@ -15,7 +15,7 @@ pub const MAX_ATTEMPTS: u32 = 3;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CleanupMarker {
-    /// Set by the first run without a failed step.
+    /// The last run completed without a failed step.
     pub completed_at: Option<UnixMs>,
     /// Runs started so far (counted before acting, so a crash mid-run counts too).
     pub attempts: u32,
@@ -43,6 +43,9 @@ impl CleanupMarker {
     }
 
     pub(crate) fn begin(&mut self, now: UnixMs) {
+        // A later manual retry may itself fail or be interrupted. Keep the
+        // attempt budget, but never let a prior success hide unfinished work.
+        self.completed_at = None;
         self.attempts = self.attempts.saturating_add(1);
         self.last_attempt_at = Some(now);
     }
@@ -107,5 +110,23 @@ mod tests {
         assert_eq!(v["steps"][0]["outcome"], "done");
         let back: CleanupMarker = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(back, CleanupMarker::default());
+    }
+
+    #[test]
+    fn a_failed_manual_run_does_not_inherit_the_first_success() {
+        let mut m = CleanupMarker::default();
+        m.begin(1);
+        m.finish(&report(Outcome::Done), 2);
+        assert!(!m.is_due());
+        m.begin(3);
+        assert!(m.is_due(), "a crash in manual recovery must be retryable");
+        m.finish(&report(Outcome::Failed), 4);
+        assert!(m.is_due());
+        assert_eq!(m.completed_at, None);
+        m.begin(5);
+        m.finish(&report(Outcome::Done), 6);
+        assert_eq!(m.attempts, 3);
+        assert_eq!(m.completed_at, Some(6));
+        assert!(!m.is_due() && !m.gave_up());
     }
 }
