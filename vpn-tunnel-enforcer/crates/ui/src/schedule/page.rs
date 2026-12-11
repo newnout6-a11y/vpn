@@ -1,9 +1,8 @@
 //! The page: header, next-event strip, the create / edit form and the schedule list.
-use std::time::Duration;
-
 use dioxus::prelude::*;
 use jiff::tz::TimeZone;
 use vpnte_base::Msg;
+#[cfg(test)]
 use vpnte_base::types::now_ms;
 
 use super::editor::FormPanel;
@@ -13,8 +12,9 @@ use super::form::{
 use super::model::{NextAction, NextEvent, ScheduleEntry, ServerChoice};
 use super::{use_api, use_watch};
 use crate::helper::use_capability;
+use crate::hooks::use_page_clock;
 use crate::lang::tr;
-use crate::pages::{Page, nav_number, use_page_active};
+use crate::pages::{Page, nav_number};
 use crate::t;
 use crate::widgets::{
     Badge, Button, EmptyState, IconButton, IconGlyph, Load, LoadError, Loading, Panel,
@@ -125,30 +125,12 @@ pub fn SchedulePage() -> Element {
 #[component]
 fn NextEventStrip(event: NextEvent, tun_available: bool) -> Element {
     let tz = use_context::<PageTz>().0;
-    let active = use_page_active();
-    let mut tick = use_signal(|| 0u64);
-    // The ticker reads the moment through a signal, so a new next event retimes it.
-    let mut moment = use_signal(|| event.at);
-    if *moment.peek() != event.at {
-        moment.set(event.at);
-    }
-    use_future(move || async move {
-        loop {
-            let wait = if *active.peek() {
-                until_next_change(*moment.peek(), now_ms())
-            } else {
-                None
-            };
-            tokio::time::sleep(wait.unwrap_or(Duration::from_secs(30))).await;
-            // a hidden page is not re-rendered; showing it again re-renders (`active` below)
-            if *active.peek() {
-                tick += 1;
-            }
-        }
-    });
-    tick.read();
-    active.read();
     let at = event.at;
+    let now = use_page_clock(Some(at), |at, now| {
+        // time_until rounds down: at exactly 2:00 it still shows 2m. The
+        // text changes one millisecond after crossing a whole minute.
+        until_next_change(at.saturating_add(1), now)
+    });
     let (action_key, mark) = match event.action {
         NextAction::Start => ("dashboardWidgets.scheduleConnect", "is-start"),
         NextAction::Stop => ("dashboardWidgets.scheduleDisconnect", "is-stop"),
@@ -156,7 +138,7 @@ fn NextEventStrip(event: NextEvent, tun_available: bool) -> Element {
     let detail = tr(&Msg::new("dashboardWidgets.scheduleAt")
         .arg("action", t!(action_key))
         .arg("time", local_hhmm(at, &tz).unwrap_or_default())
-        .arg("until", tr(&time_until(at, now_ms()))));
+        .arg("until", tr(&time_until(at, now))));
     let title = format!("{}: {}", t!("schedule.nextEvent"), event.name);
     let unavailable = !event.capture.available(tun_available);
     rsx! {
@@ -309,4 +291,33 @@ fn ScheduleCard(
             }
         }
     }
+}
+
+/// The previous event's next minute boundary can be almost a minute away.
+/// Replacing that event must interrupt the sleep, not merely change the next loop.
+#[cfg(test)]
+#[tokio::test]
+async fn changed_deadline_retimes_the_mounted_schedule_clock() {
+    use crate::schedule::Capture;
+    use crate::test_support::{expect_changed_text, settle};
+    use tokio::sync::watch;
+    fn root() -> Element {
+        let tx = use_context::<watch::Sender<NextEvent>>();
+        use_context_provider(|| PageTz(TimeZone::UTC));
+        let next = use_watch(|| tx.subscribe());
+        rsx! { NextEventStrip { event: next(), tun_available: true } }
+    }
+    crate::test_locales::init_locales();
+    let tx = watch::Sender::new(NextEvent {
+        action: NextAction::Start,
+        at: now_ms() + 145_000,
+        name: "test".into(),
+        capture: Capture::Proxy,
+    });
+    let mut dom = VirtualDom::new(root).with_root_context(tx.clone());
+    dom.rebuild_in_place();
+    settle(&mut dom, 5, 10).await;
+    tx.send_modify(|event| event.at = now_ms() + 60_220);
+    let zero = dom.in_runtime(|| tr(&time_until(0, 0)));
+    expect_changed_text(&mut dom, &format!("{zero})")).await;
 }

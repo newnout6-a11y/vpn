@@ -4,15 +4,12 @@
 //! mode that waits for the helper service.
 //! The old Tailwind classes are kept (utilities.css draws them; the inert `…/NN` tint classes
 //! stay inert, as shipped).
-use std::time::Duration;
-
 use dioxus::prelude::*;
-use vpnte_base::types::now_ms;
 
 use super::model::{banners, countdown};
 use super::{Dash, PauseLine};
+use crate::hooks::use_countdown;
 use crate::lang::tr;
-use crate::pages::use_page_active;
 use crate::panels::icons::{Lock, ShieldOff, Spinner};
 use crate::t;
 
@@ -65,20 +62,10 @@ pub(super) fn Banners() -> Element {
 #[component]
 fn PauseStrip(line: PauseLine) -> Element {
     let dash = use_context::<Dash>();
-    let active = use_page_active();
-    let mut now = use_signal(now_ms);
     let next = line.next_attempt;
-    use_resource(move || {
-        let shown = active();
-        async move {
-            while shown && next.is_some() {
-                now.set(now_ms());
-                tokio::time::sleep(Duration::from_millis(1_000)).await;
-            }
-        }
-    });
+    let now = use_countdown(next.filter(|_| !line.key_rejected));
     let body = match (pause_key(&line), next) {
-        (key @ NEXT_ATTEMPT, Some(at)) => t!(key, wait = countdown(at, now())),
+        (key @ NEXT_ATTEMPT, Some(at)) => t!(key, wait = countdown(at, now)),
         (key, _) => t!(key),
     };
     let busy = dash.command.running();

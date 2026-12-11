@@ -17,6 +17,7 @@ use vpnte_view::swiss::{self, ConnView, OpWindow, RULER_CELLS, SwissInput};
 use super::model::{NodeLine, engine_caption, node_line};
 use super::steps::StepStrip;
 use super::{Dash, EngineLine};
+use crate::hooks::{use_countdown, use_page_clock};
 use crate::lang::tr;
 use crate::mascot::MascotHost;
 use crate::pages::{nav_number, use_page_active};
@@ -74,7 +75,7 @@ pub(super) fn Slab(servers: Signal<ServersView>, local_pings: Signal<LocalPings>
                         .proof_waits_until
                         .filter(|_| !conn.cancelling && view.steps.is_none())
                     {
-                        SlotWait { key: "{until}", until }
+                        SlotWait { until }
                     }
                     if let Some(since) = conn.uptime_since() {
                         Uptime { since }
@@ -106,31 +107,8 @@ fn caption(conn: &ConnView, proving_exit: bool) -> Msg {
 /// told every second. Nothing once the slot came (the status drops the wait then).
 #[component]
 fn SlotWait(until: UnixMs) -> Element {
-    let active = use_page_active();
-    let mut now = use_signal(now_ms);
-    use_resource(move || {
-        let shown = active();
-        async move {
-            if !shown {
-                return;
-            }
-            loop {
-                let at = now_ms();
-                now.set(at);
-                let left = elapsed_ms(at, until);
-                if left == 0 {
-                    return;
-                }
-                // wake when the count changes
-                let ms = match left % 1_000 {
-                    0 => 1_000,
-                    part => part,
-                };
-                tokio::time::sleep(Duration::from_millis(ms + 5)).await;
-            }
-        }
-    });
-    let Some(line) = slot_wait_line(until, now()) else {
+    let now = use_countdown(Some(until));
+    let Some(line) = slot_wait_line(until, now) else {
         return rsx! {};
     };
     rsx! {
@@ -184,25 +162,14 @@ fn FitWord(text: String, busy_dot: bool) -> Element {
 /// once, when it is shown again.
 #[component]
 fn Uptime(since: UnixMs) -> Element {
-    let active = use_page_active();
-    let mut now = use_signal(now_ms);
-    use_resource(move || {
-        let shown = active();
-        async move {
-            if !shown {
-                return;
-            }
-            loop {
-                now.set(now_ms());
-                // wake on the next whole second of the session clock
-                let ms = 1_000 - elapsed_ms(since, now_ms()) % 1_000;
-                tokio::time::sleep(Duration::from_millis(ms + 5)).await;
-            }
-        }
+    let now = use_page_clock(Some(since), |since, now| {
+        // Wake on the next whole second of the current session clock.
+        let ms = 1_000 - elapsed_ms(since, now) % 1_000;
+        Some(Duration::from_millis(ms + 5))
     });
     let text = format!(
         "· {} {}",
-        format_uptime(elapsed(since, now())),
+        format_uptime(elapsed(since, now)),
         t!("dashboard.swissInTunnel")
     );
     rsx! {

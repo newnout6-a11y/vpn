@@ -5,7 +5,6 @@ use std::rc::Rc;
 use dioxus::prelude::*;
 use jiff::tz::TimeZone;
 use vpnte_base::i18n::Lang;
-use vpnte_base::types::{UnixMs, now_ms};
 
 use super::SpeedTestApi;
 use super::ctl::use_controller;
@@ -15,7 +14,7 @@ use super::format::{
 };
 use super::model::{Egress, SpeedPhase, SpeedProgress, SpeedResult, SpeedTestState};
 use crate::availability::{text, text_with};
-use crate::hooks::use_watch;
+use crate::hooks::{use_countdown, use_watch};
 use crate::lang::LANG;
 use crate::pages::{Page, nav_number};
 use crate::widgets::{
@@ -47,21 +46,6 @@ pub fn SpeedTestPage() -> Element {
         .clone()
         .unwrap_or_else(|| next_run(lang, snapshot.path, snapshot.profile.as_deref()));
     let path = snapshot.path;
-    let mut now = use_signal(now_ms);
-    // The countdown of a wait for the next connection to the VPN server, while one runs.
-    use_future(move || async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            if ctl
-                .progress
-                .peek()
-                .as_ref()
-                .is_some_and(|p| p.slot_at.is_some())
-            {
-                now.set(now_ms());
-            }
-        }
-    });
     rsx! {
         div { class: "c-swiss swiss-skin",
             div { class: "st",
@@ -96,7 +80,7 @@ pub fn SpeedTestPage() -> Element {
                             }
                         }
                         if let Some(p) = progress.as_ref() {
-                            RunProgress { progress: p.clone(), now: now() }
+                            RunProgress { progress: p.clone() }
                         } else {
                             p { class: "st-route", id: "st-route", role: "status", "{route}" }
                         }
@@ -112,9 +96,14 @@ pub fn SpeedTestPage() -> Element {
 }
 
 /// The bar, the phase and what runs right now (server, rate, streams, data, time, or the wait
-/// for the next connection to the VPN server counted down from `now`).
+/// for the next connection to the VPN server).
 #[component]
-fn RunProgress(progress: SpeedProgress, now: UnixMs) -> Element {
+fn RunProgress(progress: SpeedProgress) -> Element {
+    let now = use_countdown(
+        progress
+            .slot_at
+            .filter(|_| progress.phase != SpeedPhase::Complete),
+    );
     let lang = *LANG.read();
     let path = text(lang, path_keys(progress.path).0);
     let live = live_line(lang, &progress, now);

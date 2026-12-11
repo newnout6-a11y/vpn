@@ -142,3 +142,17 @@ pub(crate) fn input(dom: &VirtualDom, id: ElementId, value: &str) {
     let event = dioxus::core::Event::new(Rc::new(data) as Rc<dyn std::any::Any>, true);
     dom.runtime().handle_event("input", event, id);
 }
+
+/// Wait for a mounted page to change a specific line, without assuming the
+/// number of unrelated mutations. The deadlines use the system wall clock.
+pub(crate) async fn expect_changed_text(dom: &mut VirtualDom, needle: &str) {
+    let mut shown = Shown::default();
+    let result = tokio::time::timeout(Duration::from_secs(3), async {
+        while !shown.texts.iter().any(|text| text.contains(needle)) {
+            dom.wait_for_work().await;
+            dom.render_immediate(&mut shown);
+        }
+    })
+    .await;
+    assert!(result.is_ok(), "expected {needle:?}, got {:?}", shown.texts);
+}

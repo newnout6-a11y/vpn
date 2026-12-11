@@ -38,8 +38,13 @@ struct Line {
     outcome: Outcome,
 }
 
+#[cfg(test)]
+thread_local! { static CELL_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 /// What the strip shows at `now`.
 fn cells(view: &StepsView, now: UnixMs) -> (Option<Line>, Vec<Cell>) {
+    #[cfg(test)]
+    CELL_RUNS.set(CELL_RUNS.get() + 1);
     let line = headline(view).zip(view.end.as_ref()).map(|(head, end)| {
         let text = match end.outcome {
             Outcome::Ok => format!("{} {}", tr(&head), tr(&duration(end.ms))),
@@ -110,16 +115,24 @@ fn outcome_class(outcome: Outcome) -> &'static str {
 #[component]
 pub(super) fn StepStrip(steps: StepsView) -> Element {
     let active = use_page_active();
-    let mut now = use_signal(now_ms);
-    use_future(move || async move {
-        loop {
-            tokio::time::sleep(TICK).await;
-            if *active.peek() {
-                now.set(now_ms());
+    let ticking = steps.steps.iter().any(|step| step.state.is_open());
+    let mut tick = use_signal(|| ());
+    use_resource(use_reactive!(|ticking| {
+        let shown = active();
+        async move {
+            if !shown || !ticking {
+                return;
+            }
+            loop {
+                tick.set(());
+                tokio::time::sleep(TICK).await;
             }
         }
-    });
-    let shown = use_memo(use_reactive!(|steps| cells(&steps, now())));
+    }));
+    let shown = use_memo(use_reactive!(|steps| {
+        tick.read();
+        cells(&steps, now_ms())
+    }));
     let (line, cells) = shown();
     let ended = line.is_some();
     rsx! {
@@ -201,6 +214,30 @@ mod tests {
             steps,
             end,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ended_steps_no_longer_build_cells_on_a_clock() {
+        let end = EndView {
+            outcome: Outcome::Ok,
+            ms: 500,
+            reason: None,
+        };
+        let view = connect(
+            vec![step(StepKind::Proof, StepState::Done, Some(500))],
+            Some(end),
+        );
+        crate::test_locales::init_locales();
+        let mut dom = VirtualDom::new(strip_root).with_root_context(view);
+        dom.rebuild_in_place();
+        crate::test_support::settle(&mut dom, 4, 5).await;
+        CELL_RUNS.set(0);
+        crate::test_support::settle(&mut dom, 12, 150).await;
+        eprintln!(
+            "ended memo recomputations across 12 x 150ms polls = {}",
+            CELL_RUNS.get()
+        );
+        assert_eq!(CELL_RUNS.get(), 0);
     }
 
     /// p-connect-live: while a connect runs, each step is one numbered cell with its state and

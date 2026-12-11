@@ -458,15 +458,6 @@ async fn session_boundary_copy_feedback_stays_with_the_copied_ip() {
     use crate::test_support::{Shown, click};
     use dioxus::core::{AttributeValue, Mutation, Mutations};
 
-    fn root() -> Element {
-        let probe = use_context::<Probe>();
-        use_context_provider(|| probe.api.clone() as Rc<dyn DashboardApi>);
-        use crate::panels::demo::{DemoPanels, DemoScene};
-        use_context_provider(|| DemoPanels::handle(DemoScene::Disconnected).0);
-        Toasts::use_provider();
-        rsx! { Dashboard {} }
-    }
-
     async fn changes(dom: &mut VirtualDom) -> Shown {
         let mut seen = Shown::default();
         for _ in 0..5 {
@@ -481,7 +472,7 @@ async fn session_boundary_copy_feedback_stays_with_the_copied_ip() {
     let mut view = state(connected());
     view.exit.ip = Some([198, 51, 100, 23].into());
     let probe = make_probe(view);
-    let mut dom = VirtualDom::new(root).with_root_context(probe.clone());
+    let mut dom = VirtualDom::new(dashboard_root).with_root_context(probe.clone());
     let mut mounted = Mutations::default();
     dom.rebuild(&mut mounted);
     let copy = dom.in_runtime(|| crate::lang::translate_now("dashboard.swissCopy", &[]));
@@ -513,4 +504,37 @@ async fn session_boundary_copy_feedback_stays_with_the_copied_ip() {
     let rotated = changes(&mut dom).await;
     assert!(rotated.shows("198.51.100.24"));
     assert!(rotated.shows(&copy), "the new address wasn't copied");
+}
+fn dashboard_root() -> Element {
+    let probe = use_context::<Probe>();
+    use_context_provider(|| probe.api.clone() as Rc<dyn DashboardApi>);
+    use crate::panels::demo::{DemoPanels, DemoScene};
+    use_context_provider(|| DemoPanels::handle(DemoScene::Disconnected).0);
+    Toasts::use_provider();
+    rsx! { Dashboard {} }
+}
+
+/// Same pause strip instance: first a retry is running, then a deadline arrives.
+/// No further push should be needed to reach zero.
+#[tokio::test]
+async fn changed_deadline_starts_the_pause_clock_without_another_push() {
+    crate::test_locales::init_locales();
+    let mut view = state(ConnView::default());
+    view.pause = Some(PauseLine {
+        next_attempt: None,
+        manual: false,
+        key_rejected: false,
+    });
+    let probe = make_probe(view);
+    let mut dom = VirtualDom::new(dashboard_root).with_root_context(probe.clone());
+    dom.rebuild_in_place();
+    settle(&mut dom, 5, 10).await;
+
+    probe.api.tx.send_modify(|view| {
+        view.pause.as_mut().unwrap().next_attempt = Some(vpnte_base::types::now_ms() + 220);
+    });
+    let expected = dom.in_runtime(|| {
+        crate::lang::translate_now("ui.dashboard.pause.nextAttempt", &[("wait", "0:00".into())])
+    });
+    crate::test_support::expect_changed_text(&mut dom, &expected).await;
 }
