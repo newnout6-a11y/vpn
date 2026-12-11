@@ -1,5 +1,5 @@
 //! `licenses/THIRD-PARTY-NOTICES.txt`: the bundled engines (from the pin manifest), the hand-kept UI asset
-//! notices, and the licence texts of every crates.io crate linked into the two shipped binaries, read from the
+//! notices, and the licence texts of every crates.io crate linked into the three shipped binaries, read from the
 //! crate sources that `cargo metadata` points at (no extra tool to pin).
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -12,7 +12,7 @@ use serde::Deserialize;
 use crate::manifest::{self, Manifest};
 
 /// Packages whose binaries ship; their linked dependency closure is listed.
-const ROOTS: [&str; 2] = ["vpnte-app", "vpnte-proxies"];
+const ROOTS: [&str; 3] = ["vpnte-app", "vpnte-proxies", "vpnte-service"];
 const ASSETS: &str = "installer/third-party-assets.txt";
 const LICENCE_PREFIXES: [&str; 6] = [
     "LICENSE",
@@ -212,7 +212,7 @@ pub fn render(root: &Path, manifest: &Manifest, meta: &Metadata, version: &str) 
     out.push_str("\n\n");
 
     let crates = shipped(meta)?;
-    out.push_str("Rust crates compiled into VPN Tunnel Enforcer.exe and vpnte-proxy.exe:\n");
+    out.push_str("Rust crates compiled into VPN Tunnel Enforcer.exe, vpnte-proxy.exe and vpnte-service.exe:\n");
     // Identical texts (most Apache-2.0 copies) are printed once with every crate that ships them.
     let mut by_text: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for pkg in &crates {
@@ -293,6 +293,8 @@ mod tests {
         let names = [
             "vpnte-app",
             "vpnte-proxies",
+            "vpnte-service",
+            "service-only",
             "vpnte-base",
             "linked",
             "deep",
@@ -315,6 +317,8 @@ mod tests {
                 ],
             ),
             node("vpnte-proxies", &[("vpnte-base", None)]),
+            node("vpnte-service", &[("service-only", None)]),
+            node("service-only", &[]),
             node("vpnte-base", &[("linked", None)]),
             node("linked", &[("deep", None)]),
             node("deep", &[]),
@@ -331,7 +335,7 @@ mod tests {
             .iter()
             .map(|p| p.name.as_str())
             .collect();
-        assert_eq!(shipped, ["deep", "linked"]);
+        assert_eq!(shipped, ["deep", "linked", "service-only"]);
 
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let manifest = Manifest::load(root).unwrap();
@@ -351,6 +355,7 @@ mod tests {
         );
         assert!(text.contains("source: https://github.com/SagerNet/sing-box/tree/v1.14.4"));
         assert!(text.contains("flag-icons"));
+        assert!(text.contains("vpnte-service.exe") && text.contains("service-only 1.0.0: MIT"));
         assert!(
             text.contains(
                 "- webview2-bootstrapper 1.3.315.17: Microsoft Edge WebView2 Runtime License \

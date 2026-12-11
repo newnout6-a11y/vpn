@@ -25,11 +25,11 @@ cargo xtask <command>
   verify                check that resources/ holds exactly the pinned engine files
   nsis                  fetch and verify the pinned NSIS, unpack it to target/tools/nsis
   dist [--skip-build] [--bin-dir DIR] [--lab]
-                        build the two shipped binaries (release, --locked), stage the installed layout in
+                        build the three shipped binaries (release, --locked), stage the installed layout in
                         target/stage, check its exact file set, compile installer/vpnte.nsi and write
                         target/dist/{VPN-Tunnel-Enforcer-Setup-<version>.exe,
                         VPN-Tunnel-Enforcer-<version>-portable.zip (no installation, no administrator), checksums.txt};
-                        --skip-build takes vpn-tunnel-enforcer.exe, vpnte_proxy.exe and
+                        --skip-build takes vpn-tunnel-enforcer.exe, vpnte_proxy.exe, vpnte-service.exe and
                         THIRD-PARTY-NOTICES.txt from DIR (default target/release) instead of running cargo;
                         --lab (WP-12 lab package, never a release): the app's `lab` feature, the lab engines
                         staged, every artifact named `...-lab`

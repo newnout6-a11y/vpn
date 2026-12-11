@@ -145,7 +145,7 @@ pub fn lab_name(name: &str) -> String {
     }
 }
 
-/// Release build of the two shipped binaries plus the generated notices; returns the output directory.
+/// Release build of the three shipped binaries plus the generated notices; returns the output directory.
 fn build(root: &Path, manifest: &Manifest, version: &str, lab: bool) -> Result<PathBuf> {
     let args = [
         "build",
