@@ -54,7 +54,9 @@ and local HTTP/1 and HTTP/2 tests, including shaped loopback transfers.
 The ping tests run production TCP samples and SOCKS against local listeners,
 plus deterministic fallback timing. Network diagnostics use scripted answers
 and real localhost UDP (STUN and QUIC test responders), not the external
-reference hosts. No Win32 echo, system DNS or adapter lookup runs here.
+reference hosts. The exact app canary ownership guard is exercised with
+status changes, shutdown and fake resolver answers. No Win32 echo, system
+DNS or adapter lookup runs here.
 The tunnel projection includes API, outcome, state machine, switch
 coordinator, bounded switch proof, crash policy, pause policy, capture plan, ProxyCapture,
 wait_passing, and the original egress proof with its loopback echo tests.

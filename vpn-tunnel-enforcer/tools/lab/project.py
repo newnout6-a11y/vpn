@@ -310,6 +310,17 @@ def project(root, dest):
     omit = ("use vpnte_core::", "use std::path::PathBuf;")
     tests.write_text("\n".join(line for line in src.splitlines() if not line.startswith(omit)))
     shutil.copytree(LAB / "src", dest / "crates/lab/src")
+    # Keep the watch-based app canary ownership guard and tests; no desktop
+    # services, actual OS resolver, notifier, filter or adapter code runs.
+    leaks = root / "crates/app/src/svc_tunnel/leaks.rs"
+    app_checks = dest / "crates/lab/src/canary_checks.rs"
+    app_checks.write_text(
+        "use tokio::sync::watch;\nuse tokio_util::sync::CancellationToken;\n"
+        "use vpnte_probes::netmode::{Canary, CanaryLookup, dns_canary};\n"
+        "use vpnte_tunnel::api::{TunStatus, CaptureKind};\n"
+        + between(leaks, "/// A DNS result belongs to one active TUN run.", "#[cfg(test)]\nmod tests {"))
+    with app_checks.with_name("main.rs").open("a") as mod:
+        mod.write("#[cfg(test)] mod canary_checks;\n")
     shutil.copyfile(LAB / "Cargo.toml", dest / "crates/lab/Cargo.toml")
     return dest
 

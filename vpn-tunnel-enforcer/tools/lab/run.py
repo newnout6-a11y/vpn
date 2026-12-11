@@ -33,7 +33,8 @@ def source_changes():
     roots = ("base", "core", "engine", "profiles", "probes", "tunnel", "winnet")
     return bool(command(
         "git", "status", "--porcelain", "--untracked-files=all", "--",
-        "Cargo.lock", "Cargo.toml", "tools/lab", "crates/ui/assets/locales", *(f"crates/{name}" for name in roots)
+        "Cargo.lock", "Cargo.toml", "tools/lab", "crates/ui/assets/locales",
+        "crates/app/src/svc_tunnel/leaks.rs", *(f"crates/{name}" for name in roots)
     ))
 
 
@@ -100,7 +101,9 @@ def tests(workspace, target, out):
                    "changing_proxy_identity_cannot_reuse_a_cached_client",
                    "disabling_geo_interrupts_asn_before_fallback", "stale_owners_do_not_receive_cached_geo"),
         "core": ("socks_route_end_to_end", "http_route_sends_proxy_authorization"),
-        "lab": ("loopback_confirms_", "only_a_single_synthetic_"),
+        "lab": ("loopback_confirms_", "only_a_single_synthetic_",
+                "stale_dns_answers_cannot_warn_for_a_replacement_tunnel",
+                "tunnel_end_or_shutdown_interrupts_an_unanswered_canary"),
     }
     counts = {}
     for name, args in groups.items():
