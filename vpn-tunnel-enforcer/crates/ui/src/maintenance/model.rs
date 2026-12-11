@@ -340,6 +340,18 @@ pub struct LeakTestView {
     pub disagreement: Option<Msg>,
 }
 
+impl LeakTestView {
+    /// A cancelled or internally inconsistent result cannot prove success.
+    /// Never soften an actual finding.
+    pub(super) fn verified_verdict(&self) -> LeakVerdict {
+        if self.verdict == LeakVerdict::Ok && (self.cancelled || self.disagreement.is_some()) {
+            LeakVerdict::Inconclusive
+        } else {
+            self.verdict
+        }
+    }
+}
+
 /// Conclusion of the routing self-test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RouteVerdict {

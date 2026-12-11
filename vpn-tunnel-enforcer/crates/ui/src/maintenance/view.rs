@@ -316,7 +316,8 @@ fn ItemRow(item: DiagItem) -> Element {
 /// evidence, never a stored summary; an inconclusive run never takes the success colour.
 #[component]
 pub(crate) fn LeakPanel(test: LeakTestView) -> Element {
-    let tone = match test.verdict {
+    let verdict = test.verified_verdict();
+    let tone = match verdict {
         LeakVerdict::Leak => Tone::Fail,
         LeakVerdict::PossibleLeak => Tone::Warn,
         LeakVerdict::Ok => Tone::Ok,
@@ -330,7 +331,7 @@ pub(crate) fn LeakPanel(test: LeakTestView) -> Element {
                 class: "mt-leak",
                 role: "status",
                 aria_label: "{label}",
-                "data-verdict": test.verdict.name(),
+                "data-verdict": verdict.name(),
                 "data-tone": tone.name(),
                 p { class: "mt-leak-headline", {tr(&test.headline)} }
                 if let Some(d) = &test.disagreement {

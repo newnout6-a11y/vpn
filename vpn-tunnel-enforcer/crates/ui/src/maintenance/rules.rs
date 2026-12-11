@@ -257,7 +257,12 @@ pub fn repair_outcome(steps: &[(RepairStep, StepState)]) -> Outcome {
     let statuses: Vec<Verdict> = steps.iter().map(|(_, s)| row_status(s)).collect();
     let (verdict, key) = if statuses.contains(&Verdict::Fail) {
         (Verdict::Fail, "ui.maintenance.repair.failed")
-    } else if statuses.iter().any(|v| *v != Verdict::Ok) {
+    } else if steps.len() != RepairStep::ALL.len()
+        || !RepairStep::ALL
+            .iter()
+            .all(|id| steps.iter().any(|(step, _)| step == id))
+        || statuses.iter().any(|v| *v != Verdict::Ok)
+    {
         (Verdict::Warn, "ui.maintenance.repair.warned")
     } else {
         (Verdict::Ok, "ui.maintenance.repair.done")
@@ -269,8 +274,8 @@ pub fn repair_outcome(steps: &[(RepairStep, StepState)]) -> Outcome {
 /// inconclusive; the evidence of both halves follows the verdict sentence.
 pub fn protection_outcome(t: &ProtectionTest) -> Outcome {
     let failed = t.leak.verdict == LeakVerdict::Leak || t.route.verdict == RouteVerdict::Leak;
-    let inconclusive =
-        !failed && (t.route.verdict != RouteVerdict::Ok || t.leak.verdict != LeakVerdict::Ok);
+    let inconclusive = !failed
+        && (t.route.verdict != RouteVerdict::Ok || t.leak.verified_verdict() != LeakVerdict::Ok);
     let (verdict, key) = if failed {
         (Verdict::Fail, "ui.maintenance.protectionTest.failed")
     } else if inconclusive {
@@ -402,6 +407,9 @@ pub fn show_etw_detail(e: &EtwView) -> bool {
 
 /// The capture panel's line after «Перезапустить сбор»: restarted, or why it did not start.
 pub fn capture_restart_outcome(c: &CaptureView) -> Outcome {
+    if let Some(alert) = capture_badge(c).alert {
+        return Outcome::new(Verdict::Warn, alert);
+    }
     if c.running {
         return Outcome::new(Verdict::Ok, Msg::new("ui.maintenance.capture.restarted"));
     }

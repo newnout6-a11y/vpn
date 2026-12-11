@@ -665,3 +665,64 @@ fn list_check_counts_failed_groups() {
         "the first reason is shown"
     );
 }
+
+#[test]
+fn refresh_guard_missing_or_duplicate_steps_are_not_a_confirmed_repair() {
+    let mut all = steps([ok(), ok(), ok()]);
+    for n in 0..all.len() {
+        assert_eq!(repair_outcome(&all[..n]).verdict, Verdict::Warn);
+    }
+    all[0].0 = RepairStep::Legacy;
+    assert_eq!(repair_outcome(&all).verdict, Verdict::Warn);
+    all[0].1 = StepState::Done(StepOutcome::failed(Msg::new("x")));
+    assert_eq!(repair_outcome(&all).verdict, Verdict::Fail);
+}
+
+#[test]
+fn refresh_guard_unconfirmed_capture_cannot_be_a_successful_restart() {
+    for c in [
+        CaptureView {
+            running: true,
+            cleanup_pending: true,
+            ..CaptureView::default()
+        },
+        CaptureView {
+            running: true,
+            status_unavailable: true,
+            ..CaptureView::default()
+        },
+        CaptureView {
+            running: true,
+            legacy_cleanup_required: true,
+            ..CaptureView::default()
+        },
+    ] {
+        let o = capture_restart_outcome(&c);
+        assert_ne!(o.verdict, Verdict::Ok);
+        assert!(o.parts.contains(&capture_badge(&c).alert.unwrap()));
+    }
+}
+
+#[test]
+fn refresh_guard_cancelled_or_conflicting_check_is_not_confirmed() {
+    let mut t = test_of(LeakVerdict::Ok, RouteVerdict::Ok);
+    t.leak.cancelled = true;
+    assert_eq!(protection_outcome(&t).verdict, Verdict::Warn);
+    t.leak.cancelled = false;
+    t.leak.disagreement = Some(Msg::new("mismatch"));
+    assert_eq!(protection_outcome(&t).verdict, Verdict::Warn);
+    t.route.verdict = RouteVerdict::Leak;
+    assert_eq!(protection_outcome(&t).verdict, Verdict::Fail);
+}
+
+#[test]
+fn refresh_guard_deferred_counts_are_not_wrapped() {
+    let mut sum = super::network::ListCheck::default();
+    for n in [u32::MAX, 1] {
+        sum.add(Ok(crate::servers::HealthReport {
+            results: vec![],
+            not_checked: n,
+        }));
+    }
+    assert_eq!(u64::from(sum.deferred), u64::from(u32::MAX) + 1);
+}

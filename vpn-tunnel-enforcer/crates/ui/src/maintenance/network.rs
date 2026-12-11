@@ -125,7 +125,7 @@ fn StepLine(step: NetStepView) -> Element {
 pub(crate) struct ListCheck {
     pub(crate) online: usize,
     pub(crate) offline: usize,
-    pub(crate) deferred: u32,
+    pub(crate) deferred: u64,
     /// Groups whose check failed as a whole (an engine missing or blocked, another check of the
     /// group running, every key postponed), with the first reason.
     pub(crate) failed: usize,
@@ -144,7 +144,7 @@ impl ListCheck {
                 let online = report.results.iter().filter(|(_, h)| h.online).count();
                 self.online += online;
                 self.offline += report.results.len() - online;
-                self.deferred += report.not_checked;
+                self.deferred += u64::from(report.not_checked);
             }
             Err(err) if NOTHING_TO_CHECK.contains(&err.user_msg().key.as_ref()) => {}
             Err(err) => {

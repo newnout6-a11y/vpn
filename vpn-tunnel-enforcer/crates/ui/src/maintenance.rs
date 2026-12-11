@@ -44,7 +44,8 @@ pub fn MaintenancePage() -> Element {
     let api = use_api();
     let state = use_watch(|| api.state());
     let ctl = ctl::use_controller(api, state);
-    let mut confirm_delete = use_signal(|| false);
+    let mut delete_target = use_signal(|| None::<LegacyDir>);
+    let confirm_delete = use_memo(move || delete_target.read().is_some());
     let number = Page::ALL
         .iter()
         .position(|p| *p == Page::Maintenance)
@@ -70,7 +71,7 @@ pub fn MaintenancePage() -> Element {
                 if let Some(fault) = fault {
                     capture::FaultPanel { fault }
                 }
-                legacy::LegacyPanel { ctl, on_delete: move |_| confirm_delete.set(true) }
+                legacy::LegacyPanel { ctl, on_delete: move |target| delete_target.set(Some(target)) }
             }
             ConfirmDialog {
                 open: confirm_delete,
@@ -80,10 +81,11 @@ pub fn MaintenancePage() -> Element {
                 cancel_label: t!("common.cancel"),
                 danger: true,
                 on_confirm: move |_| {
-                    confirm_delete.set(false);
-                    ctl.delete_legacy();
+                    if let Some(target) = delete_target.write().take() {
+                        ctl.delete_legacy(&target);
+                    }
                 },
-                on_cancel: move |_| confirm_delete.set(false),
+                on_cancel: move |_| delete_target.set(None),
             }
         }
     }

@@ -107,6 +107,7 @@ impl MaintenanceApi for Script {
         Ok(())
     }
     async fn delete_legacy_data(&self) -> AppResult<()> {
+        self.record("delete", None);
         Ok(())
     }
     async fn retry_secrets_import(&self) -> AppResult<SecretsImport> {
@@ -473,7 +474,8 @@ async fn a_clean_repair_says_done_and_refreshes_the_report() {
     settle(&mut dom, 6, 20).await;
     let _ = tx.send(Ok(view([fine(), fine(), fine()])));
     settle(&mut dom, 6, 20).await;
-    let _ = check.send(Ok(SystemReport::default()));
+    // An empty report is unverified. Exercise a genuine clean result here.
+    let _ = check.send(Ok(report_with(Verdict::Ok)));
     settle(&mut dom, 6, 20).await;
     let o = outcome(&dom, &probe).expect("line");
     assert_eq!(o.verdict, Verdict::Ok);
@@ -551,4 +553,135 @@ fn sentences_are_joined_readably() {
         "Не удалось создать архив: Недостаточно прав. Выберите папку."
     );
     assert_eq!(join_sentences(parts(&["Готово"])), "Готово");
+}
+
+/// Two clicks on the real page; change the backend snapshot between them,
+/// before the render loop can even update the original button.
+#[tokio::test(start_paused = true)]
+async fn refresh_guard_revalidates_legacy_delete_at_the_confirmation_click() {
+    use crate::maintenance::MaintenancePage;
+    use crate::test_support::click;
+    use dioxus::core::{AttributeValue, ElementId, Mutation, Mutations};
+
+    fn danger_button(edits: &Mutations) -> ElementId {
+        edits
+            .edits
+            .iter()
+            .find_map(|m| match m {
+                Mutation::SetAttribute {
+                    name: "class",
+                    value: AttributeValue::Text(v),
+                    id,
+                    ..
+                } if v.split_whitespace().any(|part| part == "is-danger") => Some(*id),
+                _ => None,
+            })
+            .expect("delete button")
+    }
+    fn root() -> Element {
+        Toasts::use_provider();
+        rsx! { MaintenancePage {} }
+    }
+
+    crate::test_locales::init_locales();
+    dioxus::html::set_event_converter(Box::new(dioxus::html::SerializedHtmlEventConverter));
+    for change in ["none", "pending", "gone", "different"] {
+        let api = Rc::new(Script::default());
+        api.state.send_modify(|s| {
+            s.legacy.data_dir = Some(LegacyDir {
+                path: "legacy-fixture".into(),
+                bytes: Some(12),
+                plaintext_files: 0,
+            })
+        });
+        let mut dom =
+            VirtualDom::new(root).with_root_context(api.clone() as Rc<dyn MaintenanceApi>);
+        let mut first = Mutations::default();
+        dom.rebuild(&mut first);
+        click(&dom, danger_button(&first));
+        let mut dialog = Mutations::default();
+        for _ in 0..4 {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(20), dom.wait_for_work())
+                .await;
+            dom.render_immediate(&mut dialog);
+        }
+        let confirm = danger_button(&dialog);
+        assert_eq!(api.calls("delete"), 0);
+        api.state.send_modify(|s| match change {
+            "pending" => s.legacy.secrets_pending = true,
+            "gone" => s.legacy.data_dir = None,
+            "different" => s.legacy.data_dir.as_mut().unwrap().path = "replacement".into(),
+            _ => {}
+        });
+        click(&dom, confirm);
+        settle(&mut dom, 6, 20).await;
+        assert_eq!(
+            api.calls("delete"),
+            usize::from(change == "none"),
+            "{change}"
+        );
+    }
+}
+
+fn report_with(verdict: Verdict) -> SystemReport {
+    SystemReport {
+        ran_at: 1,
+        items: vec![DiagItem {
+            id: "route".into(),
+            category: DiagCategory::Network,
+            label: Msg::new("x"),
+            verdict: Some(verdict),
+            value: Msg::new("v"),
+            details: vec![],
+            notes: vec![],
+        }],
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn refresh_guard_failed_recheck_does_not_confirm_a_repair_or_use_an_old_report() {
+    for reply_kind in ["error", "failed", "warning", "unverified"] {
+        let (mut dom, probe) = mount(TunnelPhase::Off);
+        let mut c = ctl(&probe);
+        dom.in_runtime(|| c.report.set(Some(report_with(Verdict::Ok))));
+        let repair = reply(&probe.api.repairs);
+        let check = reply(&probe.api.reports);
+        act(&dom, &probe, Controller::repair);
+        repair.send(Ok(view([fine(), fine(), fine()]))).unwrap();
+        settle(&mut dom, 4, 20).await;
+        let result = match reply_kind {
+            "error" => Err(AppError::new(ErrorKind::Timeout)),
+            "failed" => Ok(report_with(Verdict::Fail)),
+            "warning" => Ok(report_with(Verdict::Warn)),
+            _ => Ok(SystemReport::default()),
+        };
+        check.send(result).unwrap();
+        settle(&mut dom, 6, 20).await;
+        let o = outcome(&dom, &probe).expect("summary");
+        assert_ne!(o.verdict, Verdict::Ok, "{reply_kind}");
+        assert!(
+            !toasts(&dom, &probe)
+                .iter()
+                .any(|t| t.kind == ToastKind::Success)
+        );
+        if reply_kind == "error" {
+            assert!(dom.in_runtime(|| c.report.peek().is_none()));
+            assert!(keys(&o).iter().any(|k| k.ends_with("recheckFailed")));
+        } else {
+            assert!(keys(&o).iter().any(|k| k.ends_with("attention")));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn refresh_guard_failed_health_check_does_not_leave_an_old_success_badge() {
+    let (mut dom, probe) = mount(TunnelPhase::Off);
+    let mut c = ctl(&probe);
+    dom.in_runtime(|| c.report.set(Some(report_with(Verdict::Ok))));
+    let tx = reply(&probe.api.reports);
+    act(&dom, &probe, Controller::health_check);
+    tx.send(Err(AppError::new(ErrorKind::Timeout))).unwrap();
+    settle(&mut dom, 6, 20).await;
+    assert!(dom.in_runtime(|| c.report.peek().is_none()));
+    assert_eq!(outcome(&dom, &probe).unwrap().verdict, Verdict::Fail);
 }

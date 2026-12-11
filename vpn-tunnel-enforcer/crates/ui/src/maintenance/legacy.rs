@@ -4,7 +4,7 @@
 use dioxus::prelude::*;
 
 use super::ctl::Controller;
-use super::model::LegacyView;
+use super::model::{LegacyDir, LegacyView};
 use super::view::{Mark, OutcomeLine};
 use crate::lang::tr;
 use crate::t;
@@ -14,7 +14,7 @@ use vpnte_base::types::Verdict;
 
 /// The legacy panel; `on_delete` asks for confirmation first.
 #[component]
-pub(crate) fn LegacyPanel(ctl: Controller, on_delete: EventHandler<()>) -> Element {
+pub(crate) fn LegacyPanel(ctl: Controller, on_delete: EventHandler<LegacyDir>) -> Element {
     let legacy: LegacyView = ctl.state.read().legacy.clone();
     let busy = ctl.legacy.running();
     let nothing = legacy.data_dir.is_none()
@@ -56,7 +56,10 @@ pub(crate) fn LegacyPanel(ctl: Controller, on_delete: EventHandler<()>) -> Eleme
                             kind: ButtonKind::Danger,
                             disabled: busy || legacy.secrets_pending,
                             disabled_reason: legacy.secrets_pending.then(|| t!("ui.maintenance.legacy.deleteBlocked")),
-                            onclick: move |_| on_delete.call(()),
+                            onclick: {
+                                let target = dir.clone();
+                                move |_| on_delete.call(target.clone())
+                            },
                             {t!("ui.maintenance.legacy.delete")}
                         }
                     }

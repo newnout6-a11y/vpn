@@ -156,6 +156,8 @@ impl Controller {
                 }
                 Err(err) if err.kind == ErrorKind::Cancelled => return Err(err),
                 Err(err) => {
+                    // An old green report must not keep the state badge green.
+                    report.set(None);
                     tracing::error!(target: "ui", error = %err, "maintenance: health check failed");
                     let outcome = Outcome {
                         verdict: Verdict::Fail,
@@ -246,11 +248,21 @@ impl Controller {
                 }
             }
             let mut outcome = rules::repair_outcome(&view.steps);
+            // The previous health report predates changes made by this repair.
+            report.set(None);
             match run_health(&*api, token).await {
-                Ok((r, _)) => report.set(Some(r)),
+                Ok((r, protection)) => {
+                    let check = rules::health_outcome(Some(&protection), &r);
+                    if check.verdict != Verdict::Ok {
+                        outcome.verdict = rules::combine(outcome.verdict, check.verdict);
+                        outcome.parts.extend(check.parts);
+                    }
+                    report.set(Some(r));
+                }
                 Err(err) if err.kind == ErrorKind::Cancelled => return Err(err),
                 Err(err) => {
                     tracing::warn!(target: "ui", error = %err, "maintenance: re-check after repair failed");
+                    outcome.verdict = rules::combine(outcome.verdict, Verdict::Warn);
                     outcome.parts.push(Msg::new("ui.maintenance.repair.recheckFailed"));
                     outcome.parts.push(err.user_msg());
                 }
@@ -333,7 +345,7 @@ impl Controller {
         self.export.start(move |token| async move {
             match api.export_diagnostics(token).await {
                 Ok(Some(done)) => {
-                    tracing::info!(target: "ui", path = %done.path, "maintenance: diagnostics archive created");
+                    tracing::info!(target: "ui", "maintenance: diagnostics archive created");
                     let outcome = Outcome::new(
                         Verdict::Ok,
                         Msg::new("ui.maintenance.export.saved").arg("path", &done.path),
@@ -409,8 +421,17 @@ impl Controller {
     }
 
     /// «Удалить данные старой версии» (after the confirmation).
-    pub fn delete_legacy(self) {
+    pub fn delete_legacy(self, confirmed: &super::LegacyDir) {
         let api = self.api();
+        // A live update can beat the DOM while the confirmation is open.
+        // Never apply that confirmation to different or still-needed data.
+        // The backend independently revalidates the files before deletion.
+        let current = api.state();
+        let latest = current.borrow();
+        if latest.legacy.secrets_pending || latest.legacy.data_dir.as_ref() != Some(confirmed) {
+            return;
+        }
+        drop(latest);
         self.legacy.start(move |_| async move {
             let outcome = match api.delete_legacy_data().await {
                 Ok(()) => Outcome::new(Verdict::Ok, Msg::new("ui.maintenance.legacy.deleted")),
