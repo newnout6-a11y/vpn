@@ -1,0 +1,91 @@
+{
+  "view": {
+    "steps": {
+      "address": "Server address",
+      "xray": "Xray",
+      "handshake": "Handshake",
+      "routing": "Rules",
+      "singBox": "sing-box",
+      "tun": "TUN",
+      "inbound": "Local proxy",
+      "proof": "Exit check",
+      "candidate": "Server check",
+      "handOver": "Hand-over",
+      "restore": "Back to previous",
+      "backoff": "Pause",
+      "tunGone": "Old TUN",
+      "systemProxy": "System proxy",
+      "other": "Step",
+      "ms": "{{ms}} ms",
+      "seconds": "{{whole}}.{{tenth}} s",
+      "wholeSeconds": "{{s}} s",
+      "left": "in {{s}} s",
+      "note": {
+        "ahead": "known ahead",
+        "lookedUp": "looked up in DNS",
+        "engineLookup": "not found ahead: sing-box looks it up",
+        "slotA": "slot A",
+        "slotB": "slot B",
+        "echo": "the answer came through the server",
+        "traffic": "traffic went through the server"
+      },
+      "done": {
+        "connect": "Connected in",
+        "switch": "Server switched in",
+        "recovery": "Restored in"
+      },
+      "failed": {
+        "connect": "Not connected",
+        "switch": "Server not switched",
+        "recovery": "Not restored"
+      },
+      "cancelled": "Cancelled"
+    },
+    "dash": "—",
+    "leak": {
+      "outsideProxy": "Outside proxy",
+      "outsideProxyHint": "Programs that ignore the system proxy, and UDP, go direct: that is how Proxy mode works."
+    },
+    "status": {
+      "proxyDown": "Server not responding — traffic blocked",
+      "degraded": "Connected — protection weakened",
+      "degradedTun": "Connected — protection weakened: second VPN/TUN {{name}}"
+    },
+    "exit": {
+      "answer": {
+        "ms": "{{reader}} answered in {{ms}} ms",
+        "seconds": "{{reader}} answered in {{whole}}.{{tenth}} s"
+      },
+      "checked": {
+        "s": "checked {{n}} s ago",
+        "m": "checked {{n}} min ago",
+        "h": "checked {{n}} h ago"
+      },
+      "noAnswer": {
+        "s": "no answer for {{n}} s",
+        "m": "no answer for {{n}} min",
+        "h": "no answer for {{n}} h"
+      }
+    },
+    "identity": {
+      "country": "{{country}}",
+      "countryCity": "{{country}}, {{city}}",
+      "ping": "{{ms}} ms",
+      "metaPing": "{{protocol}} · {{ms}} ms",
+      "metaOffline": "{{protocol}} · not answering",
+      "offline": "not answering",
+      "metaUnchecked": "{{protocol}} · not checked yet",
+      "unchecked": "not checked yet",
+      "unmeasured": "not measured yet"
+    },
+    "traffic": {
+      "hover": "{{mbps}} Mbit/s · {{n}} s ago"
+    },
+    "fact": {
+      "modeProxy": "Proxy",
+      "modeTunnel": "Tunnel",
+      "ksProxy": "Via proxy",
+      "ksNeedsAdmin": "Needs the helper service"
+    }
+  }
+}
