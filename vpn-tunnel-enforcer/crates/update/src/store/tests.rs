@@ -22,7 +22,7 @@ fn after_next() -> Version {
     Version(n.0, n.1, n.2 + 1)
 }
 use crate::download::open_held;
-use crate::feed::{ArchiveEntry, EngineEntry, MemberEntry};
+use crate::feed::{ArchiveEntry, EngineEntry, FEED_FILE, MemberEntry, SIG_FILE};
 use crate::test_support::{TempDir, TestKey, sample_feed};
 
 /// The checks the app runs, faked: the reported version and the config verdict.

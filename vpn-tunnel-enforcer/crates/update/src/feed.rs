@@ -3,6 +3,8 @@
 //! network check, the engine install, the elevated pin check and the helper service — so a feed
 //! that one of them accepts is a feed all of them accept (AT-11-010).
 use std::collections::BTreeMap;
+use std::io::{self, Read};
+use std::path::Path;
 
 /// A minisign public key (re-exported for the pin check and the helper service).
 pub use minisign_verify::PublicKey;
@@ -16,6 +18,30 @@ pub const SCHEMA: u32 = 1;
 /// File names of the feed and its signature (on the mirrors and next to downloaded engines).
 pub const FEED_FILE: &str = "update.json";
 pub const SIG_FILE: &str = "update.json.minisig";
+
+/// The same byte ceilings apply to network responses and cached copies.
+pub(crate) const FEED_CAP: usize = 1 << 20;
+pub(crate) const SIG_CAP: usize = 4096;
+
+/// Reads the exact signed bytes and detached signature next to a staged file.
+/// Neither file is trusted here. Callers must still decode UTF-8 and [`verify`].
+pub fn read_local(dir: &Path) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let read = |name, cap: usize| {
+        let file = std::fs::File::open(dir.join(name))?;
+        let mut bytes = Vec::new();
+        // Bound the actual read, including a file growing after open. Never
+        // accept a truncated prefix, even if it would verify on its own.
+        file.take(cap as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > cap {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversized local feed or signature",
+            ));
+        }
+        Ok(bytes)
+    };
+    Ok((read(FEED_FILE, FEED_CAP)?, read(SIG_FILE, SIG_CAP)?))
+}
 
 /// The whole feed. Unknown fields are ignored, so a later publisher can add some.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

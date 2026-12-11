@@ -54,6 +54,7 @@ pub struct EngineEntry { id, version, app: Range, severity, notes, tested_on: Op
                          archive: ArchiveEntry { url, size, sha256 }, files: Vec<MemberEntry { path, name, sha256 }> }
 pub struct ServiceEntry { version, size, sha256, urls }   // vpnte-service.exe of a release
 pub enum FeedError { NoKeys, Signature, Format(String), Schema(u32) }
+pub fn read_local(dir: &Path) -> io::Result<(Vec<u8>, Vec<u8>)>; // 1 MiB + 4096 bytes; not yet verified
 pub fn verify(bytes: &[u8], sig: &str, keys: &[PublicKey]) -> Result<Feed, FeedError>;  // prehashed only
 pub fn verify_trusted(bytes: &[u8], sig: &str) -> Result<Feed, FeedError>;             // compiled keys
 impl Feed { pub fn engine(&self, id: &str) -> Option<&EngineEntry>; }

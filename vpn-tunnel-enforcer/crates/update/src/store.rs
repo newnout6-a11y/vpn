@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use minisign_verify::PublicKey;
 
-use crate::feed::{FEED_FILE, SIG_FILE, verify};
+use crate::feed::{read_local, verify};
 use crate::policy::{self, bundled_version, engine_allowed};
 use crate::version::Version;
 
@@ -189,11 +189,9 @@ impl EngineStore {
         let dir = self.version_dir(id, version);
         let exe = dir.join(name);
         let read = || -> io::Result<_> {
-            Ok((
-                exe.metadata()?.is_file(),
-                std::fs::read(dir.join(FEED_FILE))?,
-                std::fs::read(dir.join(SIG_FILE))?,
-            ))
+            let is_file = exe.metadata()?.is_file();
+            let (bytes, sig) = read_local(&dir)?;
+            Ok((is_file, bytes, sig))
         };
         let (is_file, bytes, sig) = match read() {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),

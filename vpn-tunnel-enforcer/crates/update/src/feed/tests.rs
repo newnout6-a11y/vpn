@@ -85,3 +85,24 @@ fn the_documented_layout_parses() {
     assert_eq!(feed.engines[0].severity, Severity::Normal);
     assert!(feed.service.is_none() && feed.app.beta.is_none());
 }
+
+#[test]
+fn cached_feeds_never_truncate_or_outgrow_the_network_limits() {
+    use crate::test_support::TempDir;
+    let dir = TempDir::new("feed-limits");
+    let feed = dir.path().join(FEED_FILE);
+    let sig = dir.path().join(SIG_FILE);
+    let read = || read_local(dir.path());
+    assert_eq!(read().unwrap_err().kind(), io::ErrorKind::NotFound);
+    let exact = (vec![0xa5; FEED_CAP], vec![0x5a; SIG_CAP]);
+    std::fs::write(&feed, &exact.0).unwrap();
+    std::fs::write(&sig, &exact.1).unwrap();
+    assert_eq!(read().unwrap(), exact);
+    for (path, cap) in [(&feed, FEED_CAP), (&sig, SIG_CAP)] {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len(cap as u64 + 1).unwrap();
+        assert_eq!(read().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        file.set_len(cap as u64).unwrap();
+        assert_eq!(read().unwrap(), exact);
+    }
+}

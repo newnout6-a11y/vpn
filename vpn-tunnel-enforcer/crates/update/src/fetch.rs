@@ -12,17 +12,14 @@ use jiff::Timestamp;
 use minisign_verify::PublicKey;
 use serde::{Deserialize, Serialize};
 
-use crate::feed::{FEED_FILE, Feed, FeedError, SIG_FILE, verify};
+use crate::feed::{FEED_CAP, FEED_FILE, Feed, FeedError, SIG_CAP, SIG_FILE, verify};
 use crate::net::{Via, Way, feed_client};
 use crate::policy::MAX_FEED_AGE;
 
-/// A feed is a few KB; anything far larger is not ours.
-const FEED_CAP: usize = 1 << 20;
 /// How long the next mirror waits for the ones before it. Was a whole [`crate::net::FEED_TIMEOUT`]
 /// (20 s) per mirror and way in turn: a hanging raw.githubusercontent.com cost 40 s, the worst
 /// case 120 s.
 const HEAD_START: Duration = Duration::from_secs(3);
-const SIG_CAP: usize = 4096;
 
 /// Where an accepted feed came from: the mirror's host and the way.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,10 +211,11 @@ async fn get(client: &reqwest::Client, url: &str, cap: usize) -> Option<Vec<u8>>
     let mut body = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        body.extend_from_slice(&chunk.ok()?);
-        if body.len() > cap {
+        let chunk = chunk.ok()?;
+        if chunk.len() > cap - body.len() {
             return None;
         }
+        body.extend_from_slice(&chunk);
     }
     Some(body)
 }
