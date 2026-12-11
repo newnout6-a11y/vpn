@@ -75,6 +75,8 @@ def tests(workspace, target, out):
     expected = {
         "tunnel": ("held_protection_denies_", "held_protection_invalidates_"),
         "probes": ("oversized_latency_replies_", "bounded_latency_replies_", "oversized_upload_replies_",
+                   "streams_share_a_connection_and_every_connection_takes_a_slot", "cancel_aborts_the_streams",
+                   "latency_leaves_the_handshake_out", "failed_stream_aborts_its_sibling",
                    "mismatch_is_indeterminate_until_adopted", "exit_completed_before_session_change_",
                    "tunnel_liveness_belongs_to_one_connection", "routing_compares_canonical_ips",
                    "a_broken_body_is_not_a_geo_answer", "routing_requires_a_complete_small_echo",

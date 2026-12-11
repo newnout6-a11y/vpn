@@ -142,13 +142,17 @@ def project(root, dest):
             "use vpnte_core::ops::", "use std::future::Future;")
     src = src.replace(between(speed, "fn server_changed() -> AppError", "/// Bound of one egress"), "")
     speed.write_text("\n".join(line for line in src.splitlines() if not line.startswith(omit)))
-    # Only the existing local review module is used. It has no history or external targets.
+    # Exclude only the Windows history/storage wiring and its three tests;
+    # keep the HTTP/1, HTTP/2, timing, cancellation and handshake-budget tests.
     tests = probes / "speedtest/tests.rs"
-    lib = between(tests, "use std::net::IpAddr;", "/// A throw-away data root")
-    omit = ("use vpnte_core::", "mod dial;", "mod line;", "use std::path::PathBuf;",
-            "use std::net::IpAddr;", "use futures_util::", "use vpnte_base::ErrorKind;")
-    tests.write_text("\n".join(line for line in lib.splitlines() if not line.startswith(omit))
-                     + "\n" + between(tests, "fn target(", "struct FakeEgress {"))
+    src = tests.read_text()
+    for start, end in (("/// A throw-away data root", "/// Routes of a healthy speed-test server."),
+                       ("fn env(plan:", "/// speedTestOperations.test.ts: a failing server"),
+                       ("/// B-ST-5: the connection", "/// B-ST-4: a failed upload"),
+                       ("/// speedTestOperations.test.ts (AT-00-003): an operation", "/// The production plan: HTTPS first")):
+        src = src.replace(between(tests, start, end), "")
+    omit = ("use vpnte_core::", "use std::path::PathBuf;")
+    tests.write_text("\n".join(line for line in src.splitlines() if not line.startswith(omit)))
     shutil.copytree(LAB / "src", dest / "crates/lab/src")
     shutil.copyfile(LAB / "Cargo.toml", dest / "crates/lab/Cargo.toml")
     return dest

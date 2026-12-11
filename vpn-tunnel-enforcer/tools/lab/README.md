@@ -50,7 +50,7 @@ that resolved third-party names, versions, sources and checksums are a subset
 before building offline. It narrows module roots/manifests, extracts the
 exact four adapter constants, the engine selection enum, the loopback helper,
 the portable speed-test code through `measure` (not Windows store/history)
-and the local review tests. The tunnel projection includes API, outcome and
+and local HTTP/1 and HTTP/2 tests, including shaped loopback transfers. The tunnel projection includes API, outcome and
 state machine, not the Windows effects. The desktop workspace is unchanged.
 
 `sources.json` maps the Rust fixture binary's local dep-info inputs to hashes
@@ -61,7 +61,9 @@ speed latency and transfer modules, and expected regression names. Logs
 speed tests run serially so unrelated shaped-loopback traffic does not
 compete for their timing windows. The core filter is only the proxy route
 and SOCKS5 tests. The probe projection includes IP monitor state and
-routing verdicts with injected answers, plus local public-IP parser tests.
+routing verdicts with injected answers, public-IP parsers, and country/ASN
+tests with local or injected responses. The Windows settings-bound route
+builder and system-DNS path for entry-country lookups are not projected.
 The manual external provider test and host resolver test are explicitly
 excluded. A failing assertion fails the run; no success by retry.
 
