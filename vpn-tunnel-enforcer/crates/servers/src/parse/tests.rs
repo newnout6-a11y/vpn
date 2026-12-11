@@ -604,6 +604,16 @@ fn profile_and_skip_budgets_together_still_yield_one_cut_marker() {
     assert!(!crate::subscription::is_complete(&report));
 }
 
+#[test]
+fn json_profile_limit_is_applied_after_identity_deduplication() {
+    let mut items = vec![VLESS; MAX_PROFILES + 1];
+    items.push("trojan://fake@other.example:443#Tail");
+    let report = parse(&serde_json::to_string(&items).unwrap());
+    assert_eq!(names(&report), ["VLESS", "Tail"]);
+    assert!(crate::subscription::is_complete(&report));
+    assert_eq!(report.skipped.len(), MAX_SKIPPED);
+}
+
 /// A UTF-16 body with BOM (Windows "Unicode" text) and a pasted BOM are decoded before parsing.
 #[test]
 fn utf16_body_and_bom() {

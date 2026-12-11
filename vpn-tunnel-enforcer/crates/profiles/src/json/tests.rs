@@ -174,6 +174,44 @@ fn xray_multi_user_splits_per_credential() {
     assert_eq!(uuid, "00000000-0000-4000-8000-000000000002");
 }
 
+#[test]
+fn malformed_xray_siblings_are_reported_without_hiding_good_users() {
+    let report = parse(json!({"outbounds": [
+        {"tag":"Group", "protocol":"vless", "settings":{"vnext":[
+            {"address":"one.example","port":443,"users":[null, {"id":UUID}]},
+            {"port":443,"users":[{"id":UUID}]},
+            null
+        ]}},
+        {"protocol":"socks", "settings":{"servers":[
+            {"address":"two.example","port":1080,"users":"damaged"},
+            {"address":"three.example","port":1080}
+        ]}},
+        {"protocol":"socks", "port":1080, "settings":{"address":"not-an-outbound.example"}}
+    ]}));
+    assert_eq!(names(&report), ["Group #2", "SOCKS"]);
+    assert_eq!(report.profiles[1].server.to_string(), "three.example");
+    assert_eq!(report.skipped.len(), 4);
+    assert!(
+        report
+            .skipped
+            .iter()
+            .all(|skip| matches!(skip.reason, SkipReason::Invalid { .. }))
+    );
+}
+
+#[test]
+fn json_report_marks_only_real_overflow_and_bounds_diagnostics() {
+    let users = vec![json!({"id":UUID}); 5002];
+    let r = parse(xray_vless("Big", "b.example", 443, Value::Array(users)));
+    assert_eq!((r.profiles.len(), r.skipped.len()), (5000, 1));
+    assert!(matches!(&r.skipped[0].reason, SkipReason::Invalid { scheme, .. } if scheme == "json"));
+    let mut broken = vec![json!("vless://broken"); 5002];
+    broken.push(json!("trojan://fake@found.example:443#Tail"));
+    let r = parse(Value::Array(broken));
+    assert_eq!(names(&r), ["Tail"]);
+    assert_eq!(r.skipped.len(), 5001);
+}
+
 /// P-04 class: one outbound with thousands of users is linear (each per-user graph used to start
 /// from a copy of the whole user list).
 #[test]
@@ -185,6 +223,7 @@ fn many_users_stay_linear() {
     let r =
         parse(json!({ "outbounds": [xray_vless("Big", "b.example", 443, Value::Array(users))] }));
     assert_eq!(r.profiles.len(), 5000);
+    assert!(r.skipped.is_empty());
     assert_eq!(r.profiles[4999].name, "Big #5000");
     assert!(
         started.elapsed() < std::time::Duration::from_secs(5),

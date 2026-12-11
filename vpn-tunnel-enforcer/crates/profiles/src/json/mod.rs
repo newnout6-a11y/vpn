@@ -78,31 +78,80 @@ const NEVER_PROFILES: &[&str] = &[
     "certificate",
 ];
 
-/// Profiles found in one parsed JSON value. Never fails: unusable entries come back as `skipped`.
+/// Bound the standalone report too. Multi-document pastes use [`visit_json`] so the caller
+/// can deduplicate before applying the common limit across JSON, Clash and link lines.
+pub const MAX_PROFILES: usize = 5000;
+const MAX_SKIPPED: usize = 5000;
+
+/// Profiles found in one parsed JSON value. Unusable or clipped entries come back as `skipped`.
 pub fn parse_json(value: &Value) -> ParseReport {
-    // An AmneziaVPN server description (a decoded `vpn://` key) names its containers itself.
+    let mut report = ParseReport::default();
+    visit_json(value, |entry| collect(&mut report, entry));
+    report
+}
+
+/// Collect a standalone report. Keep a single non-duplicate marker beyond the diagnostics
+/// limit, but continue past bad rows as a usable profile may still follow them.
+pub(crate) fn collect(report: &mut ParseReport, entry: Result<Profile, Skipped>) -> bool {
+    let stop = match entry {
+        Ok(profile) if report.profiles.len() < MAX_PROFILES => {
+            report.profiles.push(profile);
+            return true;
+        }
+        Err(skip) if report.skipped.len() < MAX_SKIPPED => {
+            report.skipped.push(skip);
+            return true;
+        }
+        other => other.is_ok(),
+    };
+    if report.skipped.len() <= MAX_SKIPPED {
+        report.skipped.push(Skipped {
+            excerpt: "{…}".to_owned(),
+            reason: SkipReason::Invalid {
+                scheme: "json".to_owned(),
+                detail: if stop {
+                    format!("more than {MAX_PROFILES} profiles: the rest were not read")
+                } else {
+                    format!("more than {MAX_SKIPPED} entries could not be imported")
+                },
+            },
+        });
+    }
+    !stop
+}
+
+/// Visit each import result without collecting a document-sized temporary report.
+/// Return `false` from the callback to stop. Returns whether the document was claimed.
+pub fn visit_json(value: &Value, mut visit: impl FnMut(Result<Profile, Skipped>) -> bool) -> bool {
+    let mut out = Out {
+        visit: &mut visit,
+        stopped: false,
+        emitted: 0,
+    };
     if let Some(report) = crate::amnezia::parse_document(value) {
-        return report;
+        out.extend(report);
+    } else {
+        walk(value, 0, None, &mut out);
     }
-    let mut out = Out::default();
-    walk(value, 0, None, &mut out);
-    ParseReport {
-        profiles: out.profiles,
-        skipped: out.skipped,
-        meta: Default::default(),
-    }
+    out.len() > 0
 }
 
-/// Results collected so far.
-#[derive(Default)]
-pub(crate) struct Out {
-    profiles: Vec<Profile>,
-    skipped: Vec<Skipped>,
+struct Out<'a> {
+    visit: &'a mut dyn FnMut(Result<Profile, Skipped>) -> bool,
+    stopped: bool,
+    emitted: usize,
 }
 
-impl Out {
+impl Out<'_> {
     fn len(&self) -> usize {
-        self.profiles.len() + self.skipped.len()
+        self.emitted
+    }
+
+    fn send(&mut self, entry: Result<Profile, Skipped>) {
+        if !self.stopped {
+            self.emitted += 1;
+            self.stopped = !(self.visit)(entry);
+        }
     }
 
     fn push(&mut self, result: Result<Profile, SkipReason>, excerpt: impl FnOnce() -> String) {
@@ -113,25 +162,31 @@ impl Out {
             }),
             None => Ok(p),
         });
-        match result {
-            Ok(profile) => self.profiles.push(profile),
-            Err(reason) => self.skipped.push(Skipped {
-                excerpt: excerpt(),
-                reason,
-            }),
-        }
+        self.send(result.map_err(|reason| Skipped {
+            excerpt: excerpt(),
+            reason,
+        }));
     }
 
     /// Takes over what the Clash importer reported for a Clash list inside a JSON string.
     fn extend(&mut self, report: ParseReport) {
-        self.profiles.extend(report.profiles);
-        self.skipped.extend(report.skipped);
+        for entry in report
+            .profiles
+            .into_iter()
+            .map(Ok)
+            .chain(report.skipped.into_iter().map(Err))
+        {
+            if self.stopped {
+                break;
+            }
+            self.send(entry);
+        }
     }
 }
 
 /// Imports what `v` holds; true when anything (profile or skipped entry) came out of it.
 fn walk(v: &Value, depth: usize, remarks: Option<&str>, out: &mut Out) -> bool {
-    if depth > MAX_DEPTH {
+    if depth > MAX_DEPTH || out.stopped {
         return false;
     }
     let before = out.len();

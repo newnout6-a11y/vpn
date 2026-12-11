@@ -588,6 +588,32 @@ async fn damaged_text_does_not_retire_an_overdue_feed_row() {
 }
 
 #[tokio::test]
+async fn malformed_xray_siblings_do_not_mark_absent_servers() {
+    let e = env();
+    let node = |addr: &str| serde_json::json!({"address":addr,"port":1080});
+    let feed = |node2: serde_json::Value| {
+        serde_json::json!({
+            "protocol":"socks", "settings":{"servers":[node("one.example"), node2]}
+        })
+        .to_string()
+    };
+    let body = Arc::new(Mutex::new(feed(node("two.example"))));
+    let answer = body.clone();
+    let panel = Server::start(move |_| reply("200 OK", &[], answer.lock().as_bytes())).await;
+    let group = e.import(&panel.url("/feed")).await;
+    assert_eq!(e.rows().len(), 2);
+    for bad in [serde_json::Value::Null, serde_json::json!({"port":1080})] {
+        *body.lock() = feed(bad);
+        let report = e.refresh(&group, Owner::Manual).await.unwrap();
+        assert_eq!(
+            (report.updated, report.partial, report.pending_absent),
+            (1, true, 0)
+        );
+        assert!(e.rows().iter().all(|row| row.missing_since.is_none()));
+    }
+}
+
+#[tokio::test]
 async fn mixed_json_refresh_keeps_the_link_beside_a_direct_outbound() {
     let e = env();
     let direct = serde_json::json!({

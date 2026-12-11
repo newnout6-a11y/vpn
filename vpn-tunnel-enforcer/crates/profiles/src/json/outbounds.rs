@@ -51,6 +51,9 @@ pub(super) fn candidates<'a>(
     }
     let mut used = HashSet::new();
     for item in cands {
+        if out.stopped {
+            return true;
+        }
         if let Some(o) = item.as_object() {
             if let Some(kind) = singbox_type(o) {
                 if kind != "shadowtls" {
@@ -83,6 +86,9 @@ pub(super) fn candidates<'a>(
         }
     }
     for o in pending {
+        if out.stopped {
+            break;
+        }
         if !text(o, &["tag"]).is_some_and(|tag| used.contains(tag)) {
             out.push(Err(SkipReason::ShadowTlsNeedsInner), || excerpt(o));
         }
@@ -107,16 +113,16 @@ fn xray_item(
         return false;
     }
     let name = xray_name(o, remarks);
-    for result in xray::profiles(
+    xray::import(
         o,
         &name,
         Doc {
             value: ctx,
             entry: None,
         },
-    ) {
-        out.push(result, || excerpt(o));
-    }
+        out,
+        || excerpt(o),
+    );
     true
 }
 
@@ -246,11 +252,5 @@ fn provider_document(doc: &Value, remarks: Option<&str>, out: &mut Out) -> bool 
         value: Some(doc),
         entry: Some(&entry),
     };
-    match xray::profiles(selected, &name, doc).into_iter().next() {
-        Some(first) => {
-            out.push(first, || excerpt(selected));
-            true
-        }
-        None => false,
-    }
+    xray::import(selected, &name, doc, out, || excerpt(selected))
 }

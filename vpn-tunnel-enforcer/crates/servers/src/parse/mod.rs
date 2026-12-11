@@ -21,7 +21,7 @@ mod tests;
 
 /// Most profiles taken from one text (profiles §6.5 #12). Reaching it ends the import with a
 /// skipped entry, so a cut list never passes for a complete one.
-pub const MAX_PROFILES: usize = 5000;
+pub const MAX_PROFILES: usize = json::MAX_PROFILES;
 /// Most skipped entries listed: a body of a million broken lines must not grow the report
 /// without bound. Problems past it still leave one entry saying how many were not listed.
 pub const MAX_SKIPPED: usize = 5000;
@@ -168,32 +168,50 @@ struct Collector {
 impl Collector {
     fn layer(&mut self, layer: &str) {
         let scan = text::JsonDocuments::scan(layer);
-        let mut documents: Vec<_> = scan
-            .candidates()
-            .filter_map(|(span, standalone)| {
-                let value = serde_json::from_str::<Value>(&layer[span.clone()]).ok()?;
-                let report = json::parse_json(&value);
-                let any = !(report.profiles.is_empty() && report.skipped.is_empty());
-                any.then_some((standalone, span, report))
-            })
-            .collect();
-        // Sub-Store writes Clash entries in JSON syntax (`  - {"name":…}`), which the JSON
-        // importer misreads as sing-box outbounds: in a Clash document a span behind other text on
-        // its line is a YAML value and stays with the Clash reader.
-        let alone: Vec<_> = documents
-            .iter()
-            .filter(|(standalone, ..)| *standalone)
-            .map(|(_, span, _)| span.clone())
-            .collect();
-        let blanked = text::blank_spans(layer, &alone);
-        let clash = clash::parse_clash(&without_link_lines(&blanked));
-        if clash.is_some() {
-            documents.retain(|(standalone, ..)| *standalone);
-        }
-        let mut taken = Vec::with_capacity(documents.len());
-        for (_, span, report) in documents {
-            taken.push(span);
-            self.merge(report);
+        // Sub-Store writes Clash entries in JSON syntax (a YAML "- {...}"). Identify
+        // the Clash list before claiming any inline objects as sing-box outbounds.
+        // Only a mixed paste needs the cheap syntax pass; no per-document profile
+        // reports are retained alongside the global collector.
+        let clash = if layer.contains("proxies") {
+            let alone: Vec<_> = scan
+                .candidates()
+                .filter_map(|(span, standalone)| {
+                    (standalone
+                        && serde_json::from_str::<serde::de::IgnoredAny>(&layer[span.clone()])
+                            .is_ok())
+                    .then_some(span)
+                })
+                .collect();
+            let blanked = if alone.is_empty() {
+                Cow::Borrowed(layer)
+            } else {
+                Cow::Owned(text::blank_spans(layer, &alone))
+            };
+            clash::parse_clash(&without_link_lines(&blanked))
+        } else {
+            None
+        };
+        let mut taken = Vec::new();
+        for (span, standalone) in scan.candidates() {
+            if clash.is_some() && !standalone {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(&layer[span.clone()]) else {
+                continue;
+            };
+            let claimed = json::visit_json(&value, |entry| {
+                match entry {
+                    Ok(profile) => self.push(Ok(profile), String::new),
+                    Err(skipped) => self.skip(skipped),
+                }
+                !self.full
+            });
+            if self.full {
+                return;
+            }
+            if claimed {
+                taken.push(span);
+            }
         }
         if let Some(cut) = scan.truncation(clash.is_some()) {
             self.skip(cut);
@@ -201,10 +219,13 @@ impl Collector {
         if let Some(report) = clash {
             self.merge(report);
         }
-        let rest = if taken == alone {
-            blanked
+        if self.full {
+            return;
+        }
+        let rest = if taken.is_empty() {
+            Cow::Borrowed(layer)
         } else {
-            text::blank_spans(layer, &taken)
+            Cow::Owned(text::blank_spans(layer, &taken))
         };
         if let Some(result) = wg_ini::parse_wg_ini(&without_link_lines(&rest)) {
             self.push(result, || "[Interface]".to_owned());

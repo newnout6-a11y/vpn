@@ -66,44 +66,54 @@ pub(crate) struct Doc<'a> {
 
 /// Profiles of one outbound, named from `name` (already resolved by the caller). With a
 /// document entry only the first node/user is built: one provider document is one profile.
-pub(crate) fn profiles(
+pub(super) fn import(
     raw: &Map<String, Value>,
     name: &str,
     doc: Doc<'_>,
-) -> Vec<Result<Profile, SkipReason>> {
+    out: &mut super::Out<'_>,
+    excerpt: impl Fn() -> String,
+) -> bool {
     let Some(proto) = protocol(raw) else {
-        return Vec::new();
+        return false;
     };
+    if inbound(raw) {
+        return false;
+    }
     let settings = sub(raw, "settings");
-    // WireGuard names its server per peer; the interface `address` is not a server.
+    // WireGuard names its server per peer; the interface address is not a server.
     if proto == "wireguard" {
         let built = unchained(proto, &Value::Object(raw.clone()))
             .and_then(|()| xray_proxy::wireguard(settings, name.to_owned()));
-        return vec![built];
+        out.push(built, excerpt);
+        return true;
     }
-    let mut out = Vec::new();
-    for (index, count, list, node, user) in nodes(settings) {
-        let name = if count > 1 {
-            format!("{name} #{}", index + 1)
-        } else {
-            name.to_owned()
-        };
-        let selected = match doc.entry {
-            Some(_) => Value::Object(raw.clone()),
-            None => narrowed(raw, settings, list, node, user),
-        };
-        out.push(build(proto, raw, node, user, &selected, name, doc));
-        if doc.entry.is_some() {
-            break;
-        }
+    let before = out.len();
+    let invalid = |detail: &str| SkipReason::Invalid {
+        scheme: proto.to_owned(),
+        detail: detail.to_owned(),
+    };
+    visit_nodes(settings, |entry| {
+        let result = entry
+            .map_err(invalid)
+            .and_then(|(index, count, list, node, user)| {
+                let name = if count > 1 {
+                    format!("{name} #{}", index + 1)
+                } else {
+                    name.to_owned()
+                };
+                let selected = match doc.entry {
+                    Some(_) => Value::Object(raw.clone()),
+                    None => narrowed(raw, settings, list, node, user),
+                };
+                build(proto, raw, node, user, &selected, name, doc)
+            });
+        out.push(result, &excerpt);
+        doc.entry.is_none() && !out.stopped
+    });
+    if out.len() == before {
+        out.push(Err(invalid("no server address")), excerpt);
     }
-    if out.is_empty() && !inbound(raw) {
-        out.push(Err(SkipReason::Invalid {
-            scheme: proto.to_owned(),
-            detail: "no server address".into(),
-        }));
-    }
-    out
+    true
 }
 
 /// Typed profiles of protocols without a native graph cannot follow a `dialerProxy` /
@@ -141,45 +151,55 @@ type Node<'a> = (
     &'a Map<String, Value>,
 );
 
-fn nodes(settings: &Map<String, Value>) -> Vec<Node<'_>> {
+/// Stream the original slots rather than allocating a second list of all users. A bad
+/// sibling must explicitly count as a skip, not vanish from an otherwise complete refresh.
+fn visit_nodes<'a>(
+    settings: &'a Map<String, Value>,
+    mut visit: impl FnMut(Result<Node<'a>, &'static str>) -> bool,
+) {
     static NO_USER: std::sync::LazyLock<Map<String, Value>> = std::sync::LazyLock::new(Map::new);
-    let list = |key: &str| {
-        settings
-            .get(key)
-            .and_then(Value::as_array)
-            .map(|items| items.iter().filter_map(Value::as_object))
-            .into_iter()
-            .flatten()
-            .filter(|n| n.contains_key("address"))
+    let list = ["vnext", "servers"]
+        .into_iter()
+        .find_map(|key| settings.get(key)?.as_array().map(|items| (key, items)));
+    let Some((key, items)) = list else {
+        if settings.contains_key("address") {
+            visit(Ok((0, 1, "", settings, settings)));
+        }
+        return;
     };
-    let mut out = Vec::new();
-    let is_list = |key: &str| settings.get(key).is_some_and(Value::is_array);
-    // `vnext` nodes (VLESS / VMess) and older `servers` nodes (SOCKS / HTTP) list their users;
-    // Trojan / Shadowsocks `servers` carry the credential in the node itself.
-    if let Some(key) = ["vnext", "servers"].into_iter().find(|k| is_list(k)) {
-        for node in list(key) {
-            let users: Vec<&Map<String, Value>> = node
-                .get("users")
-                .and_then(Value::as_array)
-                .map(|u| u.iter().filter_map(Value::as_object).collect())
-                .unwrap_or_default();
-            if users.is_empty() {
-                out.push((
-                    0,
-                    1,
-                    key,
-                    node,
-                    if key == "vnext" { &*NO_USER } else { node },
-                ));
+    for item in items {
+        let Some(node) = item.as_object().filter(|n| n.contains_key("address")) else {
+            if !visit(Err("no server address")) {
+                return;
             }
-            for (i, user) in users.iter().enumerate() {
-                out.push((i, users.len(), key, node, *user));
+            continue;
+        };
+        match node.get("users") {
+            Some(Value::Array(users)) if !users.is_empty() => {
+                for (i, user) in users.iter().enumerate() {
+                    let entry = user
+                        .as_object()
+                        .map(|user| (i, users.len(), key, node, user))
+                        .ok_or("invalid user");
+                    if !visit(entry) {
+                        return;
+                    }
+                }
+            }
+            // Trojan / Shadowsocks servers carry credentials in the node itself.
+            None | Some(Value::Null | Value::Array(_)) => {
+                let user = if key == "vnext" { &*NO_USER } else { node };
+                if !visit(Ok((0, 1, key, node, user))) {
+                    return;
+                }
+            }
+            Some(_) => {
+                if !visit(Err("invalid users list")) {
+                    return;
+                }
             }
         }
-    } else if settings.contains_key("address") {
-        out.push((0, 1, "", settings, settings));
     }
-    out
 }
 
 /// `raw` narrowed to one node and one user, so a graph never carries other credentials. Built

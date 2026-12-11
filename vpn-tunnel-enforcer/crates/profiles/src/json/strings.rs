@@ -50,6 +50,9 @@ fn layer_import(text: &str, depth: usize, out: &mut Out) -> bool {
         crate::clash::parse_clash(&blank_spans(text, &alone))
     });
     for (span, standalone) in scan.candidates() {
+        if out.stopped {
+            return true;
+        }
         if clash.is_some() && !standalone {
             continue;
         }
@@ -59,26 +62,36 @@ fn layer_import(text: &str, depth: usize, out: &mut Out) -> bool {
             taken.push(span);
         }
     }
+    if out.stopped {
+        return true;
+    }
     let rest = match taken.is_empty() {
         true => Cow::Borrowed(text),
         false => Cow::Owned(blank_spans(text, &taken)),
     };
     if let Some(cut) = scan.truncation(clash.is_some()) {
-        out.skipped.push(cut);
+        out.send(Err(cut));
     }
     if let Some(report) = clash {
         out.extend(report);
     }
     // Mixed bulk exports can contain a .conf as a JSON string when there is
     // no lossless link, engine endpoint or mihomo representation.
-    if rest.contains('[')
+    if !out.stopped
+        && rest.contains('[')
         && let Some(result) = crate::wg_ini::parse_wg_ini(&rest)
     {
         out.push(result, || "[Interface]".to_owned());
     }
     // Share-link schemes only: `http(s)://` in JSON are web pages, feed URLs or local proxy
     // settings far more often than keys.
+    if out.stopped {
+        return true;
+    }
     for link in crate::text::uri_candidates(&rest) {
+        if out.stopped {
+            break;
+        }
         out.push(crate::uri::parse_uri(link), || crate::uri::excerpt(link));
     }
     out.len() > before
