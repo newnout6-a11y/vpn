@@ -4,10 +4,66 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 
+use super::MAX_JSON_SPANS;
 use super::uris::is_uri_line;
+use crate::model::{SkipReason, Skipped};
 
 /// Open brackets kept on the stack. Anything deeper can never parse (serde_json stops at 128).
 const MAX_DEPTH: usize = 128;
+
+/// One bounded scan for pasted, downloaded and nested text. Keep the overflow sentinel
+/// before filtering candidate spans: even an empty object can precede an unread server.
+pub struct JsonDocuments<'a> {
+    text: &'a str,
+    spans: Vec<Range<usize>>,
+}
+
+impl<'a> JsonDocuments<'a> {
+    pub fn scan(text: &'a str) -> Self {
+        Self {
+            text,
+            spans: json_spans(text, MAX_JSON_SPANS + 1),
+        }
+    }
+
+    /// The span, and whether it starts its own line. In a Clash document inline objects
+    /// belong to YAML, including entries written in JSON syntax.
+    pub fn candidates(&self) -> impl Iterator<Item = (Range<usize>, bool)> + '_ {
+        self.spans.iter().take(MAX_JSON_SPANS).map(|span| {
+            let standalone = self.text[..span.start]
+                .chars()
+                .rev()
+                .find(|&c| matches!(c, '\n' | '\r') || !c.is_whitespace())
+                .is_none_or(|c| matches!(c, '\n' | '\r'));
+            (span.clone(), standalone)
+        })
+    }
+
+    /// A marker for the import report: an unread suffix is not evidence of deletion.
+    /// Don't flag large inline Clash lists read by the YAML importer; do check the
+    /// remaining lines for a standalone document after the last inline entry.
+    pub fn truncation(&self, clash: bool) -> Option<Skipped> {
+        let sentinel = self.spans.get(MAX_JSON_SPANS)?;
+        if clash {
+            let start = self.text[..sentinel.start]
+                .rfind(['\n', '\r'])
+                .map_or(0, |i| i + 1);
+            if !self.text[start..]
+                .split(['\n', '\r'])
+                .any(|line| line.trim_start().starts_with(['{', '[']))
+            {
+                return None;
+            }
+        }
+        Some(Skipped {
+            excerpt: "{…}".to_owned(),
+            reason: SkipReason::Invalid {
+                scheme: "json".to_owned(),
+                detail: format!("more than {MAX_JSON_SPANS} JSON spans: the rest were not read"),
+            },
+        })
+    }
+}
 
 /// Byte ranges of the outermost balanced `{…}` / `[…]` spans of `text`, in order, at most `max`.
 /// Brackets inside JSON strings are ignored. A mismatched closer discards the brackets open before

@@ -472,6 +472,52 @@ impl Env {
 }
 
 #[tokio::test]
+async fn clipped_json_preserves_an_overdue_feed_row_until_a_complete_answer() {
+    let e = env();
+    let other = serde_json::json!({
+        "type":"trojan", "server":"other.example", "server_port":443, "password":"p"
+    });
+    let body = Arc::new(Mutex::new(format!("{KEY_A}\n{other}")));
+    let answer = body.clone();
+    let panel = Server::start(move |_| reply("200 OK", &[], answer.lock().as_bytes())).await;
+    let group = e.import(&panel.url("/feed")).await;
+    let unseen = e
+        .rows()
+        .into_iter()
+        .find(|r| r.server == "other.example")
+        .unwrap()
+        .id;
+    let overdue = now_ms() - 20 * MIN;
+    e.servers
+        .update(|doc| {
+            doc.row_mut(&unseen).unwrap().missing_since = Some(overdue);
+            Ok(())
+        })
+        .unwrap();
+    let filler = "{}\n".repeat(vpnte_profiles::text::MAX_JSON_SPANS + 1);
+    let clipped = format!("{KEY_A}\n{filler}{other}");
+    for value in [
+        clipped.clone(),
+        serde_json::json!({"data": clipped}).to_string(),
+    ] {
+        *body.lock() = value;
+        let report = e.refresh(&group, Owner::Manual).await.unwrap();
+        assert!(report.partial);
+        assert_eq!((report.pending_absent, report.archived), (0, 0));
+        let saved = e.servers.get(&unseen).unwrap();
+        assert_eq!(saved.missing_since, Some(overdue));
+        assert!(saved.archived.is_none());
+    }
+    *body.lock() = KEY_A.to_owned();
+    let complete = e.refresh(&group, Owner::Manual).await.unwrap();
+    assert!(!complete.partial);
+    assert_eq!(
+        complete.archived, 1,
+        "a genuinely removed row still expires"
+    );
+}
+
+#[tokio::test]
 async fn ping_cannot_follow_a_row_to_a_new_endpoint() {
     let e = env();
     let key = Arc::new(Mutex::new(KEY_A.to_owned()));

@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::{Out, walk};
 use crate::common::b64::base64_text;
-use crate::text::{MAX_JSON_SPANS, blank_spans, json_spans};
+use crate::text::{JsonDocuments, blank_spans};
 
 /// Base64 layers unwrapped inside a JSON string (profiles spec §2.4: 2 for strings in JSON).
 const BASE64_LAYERS: usize = 2;
@@ -32,8 +32,27 @@ pub(super) fn import(s: &str, depth: usize, out: &mut Out) -> bool {
 
 fn layer_import(text: &str, depth: usize, out: &mut Out) -> bool {
     let before = out.len();
+    let scan = JsonDocuments::scan(text);
     let mut taken = Vec::new();
-    for span in json_spans(text, MAX_JSON_SPANS) {
+    // A standalone JSON preamble can obscure a YAML list. Find it before consuming its
+    // inline JSON-syntax entries as individual (and usually invalid) sing-box outbounds.
+    let clash = crate::clash::parse_clash(text).or_else(|| {
+        if !text.contains("proxies") {
+            return None;
+        }
+        let alone: Vec<_> = scan
+            .candidates()
+            .filter_map(|(span, standalone)| standalone.then_some(span))
+            .collect();
+        if alone.is_empty() {
+            return None;
+        }
+        crate::clash::parse_clash(&blank_spans(text, &alone))
+    });
+    for (span, standalone) in scan.candidates() {
+        if clash.is_some() && !standalone {
+            continue;
+        }
         if let Some(Ok(value)) = text.get(span.clone()).map(serde_json::from_str::<Value>)
             && walk(&value, depth + 1, None, out)
         {
@@ -44,20 +63,16 @@ fn layer_import(text: &str, depth: usize, out: &mut Out) -> bool {
         true => Cow::Borrowed(text),
         false => Cow::Owned(blank_spans(text, &taken)),
     };
-    other_formats(&rest, out);
-    out.len() > before
-}
-
-/// Clash YAML and share links (embedded in prose too), through their own importers.
-fn other_formats(text: &str, out: &mut Out) {
-    if text.lines().any(|l| l.trim_start().starts_with("proxies:"))
-        && let Some(report) = crate::clash::parse_clash(text)
-    {
+    if let Some(cut) = scan.truncation(clash.is_some()) {
+        out.skipped.push(cut);
+    }
+    if let Some(report) = clash {
         out.extend(report);
     }
     // Share-link schemes only: `http(s)://` in JSON are web pages, feed URLs or local proxy
     // settings far more often than keys.
-    for link in crate::text::uri_candidates(text) {
+    for link in crate::text::uri_candidates(&rest) {
         out.push(crate::uri::parse_uri(link), || crate::uri::excerpt(link));
     }
+    out.len() > before
 }

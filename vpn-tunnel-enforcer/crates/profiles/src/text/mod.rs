@@ -19,7 +19,7 @@ pub use routing_profile::{
     Entry, MAX_PROFILE_BYTES, Route, RouteEntry, RoutingError, RoutingProfile, RoutingValue,
     parse_routing,
 };
-pub use spans::{blank_spans, json_spans};
+pub use spans::{JsonDocuments, blank_spans, json_spans};
 pub use uris::{URI_SCHEMES, is_uri_line, uri_candidates};
 
 /// Largest pasted input accepted, in bytes (profiles §6.5 #12).

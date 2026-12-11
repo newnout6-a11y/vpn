@@ -150,15 +150,14 @@ struct Collector {
 
 impl Collector {
     fn layer(&mut self, layer: &str) {
-        // One span more than the limit tells whether a document was left unread.
-        let mut documents: Vec<_> = text::json_spans(layer, text::MAX_JSON_SPANS + 1)
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, span)| {
+        let scan = text::JsonDocuments::scan(layer);
+        let mut documents: Vec<_> = scan
+            .candidates()
+            .filter_map(|(span, standalone)| {
                 let value = serde_json::from_str::<Value>(&layer[span.clone()]).ok()?;
                 let report = json::parse_json(&value);
                 let any = !(report.profiles.is_empty() && report.skipped.is_empty());
-                any.then_some((index, span, report))
+                any.then_some((standalone, span, report))
             })
             .collect();
         // Sub-Store writes Clash entries in JSON syntax (`  - {"name":…}`), which the JSON
@@ -166,26 +165,21 @@ impl Collector {
         // its line is a YAML value and stays with the Clash reader.
         let alone: Vec<_> = documents
             .iter()
-            .filter(|(_, span, _)| starts_line(layer, span.start))
+            .filter(|(standalone, ..)| *standalone)
             .map(|(_, span, _)| span.clone())
             .collect();
         let blanked = text::blank_spans(layer, &alone);
         let clash = clash::parse_clash(&without_link_lines(&blanked));
         if clash.is_some() {
-            documents.retain(|(_, span, _)| starts_line(layer, span.start));
+            documents.retain(|(standalone, ..)| *standalone);
         }
         let mut taken = Vec::with_capacity(documents.len());
-        for (index, span, report) in documents {
-            if index == text::MAX_JSON_SPANS {
-                let detail = format!(
-                    "more than {} JSON documents: the rest were not read",
-                    text::MAX_JSON_SPANS
-                );
-                self.skip(invalid("{…}".to_owned(), "json", detail));
-                break;
-            }
+        for (_, span, report) in documents {
             taken.push(span);
             self.merge(report);
+        }
+        if let Some(cut) = scan.truncation(clash.is_some()) {
+            self.skip(cut);
         }
         if let Some(report) = clash {
             self.merge(report);
@@ -262,7 +256,8 @@ impl Collector {
     }
 
     fn finish(mut self, meta: SubscriptionMeta) -> ParseReport {
-        if self.unlisted > 0 {
+        // A profile-limit marker already proves this report incomplete.
+        if self.unlisted > 0 && !self.full {
             let detail = format!("{} more entries could not be imported", self.unlisted);
             self.skipped.push(invalid("…".to_owned(), "text", detail));
         }
@@ -290,16 +285,6 @@ fn without_link_lines(text: &str) -> Cow<'_, str> {
         }
     }
     Cow::Owned(out)
-}
-
-/// Only whitespace precedes byte `at` on its line (looks back over that whitespace only, so a
-/// 16 MiB single-line body costs nothing).
-fn starts_line(text: &str, at: usize) -> bool {
-    text[..at]
-        .chars()
-        .rev()
-        .find(|&c| matches!(c, '\n' | '\r') || !c.is_whitespace())
-        .is_none_or(|c| matches!(c, '\n' | '\r'))
 }
 
 /// Base64 alphabet (either variant) and line breaks only, longer than a plain word. Spaces rule it

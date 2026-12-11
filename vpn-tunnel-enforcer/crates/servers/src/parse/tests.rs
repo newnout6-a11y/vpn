@@ -493,6 +493,64 @@ fn json_document_limit() {
     assert!(report.skipped.is_empty(), "{:?}", report.skipped);
 }
 
+#[test]
+fn json_scan_flags_unread_documents_even_after_nonprofile_sentinels() {
+    let node = vless_outbound("seen", "seen.example");
+    let head = format!("{node}\n{}", "{}\n".repeat(text::MAX_JSON_SPANS - 1));
+    let tail = vless_outbound("unread", "unread.example");
+    assert!(parse(&head).skipped.is_empty());
+    for sentinel in ["{}", "[]", "{unparsed}", r#"{"note": true}"#] {
+        let body = format!("{head}{sentinel}\n{tail}");
+        for value in [
+            body.clone(),
+            serde_json::json!({"data": body}).to_string(),
+            serde_json::json!({"data": STANDARD.encode(&body)}).to_string(),
+        ] {
+            let report = parse(&value);
+            assert_eq!(names(&report), ["seen"]);
+            assert!(matches!(
+                &reasons(&report)[..],
+                [SkipReason::Invalid { scheme, .. }] if scheme == "json"
+            ));
+        }
+    }
+
+    // No JSON candidate was imported, but an ordinary link on the same layer cannot
+    // turn the clipped JSON into a complete report.
+    let filler = "{}\n".repeat(text::MAX_JSON_SPANS + 1);
+    let report = parse(&format!("{VLESS}\n{filler}{tail}"));
+    assert_eq!(names(&report), ["VLESS"]);
+    assert!(!crate::subscription::is_complete(&report));
+}
+
+#[test]
+fn json_scan_distinguishes_inline_clash_from_a_later_unread_document() {
+    let mut list = "proxies:\n".to_owned();
+    for i in 0..100 {
+        list.push_str(&format!("  - {}\n", clash_json_entry(i)));
+    }
+    let later = format!("{}\n{}", list, vless_outbound("unread", "unread.example"));
+    for (body, complete) in [(list, true), (later, false)] {
+        for value in [body.clone(), serde_json::json!({"data": body}).to_string()] {
+            let report = parse(&value);
+            assert_eq!(report.profiles.len(), 100, "{:?}", report.skipped);
+            assert_eq!(crate::subscription::is_complete(&report), complete);
+        }
+    }
+}
+
+#[test]
+fn profile_and_skip_budgets_together_still_yield_one_cut_marker() {
+    let mut text = "vless://broken\n".repeat(MAX_SKIPPED + 1);
+    for i in 0..=MAX_PROFILES {
+        text.push_str(&format!("trojan://p@h{i}.example:443#N{i}\n"));
+    }
+    let report = parse(&text);
+    assert_eq!(report.profiles.len(), MAX_PROFILES);
+    assert_eq!(report.skipped.len(), MAX_SKIPPED + 1);
+    assert!(!crate::subscription::is_complete(&report));
+}
+
 /// A UTF-16 body with BOM (Windows "Unicode" text) and a pasted BOM are decoded before parsing.
 #[test]
 fn utf16_body_and_bom() {
@@ -592,14 +650,20 @@ fn clash_entries_in_json_syntax() {
         clash_json_entry(1)
     );
     let doc = vless_outbound("json-node", "j.example");
-    let report = parse(&format!("{doc}\n{flow}\n"));
-    assert_eq!(
-        names(&report),
-        ["json-node", "n0", "n1"],
-        "{:?}",
-        report.skipped
-    );
-    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    let mixed = format!("{doc}\n{flow}\n");
+    for text in [
+        mixed.clone(),
+        serde_json::json!({"config": mixed}).to_string(),
+    ] {
+        let report = parse(&text);
+        assert_eq!(
+            names(&report),
+            ["json-node", "n0", "n1"],
+            "{:?}",
+            report.skipped
+        );
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    }
 }
 
 /// Report invariants every input must keep.
