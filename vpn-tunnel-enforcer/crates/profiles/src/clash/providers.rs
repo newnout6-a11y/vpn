@@ -22,9 +22,8 @@ pub struct HttpProvider {
 
 impl fmt::Debug for HttpProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HttpProvider")
-            .field("name", &self.name)
-            .finish_non_exhaustive()
+        // A provider can use its token-bearing URL as its display name too.
+        f.debug_struct("HttpProvider").finish_non_exhaustive()
     }
 }
 
@@ -150,6 +149,11 @@ proxies: []
         assert_eq!(names, ["Main", "Mirror"]);
         assert_eq!(got[0].url, "https://panel.example/sub/TOKEN?flag=clash");
         assert!(!format!("{got:?}").contains("TOKEN"));
+        let named = HttpProvider {
+            name: got[0].url.clone(),
+            url: got[0].url.clone(),
+        };
+        assert!(!format!("{named:?}").contains("TOKEN"));
     }
 
     #[test]

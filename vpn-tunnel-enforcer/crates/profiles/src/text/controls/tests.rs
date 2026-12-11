@@ -119,6 +119,10 @@ fn relocation_debug_hides_the_urls() {
     let got = keys("#fallback-url: https://mirror.example/sub/SECRET-TOKEN\nvless://x");
     let text = format!("{got:?}");
     assert!(!text.contains("SECRET-TOKEN") && text.contains("fallback_url: true"));
+    let mut keys = got;
+    keys.controls.routing = Some("happ://routing/SECRET".into());
+    keys.fragmentation.length = Some("SECRET".into());
+    assert!(!format!("{keys:#?}").contains("SECRET"));
 }
 
 /// Headers win field by field, the body fills the gaps; the last usable repeat wins.

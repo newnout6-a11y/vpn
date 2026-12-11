@@ -3,7 +3,8 @@ use super::field::AwgField;
 use crate::model::{Awg, AwgRange};
 
 /// One parameter value as the formats write it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+// Text may be a shared key, so these write-only values must not derive Debug.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum AwgValue<'a> {
     Number(u32),
     Range(AwgRange),

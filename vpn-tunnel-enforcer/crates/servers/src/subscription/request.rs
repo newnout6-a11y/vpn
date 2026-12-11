@@ -69,19 +69,28 @@ impl fmt::Debug for FetchRequest {
             .field("fallback", &self.fallback.is_some())
             .field("from_link", &self.from_link)
             .field("prefer_agent", &self.prefer_agent.is_some())
-            .field("prefer_route", &self.prefer_route)
+            .field("prefer_route", &self.prefer_route.is_some())
             .finish()
     }
 }
 
 /// One Mihomo provider of the answer, for the import report.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProviderFetch {
     pub name: String,
     /// New keys it added.
     pub servers: usize,
     /// Why it gave nothing (its keys then count as missing evidence, not as removed).
     pub failed: Option<ProviderFailure>,
+}
+
+impl fmt::Debug for ProviderFetch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderFetch")
+            .field("servers", &self.servers)
+            .field("failed", &self.failed)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Why a Mihomo provider gave nothing.
@@ -132,8 +141,7 @@ impl fmt::Debug for Fetched {
             .field("fallback", &self.fallback.is_some())
             .field("via_fallback", &self.via_fallback)
             .field("providers", &self.providers)
-            .field("agent", &self.agent)
-            .field("route", &self.route)
+            .field("route", &self.route.is_some())
             .finish()
     }
 }

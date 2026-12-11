@@ -25,7 +25,6 @@ pub(super) const BODY_CAP: usize = text::MAX_BODY_BYTES;
 const HOP_LOOKUP: Duration = Duration::from_secs(3);
 
 /// What one attempt brought back.
-#[derive(Debug)]
 pub(super) enum Answer {
     /// A body to parse, with the headers of the response that carried it.
     Body {
@@ -44,6 +43,20 @@ pub(super) enum Answer {
     },
     /// The panel answered, but nothing usable can come of it (the reason is for the log).
     Unusable(&'static str),
+}
+
+impl std::fmt::Debug for Answer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Body { body, moved, .. } => f
+                .debug_struct("Body")
+                .field("bytes", &body.len())
+                .field("moved", &moved.is_some())
+                .finish_non_exhaustive(),
+            Self::Status { code, .. } => f.debug_tuple("Status").field(code).finish(),
+            Self::Unusable(reason) => f.debug_tuple("Unusable").field(reason).finish(),
+        }
+    }
 }
 
 /// Why an attempt ended without an answer.

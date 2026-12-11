@@ -15,6 +15,40 @@ use super::request::relocation;
 use super::tests::{KEY_A, KEY_B, Server, closed_port, machine, reply};
 use super::*;
 
+#[test]
+fn provider_debug_omits_reply_data_headers_urls_and_custom_labels() {
+    let url = Url::parse("https://panel.example/SECRET").unwrap();
+    let mut req = FetchRequest::new(url.clone(), ClientDevice::Pc);
+    req.prefer_route = Some("SECRET".to_owned());
+    req.prefer_agent = Some("SECRET".to_owned());
+    let answer = http::Answer::Body {
+        headers: vec![("X-Token".into(), "SECRET".into())],
+        body: b"SECRET".to_vec(),
+        moved: Some(url.clone()),
+    };
+    let fetched = Fetched {
+        report: ParseReport::default(),
+        controls: vpnte_profiles::text::Controls {
+            routing: Some("SECRET".into()),
+            ..Default::default()
+        },
+        moved_to: Some(url.clone()),
+        fallback: Some(url.clone()),
+        via_fallback: false,
+        providers: vec![ProviderFetch {
+            name: url.to_string(),
+            servers: 1,
+            failed: None,
+        }],
+        agent: "SECRET".to_owned(),
+        route: Some("SECRET".into()),
+    };
+    let text = format!("{req:?} {answer:?} {fetched:?}");
+    assert!(!text.contains("SECRET"));
+    assert!(!text.contains("83, 69, 67, 82, 69, 84"));
+    assert!(text.contains("bytes: 6"));
+}
+
 /// What the fake app lends: an optional session route and an optional spare route.
 #[derive(Default)]
 struct FakeRelays {

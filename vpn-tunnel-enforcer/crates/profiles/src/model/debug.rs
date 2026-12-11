@@ -2,13 +2,15 @@
 //! keys, the imported share line and provider graphs print as `<hidden>` (CONTRACT §4.9: an
 //! accidental `?profile` in a log must not leak a key). Verbatim provider option maps (pasted
 //! sing-box keys, XHTTP `extra`) print only their keys: their values may be a TLS client key or
-//! HTTP header credentials. Everything else prints as derived.
+//! HTTP header credentials. Paths, labels, provider links and extension payloads can
+//! themselves be access tokens and do not belong in diagnostics either.
 use std::fmt;
 
 use serde_json::{Map, Value};
 
 use super::{
-    Hy2Obfs, Kind, NativeXray, Profile, ShadowTlsLayer, Source, Transport, WgPeer, WireGuard,
+    Hy2Obfs, Kind, NativeXray, Profile, ShadowTlsLayer, Source, SsPlugin, SubscriptionMeta, Tls,
+    Transport, WgPeer, WireGuard,
 };
 
 /// Stands in for a secret.
@@ -38,7 +40,7 @@ impl fmt::Debug for Profile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Destructured so that a new field cannot be forgotten here.
         let Profile {
-            name,
+            name: _,
             description,
             server,
             port,
@@ -53,8 +55,8 @@ impl fmt::Debug for Profile {
             notes,
         } = self;
         f.debug_struct("Profile")
-            .field("name", name)
-            .field("description", description)
+            .field("name", &Hidden)
+            .field("description", &hidden_opt(description))
             .field("server", server)
             .field("port", port)
             .field("kind", kind)
@@ -65,8 +67,43 @@ impl fmt::Debug for Profile {
             .field("native_xray", native_xray)
             .field("singbox_extra", &Keys(singbox_extra))
             .field("source", source)
-            .field("notes", notes)
+            .field("notes", &notes.len())
             .finish()
+    }
+}
+
+impl fmt::Debug for SubscriptionMeta {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SubscriptionMeta")
+            .field("refresh_hours", &self.refresh_hours)
+            .field("title", &hidden_opt(&self.title))
+            .field("web_page_url", &hidden_opt(&self.web_page_url))
+            .field("support_url", &hidden_opt(&self.support_url))
+            .field("announce", &hidden_opt(&self.announce))
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for SsPlugin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SsPlugin")
+            .field("name", &self.name)
+            .field("opts", &Hidden)
+            .finish()
+    }
+}
+
+impl fmt::Debug for Tls {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tls")
+            .field("disable_sni", &self.disable_sni)
+            .field("insecure", &self.insecure)
+            .field("reality", &self.reality.is_some())
+            .field("ech", &self.ech.is_some())
+            .field("cert_pin", &self.cert_pin_sha256.is_some())
+            .field("spki_pins", &self.spki_pin_sha256.len())
+            .field("certificate_pem", &hidden_opt(&self.certificate_pem))
+            .finish_non_exhaustive()
     }
 }
 
@@ -74,52 +111,52 @@ impl fmt::Debug for Transport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Transport::Ws {
-                path,
+                path: _,
                 host,
                 max_early_data,
                 early_data_header,
             } => f
                 .debug_struct("Ws")
-                .field("path", path)
+                .field("path", &Hidden)
                 .field("host", host)
                 .field("max_early_data", max_early_data)
                 .field("early_data_header", early_data_header)
                 .finish(),
             Transport::Grpc {
-                service_name,
+                service_name: _,
                 multi_mode,
             } => f
                 .debug_struct("Grpc")
-                .field("service_name", service_name)
+                .field("service_name", &Hidden)
                 .field("multi_mode", multi_mode)
                 .finish(),
-            Transport::Http { hosts, path } => f
+            Transport::Http { hosts, .. } => f
                 .debug_struct("Http")
                 .field("hosts", hosts)
-                .field("path", path)
+                .field("path", &Hidden)
                 .finish(),
-            Transport::HttpUpgrade { host, path } => f
+            Transport::HttpUpgrade { host, .. } => f
                 .debug_struct("HttpUpgrade")
                 .field("host", host)
-                .field("path", path)
+                .field("path", &Hidden)
                 .finish(),
             Transport::Quic => f.write_str("Quic"),
             Transport::Xhttp {
                 host,
-                path,
+                path: _,
                 mode,
                 extra,
             } => f
                 .debug_struct("Xhttp")
                 .field("host", host)
-                .field("path", path)
+                .field("path", &Hidden)
                 .field("mode", mode)
                 .field("extra", &extra.as_ref().map(Keys))
                 .finish(),
-            Transport::TcpHttpHeader { host, path } => f
+            Transport::TcpHttpHeader { host, .. } => f
                 .debug_struct("TcpHttpHeader")
                 .field("host", host)
-                .field("path", path)
+                .field("path", &Hidden)
                 .finish(),
         }
     }
@@ -138,7 +175,7 @@ impl fmt::Debug for Kind {
                 .field("uuid", &Hidden)
                 .field("flow", flow)
                 .field("packet_encoding", packet_encoding)
-                .field("encryption", encryption),
+                .field("encryption", &hidden_opt(encryption)),
             Kind::Vmess {
                 security,
                 global_padding,
@@ -273,8 +310,7 @@ impl fmt::Debug for NativeXray {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NativeXray")
             .field("version", &self.version)
-            .field("selected_tag", &self.selected_tag)
-            .field("entry", &self.entry)
+            .field("selected_tag", &Hidden)
             .field("outbounds", &self.outbounds.len())
             .finish_non_exhaustive()
     }
@@ -429,7 +465,7 @@ mod tests {
         );
         p.transport = Some(Transport::Xhttp {
             host: "cdn.example".into(),
-            path: "/x".into(),
+            path: "/x/SECRET?credential=SECRET".into(),
             mode: Some("auto".into()),
             extra: Some(extra),
         });
@@ -438,8 +474,53 @@ mod tests {
         assert!(
             text.contains(r#"singbox_extra: {"tls.client_key", "multiplex"}"#)
                 && text.contains(r#"extra: Some({"headers"})"#)
-                && text.contains(r#"path: "/x""#),
+                // Paths used to appear in full here. Like the headers they can carry tokens.
+                && text.contains("path: <hidden>"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn debug_omits_private_profile_and_subscription_fields_without_changing_persistence() {
+        let mut p = profile(
+            Kind::Shadowsocks {
+                method: "aes-128-gcm".into(),
+                password: "SECRET".into(),
+                plugin: Some(SsPlugin {
+                    name: "v2ray-plugin".into(),
+                    opts: "path=/SECRET".into(),
+                }),
+                shadowtls: None,
+                uot: None,
+            },
+            Source::Json,
+        );
+        p.name = "SECRET".into();
+        p.description = Some("SECRET".into());
+        p.tls = Some(Tls {
+            certificate_pem: Some("SECRET".into()),
+            reality: Some(Reality {
+                spider_x: Some("/SECRET".into()),
+                ..Reality::default()
+            }),
+            ..Tls::default()
+        });
+        p.transport = Some(Transport::Grpc {
+            service_name: "/SECRET".into(),
+            multi_mode: None,
+        });
+        let meta = SubscriptionMeta {
+            title: Some("SECRET".into()),
+            support_url: Some("https://panel.example/SECRET".into()),
+            web_page_url: Some("https://panel.example/SECRET".into()),
+            announce: Some("SECRET".into()),
+            ..SubscriptionMeta::default()
+        };
+        assert!(!format!("{p:#?} {meta:#?}").contains("SECRET"));
+        let stored = serde_json::to_string(&(p.clone(), meta.clone())).unwrap();
+        assert_eq!(
+            serde_json::from_str::<(Profile, SubscriptionMeta)>(&stored).unwrap(),
+            (p, meta)
         );
     }
 }

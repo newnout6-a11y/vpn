@@ -195,7 +195,7 @@ impl Kind {
 }
 
 /// SIP003 plugin of a Shadowsocks key.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SsPlugin {
     pub name: String,
     pub opts: String,
@@ -218,7 +218,7 @@ pub struct Hy2Obfs {
 }
 
 /// TLS settings exactly as the provider gave them.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Tls {
     pub server_name: Option<String>,
@@ -525,7 +525,7 @@ pub enum SkipReason {
 }
 
 /// Subscription metadata from body comment lines and response headers.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SubscriptionMeta {
     pub upload: Option<u64>,

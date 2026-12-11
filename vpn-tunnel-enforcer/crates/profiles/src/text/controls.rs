@@ -23,8 +23,8 @@ pub enum AutoconnectPick {
     Random,
 }
 
-/// The provider's controls as the group keeps them (plain: no secret in here).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// The provider's controls as the group keeps them. Do not log routing payloads.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Controls {
     /// `routing`: the provider's routing profile as sent (a `happ://routing/…` link or its payload).
@@ -44,6 +44,18 @@ pub struct Controls {
     /// afterwards the value is the user's.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "or_none")]
     pub tls_tricks: Option<TlsTricks>,
+}
+
+impl fmt::Debug for Controls {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Controls")
+            .field("routing", &self.routing.is_some())
+            .field("hide_settings", &self.hide_settings)
+            .field("autoconnect", &self.autoconnect)
+            .field("autoconnect_pick", &self.autoconnect_pick)
+            .field("tls_tricks", &self.tls_tricks.is_some())
+            .finish()
+    }
 }
 
 /// A pick or TLS tricks a newer build stored (a name or mode this one does not know) read as
@@ -86,7 +98,7 @@ impl fmt::Debug for Relocation {
 }
 
 /// The controls and relocation hints of one answer.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ProviderKeys {
     pub controls: Controls,
     pub relocation: Relocation,
@@ -94,8 +106,17 @@ pub struct ProviderKeys {
     fragmentation: Fragmentation,
 }
 
+impl fmt::Debug for ProviderKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderKeys")
+            .field("controls", &self.controls)
+            .field("relocation", &self.relocation)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Happ's `fragmentation-*` keys of one answer.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct Fragmentation {
     enable: Option<bool>,
     packets: Option<String>,
