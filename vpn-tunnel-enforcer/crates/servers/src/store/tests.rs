@@ -867,6 +867,40 @@ fn legacy_import_only_into_an_empty_list() {
 }
 
 #[test]
+fn legacy_direct_keys_and_groups_are_staged_then_persisted_once() {
+    let (dir, s) = open();
+    let mut doc = ServersDoc::default();
+    doc.ensure_manual_group(1);
+    let empty = doc.clone();
+    assert!(doc.add_legacy_keys(Vec::new(), 0).is_err());
+    assert_eq!(doc, empty);
+    doc.add_legacy_keys(three(), usize::MAX).unwrap();
+    assert_eq!(doc.active_profile_id.as_ref(), Some(&doc.profiles[2].id));
+    let mut events = s.subscribe();
+    let path = dir.0.join("profiles.json");
+    std::fs::create_dir(&path).unwrap();
+    assert!(s.import_legacy(doc.clone()).is_err());
+    assert_eq!(s.read(Clone::clone), ServersDoc::default());
+    assert!(events.try_recv().is_err());
+    std::fs::remove_dir(&path).unwrap();
+    assert!(s.import_legacy(doc.clone()).unwrap());
+    assert_eq!(events.try_recv().unwrap(), ServersEvent::Changed);
+    assert_eq!(
+        events.try_recv().unwrap(),
+        ServersEvent::ActiveChanged(doc.active_profile_id.clone())
+    );
+    assert!(events.try_recv().is_err());
+    let saved = std::fs::read(&path).unwrap();
+    assert!(
+        !s.import_legacy(empty).unwrap(),
+        "do not replace an existing new list"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    drop(s);
+    assert_eq!(Servers::open(&dir.0).read(Clone::clone), doc);
+}
+
+#[test]
 fn all_hosts_are_distinct() {
     let (_dir, s) = open();
     s.add(three(), keys(ClientDevice::Pc)).unwrap();

@@ -30,80 +30,110 @@ impl Servers {
         hidden: bool,
         first_fetch: Option<FirstFetch>,
     ) -> AppResult<AddReport> {
-        if profiles.is_empty() {
-            return Err(AppError::validation(Msg::new("servers.parse.nothingFound")));
+        self.update(|doc| add_rows(doc, profiles, target, hidden, first_fetch, None))
+    }
+}
+
+/// Build an import snapshot before writing. Legacy selection counts the resolved keys,
+/// clamped exactly as it was by the old app. A normal import selects the first new row.
+fn add_rows(
+    doc: &mut ServersDoc,
+    profiles: Vec<Profile>,
+    target: AddTarget,
+    hidden: bool,
+    first_fetch: Option<FirstFetch>,
+    legacy_selected: Option<usize>,
+) -> AppResult<AddReport> {
+    if profiles.is_empty() {
+        return Err(AppError::validation(Msg::new("servers.parse.nothingFound")));
+    }
+    let now = now_ms();
+    // The provider's TLS tricks go on its new rows once; afterwards the value is the user's.
+    let tricks = match &target {
+        AddTarget::Subscription(sub) => sub.controls.tls_tricks.map(RowTricks::Set),
+        AddTarget::Keys { .. } => None,
+    };
+    let (group, origin, device) = resolve_target(doc, &target, profiles.len(), now)?;
+    // A linked subscription must never become refreshable as a typed URL, even
+    // after a failed save or a restart between importing the rows and their settings.
+    if let Some(fetch) = first_fetch {
+        let note = doc.fetch_notes.entry(group.clone()).or_default();
+        note.agent = Some(fetch.agent);
+        note.route = fetch.route;
+        if fetch.from_link {
+            doc.linked.insert(group.clone());
         }
-        let now = now_ms();
-        // The provider's TLS tricks go on its new rows once; afterwards the value is the user's.
-        let tricks = match &target {
-            AddTarget::Subscription(sub) => sub.controls.tls_tricks.map(RowTricks::Set),
-            AddTarget::Keys { .. } => None,
-        };
-        self.update(|doc| {
-            let (group, origin, device) = resolve_target(doc, &target, profiles.len(), now)?;
-            // A linked subscription must never become refreshable as a typed URL, even
-            // after a failed save or a restart between importing the rows and their settings.
-            if let Some(fetch) = first_fetch {
-                let note = doc.fetch_notes.entry(group.clone()).or_default();
-                note.agent = Some(fetch.agent);
-                note.route = fetch.route;
-                if fetch.from_link {
-                    doc.linked.insert(group.clone());
-                }
-            }
-            let mut known: HashMap<[u8; 16], usize> = doc
-                .profiles
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| r.group_id == group)
-                .filter_map(|(i, r)| Some((r.identity()?, i)))
-                .collect();
-            let mut report = AddReport {
-                group: group.clone(),
-                added: Vec::new(),
-                restored: Vec::new(),
-                duplicates: 0,
-                selected: None,
-            };
-            for profile in &profiles {
-                let identity = profile.identity();
-                if let Some(&index) = known.get(&identity) {
-                    let row = &mut doc.profiles[index];
-                    match row.archived.take() {
-                        Some(archived) => {
-                            // A key the provider dropped and the user pastes back is the user's
-                            // now: as a feed row the next refresh would archive it again (S-22).
-                            if archived.reason == ArchiveReason::Provider
-                                && origin == Origin::Manual
-                            {
-                                row.origin = Origin::Manual;
-                                row.device = device;
-                            }
-                            row.missing_since = None;
-                            row.hidden |= hidden;
-                            report.restored.push(row.id.clone());
-                        }
-                        None => report.duplicates += 1,
+    }
+    let mut known: HashMap<[u8; 16], usize> = doc
+        .profiles
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.group_id == group)
+        .filter_map(|(i, r)| Some((r.identity()?, i)))
+        .collect();
+    let mut report = AddReport {
+        group: group.clone(),
+        added: Vec::new(),
+        restored: Vec::new(),
+        duplicates: 0,
+        selected: None,
+    };
+    for profile in &profiles {
+        let identity = profile.identity();
+        if let Some(&index) = known.get(&identity) {
+            let row = &mut doc.profiles[index];
+            match row.archived.take() {
+                Some(archived) => {
+                    // A key the provider dropped and the user pastes back is the user's
+                    // now: as a feed row the next refresh would archive it again (S-22).
+                    if archived.reason == ArchiveReason::Provider && origin == Origin::Manual {
+                        row.origin = Origin::Manual;
+                        row.device = device;
                     }
-                    continue;
+                    row.missing_since = None;
+                    row.hidden |= hidden;
+                    report.restored.push(row.id.clone());
                 }
-                let mut row = ServerRow::new(profile, group.clone(), origin, device, now)?;
-                row.hidden = hidden;
-                row.tls_tricks = tricks;
-                known.insert(identity, doc.profiles.len());
-                report.added.push(row.id.clone());
-                doc.profiles.push(row);
+                None => report.duplicates += 1,
             }
-            let has_selection = doc
-                .active_profile_id
-                .as_ref()
-                .is_some_and(|id| doc.row(id).is_some());
-            if !has_selection && let Some(first) = report.added.first() {
-                doc.active_profile_id = Some(first.clone());
-                report.selected = Some(first.clone());
-            }
-            Ok(report)
-        })
+            continue;
+        }
+        let mut row = ServerRow::new(profile, group.clone(), origin, device, now)?;
+        if legacy_selected.is_some() {
+            row.profile.verify().map_err(AppError::internal)?;
+        }
+        row.hidden = hidden;
+        row.tls_tricks = tricks;
+        known.insert(identity, doc.profiles.len());
+        report.added.push(row.id.clone());
+        doc.profiles.push(row);
+    }
+    let has_selection = doc
+        .active_profile_id
+        .as_ref()
+        .is_some_and(|id| doc.row(id).is_some());
+    let index = legacy_selected
+        .unwrap_or(0)
+        .min(report.added.len().saturating_sub(1));
+    if !has_selection && let Some(selected) = report.added.get(index) {
+        doc.active_profile_id = Some(selected.clone());
+        report.selected = Some(selected.clone());
+    }
+    Ok(report)
+}
+
+impl ServersDoc {
+    /// Stage the old direct-input keys alongside the converted groups *before* calling
+    /// [`Servers::import_legacy`]. No writes, no network, no partial mutation on error.
+    pub fn add_legacy_keys(&mut self, profiles: Vec<Profile>, selected: usize) -> AppResult<()> {
+        let mut staged = self.clone();
+        let target = AddTarget::Keys {
+            group: None,
+            device: ClientDevice::Pc,
+        };
+        add_rows(&mut staged, profiles, target, false, None, Some(selected))?;
+        *self = staged;
+        Ok(())
     }
 }
 
