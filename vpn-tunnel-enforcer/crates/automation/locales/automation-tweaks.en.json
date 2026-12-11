@@ -13,6 +13,8 @@
       "keptUserValue_many": "{{count}} values were changed by another program after they were set and were left as they are",
       "keptUserValue_other": "{{count}} values were changed by another program after they were set and were left as they are",
       "legacyLeftovers": "The previous version may have left proxy variables behind: {{names}}. If you do not need a proxy, remove them by hand.",
+      "legacyUnverified": "Could not confirm which app set these proxy values. Left unchanged: {{names}}.",
+      "legacyNotRecorded": "Could not save the previous version’s proxy records. No settings were changed.",
       "target": {
         "env": {
           "name": "Environment variables",

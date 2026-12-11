@@ -482,6 +482,7 @@ pub struct Record { pub feature: Feature, pub target: Target, pub baseline: Val,
 pub type RegAdmit = fn(RegHive, &str, &str, &Val) -> bool;      // load-time allow-list for Reg records
 pub fn no_registry(_: RegHive, _: &str, _: &str, _: &Val) -> bool;  // admits none
 pub struct TweakDoc { pub records: Vec<Record>, pub legacy_imported: bool,   // Document "tweaks.json" v1
+                      pub legacy_pending: Vec<LegacyKey>,  // optional, default []; names only
                       pub writer: Option<Writer> }   // ks-b: the process that last changed the obligations
 pub struct Writer { pub pid: u32, pub started: u64 }  // a process across PID reuse (start FILETIME); serde camelCase
 impl Writer { pub fn current() -> Self; pub fn of_process(pid: u32, handle: HANDLE) -> windows::core::Result<Self>;
@@ -509,6 +510,7 @@ impl Journal {
     pub fn apply(&self, backend: &dyn Backend, plan: &[(Feature, Target, Val)]) -> Result<(), TweakError>;
     pub fn rollback(&self, backend: &dyn Backend, features: &[Feature]) -> RollbackReport;
     pub fn status(&self, backend: &dyn Backend, feature: Feature) -> TweakState;
+    pub fn legacy_pending(&self) -> Vec<LegacyKey>;  // LegacyKey::Env(EnvVar) or ::Git(GitKey)
     pub fn legacy_imported(&self) -> bool;  pub fn adopt_legacy(&self, records: Vec<Record>) -> AppResult<usize>;
     pub fn rollback_left(&self, backend: &dyn Backend, features: &[Feature], left: impl FnOnce(Writer) -> bool,
         after: impl FnOnce(&RollbackReport)) -> Option<RollbackReport>;
@@ -572,8 +574,11 @@ block::{render, is_block, is_legacy_gradle_line, read, write, prune, read_lines,
 studio::{newest_install, settings_file, vmoptions_file, plan, read_option, write_option, prune}
 user::ensure_session_user() -> Result<(), TweakError>  // E3: process user == session user, else OtherUser
 legacy::{LegacySources { receipts_dir, gradle_props, studio_root } + current_user(),
-         LegacyReport { adopted: usize, notice: Option<Msg> },
-         import(journal: &Journal, backend: &dyn Backend, src: &LegacySources) -> LegacyReport}
+         LegacyReport { adopted: usize, unresolved: usize, notice: Option<Msg> },
+         unresolved(keys: &[LegacyKey], backend: &dyn Backend, src: &LegacySources) -> usize,
+         import(journal: &Journal, backend: &dyn Backend, src: &LegacySources) -> LegacyReport,
+         import_with_settings(journal: &Journal, backend: &dyn Backend, src: &LegacySources,
+                              legacy: Option<&vpnte_core::legacy::LegacyDir>) -> LegacyReport}
 ```
 - Every original value is read before anything is written (unreadable → nothing written); a refresh
   keeps the first baselines; rollback restores a value only while it still holds ours (a later user
@@ -582,6 +587,13 @@ legacy::{LegacySources { receipts_dir, gradle_props, studio_root } + current_use
   may also contain `previousOwned`: the exact still-owned value read before this apply.
   It is temporary rollback evidence only, not a second live endpoint. A completed refresh
   clears it. Older rows without this field still load, and unrelated targets ignore it.
+- Electron proxy receipts hold baselines, not active addresses. An exact, non-secret
+  historical override can corroborate the old URL. Without one, the receipt plus three
+  equal local proxy variables (or two and the exact old bypass list) is a conservative
+  heuristic, not proof of process identity. Git alone cannot establish that cohort.
+  Unknown settings stay untouched: only their names are saved as `legacyPending`.
+  Rechecking them is read-only and never grants new rollback authority. A journal
+  commit failure reports `unresolved > 0` and `automation.tweaks.legacyNotRecorded`.
 - Git's opt-in target reads exactly one NUL-delimited value per key (empty differs from
   absent). Multiple or non-reversible values abort this apply before any system write;
   no `--replace-all` or `--unset-all` can destroy an existing list.

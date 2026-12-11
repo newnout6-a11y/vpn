@@ -87,6 +87,25 @@ impl GitKey {
     }
 }
 
+/// A setting the Electron import could not positively attribute to the app.
+/// A name only: this has no write or rollback authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LegacyKey {
+    Env(EnvVar),
+    Git(GitKey),
+}
+
+impl LegacyKey {
+    /// Display only the name; never a proxy value, user name or path.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Env(var) => var.name(),
+            Self::Git(key) => key.name(),
+        }
+    }
+}
+
 /// Kind of a marker-delimited block we own inside a user file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

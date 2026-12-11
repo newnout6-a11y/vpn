@@ -1,8 +1,10 @@
 //! Legacy import vectors (spec §6.8 "Legacy import", §7.6 legacy cleanup) on temp fixtures.
 use vpnte_winnet::env::UserEnv;
 
+use super::receipts::OLD_NO_PROXY;
 use super::*;
 use crate::test_support::TempDir;
+use crate::tweaks::journal::{EnvVar, GitKey};
 use crate::tweaks::journal::{Journal, no_registry};
 use crate::tweaks::soft::{SOFT_FEATURES, SoftSystem};
 use crate::tweaks::test_support::{Fake, FakeProxy};
@@ -62,6 +64,7 @@ fn receipts_become_obligations() {
         report,
         LegacyReport {
             adopted: 5,
+            unresolved: 0,
             notice: None
         }
     );
@@ -115,6 +118,262 @@ fn a_lost_receipt_only_warns() {
     assert_eq!(notice.key, "automation.tweaks.legacyLeftovers");
     assert_eq!(notice.args[0].1, "HTTP_PROXY, HTTPS_PROXY, NO_PROXY");
     assert!(!journal.is_applied(Feature::SoftEnv));
+}
+
+fn env_and_git_receipts(dir: &TempDir) -> LegacySources {
+    let src = receipts(dir);
+    let base = src.receipts_dir.as_ref().unwrap();
+    std::fs::create_dir_all(base).unwrap();
+    std::fs::write(
+        base.join("env-proxy-backup.json"),
+        r#"{"schemaVersion":0,"createdAt":1,"httpProxy":null,"httpsProxy":null,"allProxy":null,"noProxy":null}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("git-proxy-backup.json"),
+        r#"{"schemaVersion":0,"createdAt":1,"httpProxy":null,"httpsProxy":null}"#,
+    )
+    .unwrap();
+    src
+}
+
+/// The Electron receipts saved the old baseline, NOT the address subsequently
+/// applied. A matching scheme, even across every key, does not own company settings.
+#[test]
+fn old_receipts_do_not_claim_an_unrelated_proxy() {
+    for value in [
+        "http://corp.example:8080",
+        "socks5h://gateway.example:1080",
+        "http://127.0.0.1:8080/path",
+        "http://user:fixture@127.0.0.1:8080",
+    ] {
+        let dir = TempDir::new("tweaks");
+        let src = env_and_git_receipts(&dir);
+        let fake = Fake::with(&[
+            (env(EnvVar::HttpProxy), sz(value)),
+            (env(EnvVar::HttpsProxy), sz(value)),
+            (env(EnvVar::AllProxy), sz(value)),
+            (env(EnvVar::NoProxy), sz(OLD_NO_PROXY)),
+            (git(GitKey::HttpProxy), Val::Text(value.into())),
+            (git(GitKey::HttpsProxy), Val::Text(value.into())),
+        ]);
+        let journal = Journal::open(&dir.path().join("data"), no_registry);
+        let report = import(&journal, &fake, &src);
+        assert!(journal.rollback(&fake, &SOFT_FEATURES).is_complete());
+        assert_eq!(fake.write_count(), 0);
+        assert_eq!(report.adopted, 0);
+        assert_eq!(
+            report.notice.unwrap().args[0].1,
+            "HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, NO_PROXY, http.proxy, https.proxy"
+        );
+    }
+}
+
+/// A later user edit to one local endpoint must not turn it into our own.
+#[test]
+fn an_uncorroborated_loopback_is_not_owned() {
+    let dir = TempDir::new("tweaks");
+    let src = env_and_git_receipts(&dir);
+    let other = "http://127.0.0.1:3128";
+    let fake = Fake::with(&[
+        (env(EnvVar::HttpProxy), sz(SOCKS)),
+        (env(EnvVar::HttpsProxy), sz(SOCKS)),
+        (env(EnvVar::AllProxy), sz(other)),
+        (env(EnvVar::NoProxy), sz(OLD_NO_PROXY)),
+        (git(GitKey::HttpProxy), Val::Text(other.into())),
+        (
+            git(GitKey::HttpsProxy),
+            Val::Text("http://corp.example:8080".into()),
+        ),
+    ]);
+    let journal = Journal::open(&dir.path().join("data"), no_registry);
+    let report = import(&journal, &fake, &src);
+    assert_eq!(report.adopted, 3);
+    assert_eq!(report.unresolved, 3);
+    assert_eq!(
+        report.notice.unwrap().args[0].1,
+        "ALL_PROXY, http.proxy, https.proxy"
+    );
+    assert!(journal.rollback(&fake, &SOFT_FEATURES).is_complete());
+    assert_eq!(fake.get(&env(EnvVar::AllProxy)), sz(other));
+    assert_eq!(fake.get(&git(GitKey::HttpProxy)), Val::Text(other.into()));
+    assert_eq!(fake.write_count(), 3);
+}
+
+/// Explicit non-local proxy selected in Electron: exact protocol and address
+/// corroborate ownership, but a user change of protocol is not ours to undo.
+#[test]
+fn explicit_old_settings_support_a_user_chosen_address() {
+    let dir = TempDir::new("tweaks");
+    let src = env_and_git_receipts(&dir);
+    std::fs::write(
+        dir.path().join("settings.json"),
+        r#"{"settings":{"proxyType":"http","proxyOverride":"office.example:8080"}}"#,
+    )
+    .unwrap();
+    let ours = "http://office.example:8080";
+    let other = "socks5h://office.example:8080";
+    let fake = Fake::with(&[
+        (env(EnvVar::HttpProxy), sz(ours)),
+        (env(EnvVar::HttpsProxy), sz(other)),
+        (git(GitKey::HttpProxy), Val::Text(ours.into())),
+        (git(GitKey::HttpsProxy), Val::Text(other.into())),
+    ]);
+    let legacy = LegacyDir::at(dir.path());
+    let journal = Journal::open(&dir.path().join("data"), no_registry);
+    let report = import_with_settings(&journal, &fake, &src, Some(&legacy));
+    assert_eq!(report.adopted, 2);
+    let note = report.notice.unwrap();
+    assert_eq!(note.key, "automation.tweaks.legacyUnverified");
+    assert_eq!(note.args[0].1, "HTTPS_PROXY, https.proxy");
+    assert_eq!(fake.write_count(), 0);
+    assert!(journal.rollback(&fake, &SOFT_FEATURES).is_complete());
+    assert_eq!(fake.get(&env(EnvVar::HttpProxy)), Val::Absent);
+    assert_eq!(fake.get(&env(EnvVar::HttpsProxy)), sz(other));
+    assert_eq!(fake.get(&git(GitKey::HttpProxy)), Val::Absent);
+    assert_eq!(fake.get(&git(GitKey::HttpsProxy)), Val::Text(other.into()));
+}
+
+#[test]
+fn unreadable_or_sealed_override_is_not_replaced_by_a_guess() {
+    for settings in [
+        "{",
+        r#"{"schemaVersion":999}"#,
+        r#"{"settings":{"proxyOverride":{"locked":"fixture"}}}"#,
+        r#"{"settings":{"proxyOverride":"user:fixture@127.0.0.1:10808"}}"#,
+        r#"{"settings":{"proxyOverride":"localhost:9999"}}"#,
+    ] {
+        let dir = TempDir::new("tweaks");
+        let src = env_and_git_receipts(&dir);
+        std::fs::write(dir.path().join("settings.json"), settings).unwrap();
+        let fake = Fake::with(&[
+            (env(EnvVar::HttpProxy), sz(SOCKS)),
+            (env(EnvVar::HttpsProxy), sz(SOCKS)),
+            (env(EnvVar::AllProxy), sz(SOCKS)),
+            (git(GitKey::HttpProxy), Val::Text(SOCKS.into())),
+        ]);
+        let journal = Journal::open(&dir.path().join("data"), no_registry);
+        let report = import_with_settings(&journal, &fake, &src, Some(&LegacyDir::at(dir.path())));
+        assert_eq!(report.adopted, 0);
+        assert!(report.notice.is_some());
+        assert!(journal.rollback(&fake, &SOFT_FEATURES).is_complete());
+        assert_eq!(fake.write_count(), 0);
+    }
+}
+
+#[test]
+fn old_receipts_limit_files_and_do_not_claim_unknown_schema() {
+    let dir = TempDir::new("tweaks");
+    let src = env_and_git_receipts(&dir);
+    let path = src
+        .receipts_dir
+        .as_ref()
+        .unwrap()
+        .join("env-proxy-backup.json");
+    std::fs::write(&path, "x".repeat(MAX_FILE as usize)).unwrap();
+    assert_eq!(read_text(&path).unwrap().len(), MAX_FILE as usize);
+    std::fs::write(&path, "x".repeat(MAX_FILE as usize + 1)).unwrap();
+    assert!(read_text(&path).is_none());
+    std::fs::write(&path, r#"{"schemaVersion":1,"httpProxy":null}"#).unwrap();
+    let fake = Fake::with(&[
+        (env(EnvVar::HttpProxy), sz(SOCKS)),
+        (env(EnvVar::HttpsProxy), sz(SOCKS)),
+        (env(EnvVar::AllProxy), sz(SOCKS)),
+        (git(GitKey::HttpProxy), Val::Text(SOCKS.into())),
+    ]);
+    let journal = Journal::open(&dir.path().join("data"), no_registry);
+    let report = import(&journal, &fake, &src);
+    assert_eq!(report.adopted, 0);
+    assert!(report.notice.is_some());
+    assert_eq!(fake.write_count(), 0);
+}
+
+/// The deployed app's import also accepts old, partial receipts. Unlisted
+/// keys can corroborate an address but are not claimed or marked as pending.
+#[test]
+fn partial_old_receipt_only_covers_its_listed_fields() {
+    let dir = TempDir::new("tweaks");
+    let src = receipts(&dir);
+    let base = src.receipts_dir.as_ref().unwrap();
+    std::fs::create_dir_all(base).unwrap();
+    std::fs::write(base.join("env-proxy-backup.json"), br#"{"httpProxy":null}"#).unwrap();
+    let fake = Fake::with(&EnvVar::ALL.map(|var| (env(var), sz(SOCKS))));
+    let journal = Journal::open(&dir.path().join("data"), no_registry);
+    let report = import(&journal, &fake, &src);
+    assert_eq!(report.adopted, 1);
+    assert_eq!(report.unresolved, 0);
+    assert_eq!(import(&journal, &fake, &src), LegacyReport::default());
+}
+
+#[test]
+fn unknown_keys_survive_restart_but_never_turn_into_ownership() {
+    let dir = TempDir::new("tweaks");
+    let src = env_and_git_receipts(&dir);
+    let value = "http://office.example:8080";
+    let fake = Fake::with(&[
+        (env(EnvVar::HttpProxy), sz(value)),
+        (git(GitKey::HttpsProxy), Val::Text(value.into())),
+    ]);
+    let root = dir.path().join("data");
+    let journal = Journal::open(&root, no_registry);
+    let report = import(&journal, &fake, &src);
+    assert_eq!((report.adopted, report.unresolved), (0, 2));
+    journal.adopt_legacy(Vec::new()).unwrap(); // unrelated importer
+    let disk = std::fs::read_to_string(root.join("tweaks.json")).unwrap();
+    assert!(!disk.contains("office.example"));
+    let reopened = Journal::open(&root, no_registry);
+    let keys = reopened.legacy_pending();
+    assert_eq!(
+        keys,
+        [
+            LegacyKey::Env(EnvVar::HttpProxy),
+            LegacyKey::Git(GitKey::HttpsProxy)
+        ]
+    );
+    assert_eq!(unresolved(&keys, &fake, &src), 2);
+    std::fs::write(
+        dir.path().join("settings.json"),
+        r#"{"proxyType":"http","proxyOverride":"office.example:8080"}"#,
+    )
+    .unwrap();
+    let report = import_with_settings(&reopened, &fake, &src, Some(&LegacyDir::at(dir.path())));
+    assert_eq!((report.adopted, report.unresolved), (0, 2));
+    fake.set(&env(EnvVar::HttpProxy), Val::Absent);
+    assert_eq!(unresolved(&keys, &fake, &src), 1);
+    fake.fail_read.lock().insert(git(GitKey::HttpsProxy));
+    assert_eq!(unresolved(&keys, &fake, &src), 1);
+    std::fs::remove_file(
+        src.receipts_dir
+            .as_ref()
+            .unwrap()
+            .join("git-proxy-backup.json"),
+    )
+    .unwrap();
+    assert_eq!(unresolved(&keys, &fake, &src), 0);
+    assert_eq!(import(&reopened, &fake, &src), LegacyReport::default());
+    assert!(reopened.rollback(&fake, &SOFT_FEATURES).is_complete());
+    assert_eq!(fake.write_count(), 0);
+}
+
+#[test]
+fn a_failed_import_commit_is_not_reported_as_empty_success() {
+    let dir = TempDir::new("tweaks");
+    let src = env_and_git_receipts(&dir);
+    let fake = Fake::default();
+    let root = dir.path().join("data");
+    std::fs::create_dir_all(&root).unwrap();
+    let newer = br#"{"schemaVersion": 999, "records":[]}"#;
+    std::fs::write(root.join("tweaks.json"), newer).unwrap();
+    let journal = Journal::open(&root, no_registry);
+    let report = import(&journal, &fake, &src);
+    assert_eq!(report.adopted, 0);
+    assert!(report.unresolved > 0);
+    assert_eq!(
+        report.notice.unwrap().key,
+        "automation.tweaks.legacyNotRecorded"
+    );
+    assert_eq!(std::fs::read(root.join("tweaks.json")).unwrap(), newer);
+    assert_eq!(fake.write_count(), 0);
 }
 
 const OLD_GRADLE: &str = "org.gradle.jvmargs=-Xmx1g\n\nsystemProp.socksProxyHost=127.0.0.1\n\

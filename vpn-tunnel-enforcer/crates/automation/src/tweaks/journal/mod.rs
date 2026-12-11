@@ -37,7 +37,8 @@ pub use checked::CheckedJournal;
 pub use error::TweakError;
 pub use lock::LOCK_FILE;
 pub use model::{
-    BlockKind, EnvVar, Feature, GitKey, Record, RegHive, StudioOption, Target, Val, tool_name,
+    BlockKind, EnvVar, Feature, GitKey, LegacyKey, Record, RegHive, StudioOption, Target, Val,
+    tool_name,
 };
 pub use writer::Writer;
 
@@ -67,6 +68,14 @@ pub struct TweakDoc {
     /// The old app's leftovers were looked at once (`tweaks::legacy`).
     #[serde(default)]
     pub legacy_imported: bool,
+    /// Names unresolved at the one-time Soft import. They carry no settings
+    /// and never turn into rollback obligations on a later start.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::lenient::list"
+    )]
+    pub legacy_pending: Vec<LegacyKey>,
     /// The process that last changed the obligations (apply, rollback, adoption); `None` in a
     /// journal no such process has changed yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -384,13 +393,35 @@ impl Journal {
         self.doc(|d| d.legacy_imported)
     }
 
+    /// Typed names observed at the one-time import. Recheck with
+    /// [`crate::tweaks::legacy::unresolved`] before treating them as current.
+    pub fn legacy_pending(&self) -> Vec<LegacyKey> {
+        self.doc(|d| d.legacy_pending.clone())
+    }
+
     /// Takes over obligations the old app left (nothing is written to the system) and marks the
     /// one-time import done. Records outside the allow-list, or for a target already journalled,
     /// are skipped. Returns how many were adopted.
     pub fn adopt_legacy(&self, records: Vec<Record>) -> vpnte_base::AppResult<usize> {
+        self.adopt_legacy_with_pending(records, None)
+    }
+
+    /// The Soft import commits its once-only marker, pending key names and
+    /// records together. Other importers never clear those pending names.
+    pub(super) fn adopt_legacy_with_pending(
+        &self,
+        records: Vec<Record>,
+        pending: Option<Vec<LegacyKey>>,
+    ) -> vpnte_base::AppResult<usize> {
         let _change = self.begin();
         let me = self.me;
         self.store.read().update(|d| {
+            if let Some(keys) = pending {
+                if d.legacy_imported {
+                    return 0;
+                }
+                d.legacy_pending = keys;
+            }
             let before = d.records.len();
             for r in records {
                 let known = d

@@ -3,22 +3,23 @@
 //! recovery outside Soft mode) cleans up exactly the old app's values. Old files are only read:
 //! never deleted, restored whole, imported or executed. Whole-file backups serve only to tell
 //! the user's lines from ours.
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
 use vpnte_base::Msg;
+use vpnte_core::legacy::LegacyDir;
 
 use super::block;
 use super::env_dir;
 use super::journal::{
-    Backend, BlockKind, EnvVar, Feature, GitKey, Journal, Record, StudioOption, Target, Val,
+    Backend, BlockKind, Feature, Journal, LegacyKey, Record, StudioOption, Target, Val,
 };
 use super::studio;
 
+mod receipts;
+
 /// Receipts are a few hundred bytes; anything far larger is not one.
 const MAX_FILE: u64 = 1 << 20;
-/// What the old app wrote into `NO_PROXY`.
-const OLD_NO_PROXY: &str = "localhost,127.0.0.1,::1";
 
 /// Where the old app kept its receipts and touched files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,158 +51,85 @@ impl LegacySources {
 pub struct LegacyReport {
     /// Old obligations now in the journal.
     pub adopted: usize,
-    /// For the user: an old "pending" marker without its receipt, listing the variables that
-    /// still look like the old app's values (nothing is known about their originals).
+    /// Still-ambiguous keys. A failed journal commit also counts as unresolved.
+    pub unresolved: usize,
+    /// Existing settings that may be leftovers but cannot be safely attributed
+    /// to the old application. Only key names are reported, never values.
     pub notice: Option<Msg>,
 }
 
-/// Runs once per data dir (a marker in the journal); later calls return an empty report.
+/// Number of settings still requiring review, not a basis for any system write.
+pub fn unresolved(keys: &[LegacyKey], backend: &dyn Backend, src: &LegacySources) -> usize {
+    receipts::remaining(keys, backend, src).len()
+}
+
+/// Runs once per data dir. Later calls only recheck still-ambiguous key names.
 /// `backend` reads current values (a `SoftSystem`); nothing is written to the system.
 pub fn import(journal: &Journal, backend: &dyn Backend, src: &LegacySources) -> LegacyReport {
+    import_with_settings(journal, backend, src, None)
+}
+
+/// As [`import`], with optional corroborating evidence from the Electron app's
+/// validated settings. No secret is opened and an unreadable override cannot
+/// be replaced by a guess about a different proxy.
+pub fn import_with_settings(
+    journal: &Journal,
+    backend: &dyn Backend,
+    src: &LegacySources,
+    legacy: Option<&LegacyDir>,
+) -> LegacyReport {
     if journal.legacy_imported() {
-        return LegacyReport::default();
+        let keys = receipts::remaining(&journal.legacy_pending(), backend, src);
+        return LegacyReport {
+            adopted: 0,
+            unresolved: keys.len(),
+            notice: receipts::notice(src, &keys),
+        };
     }
-    let mut records = Vec::new();
-    let mut notice = None;
-    if let Some(dir) = &src.receipts_dir {
-        let receipt = dir.join("env-proxy-backup.json");
-        match read_json(&receipt) {
-            Some(json) => records.extend(env_records(&json, backend)),
-            None if dir.join("env-proxy-backup.json.pending").is_file() => {
-                notice = pending_notice(backend);
-            }
-            None => {}
-        }
-        if let Some(json) = read_json(&dir.join("git-proxy-backup.json")) {
-            records.extend(git_records(&json, backend));
-        }
-    }
+    let (mut records, pending) = src
+        .receipts_dir
+        .as_deref()
+        .map(|dir| receipts::collect(dir, backend, legacy))
+        .unwrap_or_default();
     if let Some(props) = &src.gradle_props {
         records.extend(gradle_record(props));
     }
     if let Some(root) = &src.studio_root {
         records.extend(studio_records(root, backend));
     }
-    let adopted = match journal.adopt_legacy(records) {
+    let adopted = match journal.adopt_legacy_with_pending(records, Some(pending)) {
         Ok(n) => n,
         Err(e) => {
             tracing::warn!(error = %e, "old app leftovers not adopted");
-            0
+            return LegacyReport {
+                adopted: 0,
+                unresolved: 1,
+                notice: Some(Msg::new("automation.tweaks.legacyNotRecorded")),
+            };
         }
     };
     if adopted > 0 {
         tracing::info!(adopted, "old app leftovers adopted into the tweak journal");
     }
-    LegacyReport { adopted, notice }
-}
-
-/// A small UTF-8 JSON file (BOM tolerated); anything else is ignored.
-fn read_json(path: &Path) -> Option<Value> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_FILE {
-        return None;
+    let keys = journal.legacy_pending();
+    LegacyReport {
+        adopted,
+        unresolved: keys.len(),
+        notice: receipts::notice(src, &keys),
     }
-    let bytes = std::fs::read(path).ok()?;
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-    serde_json::from_slice(bytes).ok()
 }
 
-/// A text file of at most [`MAX_FILE`] bytes, `None` when absent or unreadable.
+/// A text file of at most [`MAX_FILE`] bytes, including when a writer
+/// grows it between the metadata check and the last read.
 fn read_text(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
+    let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_FILE {
         return None;
     }
-    std::fs::read_to_string(path).ok()
-}
-
-/// Receipt value → baseline: `null` = was not set; `%` suggests an expandable original (the
-/// receipt kept only the text).
-fn receipt_baseline(json: &Value, field: &str) -> Option<Val> {
-    match json.get(field)? {
-        Value::Null => Some(Val::Absent),
-        Value::String(s) if s.contains('%') => Some(Val::ExpandSz(s.clone())),
-        Value::String(s) => Some(Val::Sz(s.clone())),
-        _ => None,
-    }
-}
-
-/// What the old app wrote: a `socks5h://` / `http://` URL, or its `NO_PROXY` list.
-fn looks_old(var: EnvVar, text: &str) -> bool {
-    match var {
-        EnvVar::NoProxy => text == OLD_NO_PROXY,
-        _ => text.starts_with("socks5h://") || text.starts_with("http://"),
-    }
-}
-
-fn env_field(var: EnvVar) -> &'static str {
-    match var {
-        EnvVar::HttpProxy => "httpProxy",
-        EnvVar::HttpsProxy => "httpsProxy",
-        EnvVar::AllProxy => "allProxy",
-        EnvVar::NoProxy => "noProxy",
-    }
-}
-
-/// Env receipt → `SoftEnv` records, only for variables that still hold an old-app value.
-fn env_records(json: &Value, backend: &dyn Backend) -> Vec<Record> {
-    EnvVar::ALL
-        .into_iter()
-        .filter_map(|var| {
-            let baseline = receipt_baseline(json, env_field(var))?;
-            let target = Target::Env { var };
-            let applied = backend.read(&target).ok()?;
-            let (Val::Sz(text) | Val::ExpandSz(text)) = &applied else {
-                return None;
-            };
-            if !looks_old(var, text) {
-                return None;
-            }
-            Some(record(Feature::SoftEnv, target, baseline, applied, false))
-        })
-        .collect()
-}
-
-/// The old "unknown obligation" state (a pending marker, no receipt): nothing to restore, but
-/// the user learns which variables still look like the old app's.
-fn pending_notice(backend: &dyn Backend) -> Option<Msg> {
-    let names: Vec<&str> = EnvVar::ALL
-        .into_iter()
-        .filter(|var| match backend.read(&Target::Env { var: *var }) {
-            Ok(Val::Sz(t) | Val::ExpandSz(t)) => looks_old(*var, &t),
-            _ => false,
-        })
-        .map(EnvVar::name)
-        .collect();
-    (!names.is_empty())
-        .then(|| Msg::new("automation.tweaks.legacyLeftovers").arg("names", names.join(", ")))
-}
-
-/// Git receipt → `DevGit` records with the same rule (a Git that cannot be run adopts nothing).
-fn git_records(json: &Value, backend: &dyn Backend) -> Vec<Record> {
-    GitKey::ALL
-        .into_iter()
-        .filter_map(|key| {
-            let field = match key {
-                GitKey::HttpProxy => "httpProxy",
-                GitKey::HttpsProxy => "httpsProxy",
-            };
-            let baseline = match json.get(field)? {
-                Value::Null => Val::Absent,
-                Value::String(s) => Val::Text(s.clone()),
-                _ => return None,
-            };
-            let target = Target::Git { key };
-            let applied = backend.read(&target).ok()?;
-            let Val::Text(text) = &applied else {
-                return None;
-            };
-            if !looks_old(EnvVar::HttpProxy, text) {
-                return None;
-            }
-            Some(record(Feature::DevGit, target, baseline, applied, false))
-        })
-        .collect()
+    let file = std::fs::File::open(path).ok()?;
+    let mut content = String::new();
+    file.take(MAX_FILE + 1).read_to_string(&mut content).ok()?;
+    (content.len() as u64 <= MAX_FILE).then_some(content)
 }
 
 /// The old Gradle lines as one `Lines` record (the `.vpn-backup` is never restored, D-06).
