@@ -1002,6 +1002,94 @@ async fn sweep_counts_and_scheduler_stops() {
         .unwrap();
 }
 
+#[test]
+fn a_cancelled_paste_never_writes_even_when_parsing_finishes_later() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let e = env();
+        let mut events = e.servers.subscribe();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = e
+            .servers
+            .add_from_input(&e.ctx, KEY_A, None, ClientDevice::Pc, cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Cancelled);
+
+        // Occupy the only worker until the caller has cancelled the queued parse.
+        let (release, wait) = std::sync::mpsc::channel();
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            ready.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+        started.await.unwrap();
+        let (servers, ctx) = (e.servers.clone(), e.ctx.clone());
+        let mut operations = ctx.ops.subscribe();
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let run = tokio::spawn(async move {
+            servers
+                .add_from_input(&ctx, KEY_B, None, ClientDevice::Pc, token)
+                .await
+        });
+        let meta = tokio::time::timeout(Duration::from_secs(2), operations.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!format!("{meta:?}").contains(KEY_B));
+        tokio::task::yield_now().await;
+        cancel.cancel();
+        let err = tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Cancelled);
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        e.ctx.ops.close().await;
+        assert!(events.try_recv().is_err());
+        assert!(e.rows().is_empty());
+        assert!(!e._dir.0.join("profiles.json").exists());
+    });
+}
+
+#[tokio::test]
+async fn legacy_import_yields_to_a_list_created_while_fetching() {
+    let e = env();
+    let servers = e.servers.clone();
+    let panel = Server::start(move |_| {
+        let target = crate::store::AddTarget::Keys {
+            group: None,
+            device: ClientDevice::Pc,
+        };
+        servers
+            .add(vec![vless("Mine", "mine.example", 443, UUID_C)], target)
+            .unwrap();
+        reply("200 OK", &[], KEY_A.as_bytes())
+    })
+    .await;
+    let direct = LegacyDirect {
+        input: Secret::new(panel.url("/legacy").as_str()),
+        selected: 1,
+    };
+    let result = e
+        .servers
+        .import_legacy_direct(&e.ctx, &direct, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(result, None);
+    assert_eq!(e.rows().len(), 1);
+    assert_eq!(e.servers.active().unwrap().row.name, "Mine");
+    assert_eq!(e.servers.read(|doc| doc.groups.len()), 1);
+}
+
 /// Storage spec §7.3 `import_legacy_direct`: the old single-key input goes in like a paste (keys
 /// parsed, a subscription fetched as `pc`), the old selected index picks the selection (clamped),
 /// and a list that is not empty any more is left alone.

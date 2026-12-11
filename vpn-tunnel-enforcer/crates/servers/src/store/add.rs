@@ -18,19 +18,27 @@ impl Servers {
     /// that group restores the row; pasted [`AddTarget::Keys`] turn a provider-archived feed row
     /// into a manual one. When nothing was selected, the first new row becomes the selection.
     pub fn add(&self, profiles: Vec<Profile>, target: AddTarget) -> AppResult<AddReport> {
-        self.add_marked(profiles, target, false, None)
+        self.update(|doc| add_rows(doc, profiles, target, false, None, None))
     }
 
     /// [`Servers::add`]; `hidden`: the keys come from a provider that hides its configs and go
     /// into another group, so every new or restored row keeps that ([`ServerRow::hidden`]).
-    pub(crate) fn add_marked(
+    /// A legacy import only fills an empty list: repeat that check under the writer lock
+    /// because a manual import may have completed during parsing or the request.
+    pub(crate) fn commit_import(
         &self,
         profiles: Vec<Profile>,
         target: AddTarget,
         hidden: bool,
         first_fetch: Option<FirstFetch>,
-    ) -> AppResult<AddReport> {
-        self.update(|doc| add_rows(doc, profiles, target, hidden, first_fetch, None))
+        legacy_selected: Option<usize>,
+    ) -> AppResult<Option<AddReport>> {
+        self.update(|doc| {
+            if legacy_selected.is_some() && (!doc.groups.is_empty() || !doc.profiles.is_empty()) {
+                return Ok(None);
+            }
+            add_rows(doc, profiles, target, hidden, first_fetch, legacy_selected).map(Some)
+        })
     }
 }
 

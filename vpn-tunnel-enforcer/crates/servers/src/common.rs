@@ -34,13 +34,19 @@ pub(crate) fn http_url(text: &str) -> Option<Url> {
 /// canonicaliser of import, legacy migration, group lookup and redirects (servers §3.1, S-20), so
 /// the same subscription pasted in any of these forms lands in one group.
 pub fn canonical_source(input: &str) -> Option<Url> {
+    source_with_origin(input).ok().flatten().map(|(url, _)| url)
+}
+
+/// Keep link provenance even when canonicalisation makes the addresses identical.
+pub(crate) fn source_with_origin(
+    input: &str,
+) -> Result<Option<(Url, bool)>, deeplink::DeepLinkError> {
     let input = input.trim();
     if input.is_empty() || input.contains(['\r', '\n']) {
-        return None;
+        return Ok(None);
     }
-    match deeplink::unwrap_deeplink(input) {
-        Ok(Some(inner)) => http_url(inner.trim()),
-        Ok(None) => http_url(input),
-        Err(_) => None,
-    }
+    Ok(match deeplink::unwrap_deeplink(input)? {
+        Some(inner) => http_url(inner.trim()).map(|url| (url, true)),
+        None => http_url(input).map(|url| (url, false)),
+    })
 }

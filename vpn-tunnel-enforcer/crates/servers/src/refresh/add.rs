@@ -8,13 +8,14 @@ use vpnte_base::types::{ClientDevice, Owner, now_ms};
 use vpnte_base::{AppError, AppResult};
 use vpnte_core::ops::{FeatureKind, RunOpts, Source};
 use vpnte_profiles::model::ParseReport;
-use vpnte_profiles::{deeplink, text};
+use vpnte_profiles::text;
 
 use super::{AddOptions, AddOutcome, Fetched, RefreshCtx, import_resource};
+use crate::common::source_with_origin;
 use crate::model::GroupId;
 use crate::parse;
 use crate::store::{AddTarget, FirstFetch, NewSubscription, Servers};
-use crate::subscription::{FetchRequest, canonical_source, stored_headers};
+use crate::subscription::{FetchRequest, stored_headers};
 
 impl Servers {
     /// [`Servers::add_from_input_with`] into `into` as `device`, a new subscription group without
@@ -43,6 +44,23 @@ impl Servers {
         options: AddOptions,
         cancel: CancellationToken,
     ) -> AppResult<AddOutcome> {
+        self.import_input(ctx, input, options, cancel, None)
+            .await?
+            .ok_or_else(AppError::cancelled)
+    }
+
+    /// Only a legacy import can yield None, if a new list won while the old one loaded.
+    pub(super) async fn import_input(
+        self: &Arc<Self>,
+        ctx: &RefreshCtx,
+        input: &str,
+        options: AddOptions,
+        cancel: CancellationToken,
+        legacy_selected: Option<usize>,
+    ) -> AppResult<Option<AddOutcome>> {
+        if cancel.is_cancelled() {
+            return Err(AppError::cancelled());
+        }
         let AddOptions {
             into,
             device,
@@ -50,50 +68,67 @@ impl Servers {
             headers,
             from_link,
         } = options;
-        let input = input.trim();
+        let input = text::prepare(input, text::MAX_INPUT_BYTES)
+            .map_err(|_| parse::too_large(text::MAX_INPUT_BYTES))?;
         // A deep link names an internet host (checked here, before any request); one that
         // names a public host is still checked by its addresses at the first request.
-        let wrapped = match deeplink::unwrap_deeplink(input) {
-            Ok(inner) => inner.is_some(),
-            Err(err) => return Err(AppError::validation(err.msg())),
-        };
-        let Some(url) = canonical_source(input) else {
-            // Up to 1 MiB of text is CPU work: the blocking pool, as for a fetched body.
-            let pasted = input.to_owned();
-            let report = tokio::task::spawn_blocking(move || parse::parse_text(&pasted))
-                .await
-                .map_err(AppError::internal)?
-                .map_err(|_| parse::too_large(text::MAX_INPUT_BYTES))?;
-            if report.profiles.is_empty() {
-                return Err(parse::no_profiles(&report));
-            }
-            let target = AddTarget::Keys {
-                group: into,
-                device,
-            };
-            let added = self.add(report.profiles, target)?;
-            return Ok(AddOutcome::Added {
-                report: added,
-                skipped: report.skipped,
-                providers: Vec::new(),
-            });
-        };
+        let source = source_with_origin(input).map_err(|err| AppError::validation(err.msg()))?;
         if into.is_none()
-            && let Some(group) = self.find_subscription(&url, device)
+            && let Some((url, wrapped)) = &source
+            && let Some(group) = self.find_subscription(url, device)
         {
+            if legacy_selected.is_some() {
+                return Ok(None);
+            }
             let report = self
-                .refresh_with_origin(ctx, &group, Owner::Manual, cancel, from_link || wrapped)
+                .refresh_with_origin(ctx, &group, Owner::Manual, cancel, from_link || *wrapped)
                 .await?;
-            return Ok(AddOutcome::Refreshed { group, report });
+            return Ok(Some(AddOutcome::Refreshed { group, report }));
         }
+        let resource = source.as_ref().map_or(input, |(url, _)| url.as_str());
         let opts = RunOpts {
             source: Source::Ui,
-            resource: Some(import_resource(&url, device, into.as_ref()).into()),
-            cancel: Some(cancel),
+            resource: Some(import_resource(resource, device, into.as_ref()).into()),
+            cancel: Some(cancel.clone()),
             timeout: Some(ctx.deadline),
             ..RunOpts::default()
         };
         let (servers, fetcher) = (self.clone(), ctx.fetcher.clone());
+        let Some((url, wrapped)) = source else {
+            let pasted = input.to_owned();
+            return ctx
+                .ops
+                .run(FeatureKind::Import, opts, move |lease| async move {
+                    // Parsing may outlive the caller, but it never writes. The operation retains
+                    // its resource until the worker drains; only the live lease can commit.
+                    let report = lease
+                        .wait(async move {
+                            tokio::task::spawn_blocking(move || parse::parse_text(&pasted)).await
+                        })
+                        .await?
+                        .map_err(AppError::internal)?
+                        .map_err(|_| parse::too_large(text::MAX_INPUT_BYTES))?;
+                    if cancel.is_cancelled() {
+                        return Err(AppError::cancelled());
+                    }
+                    if report.profiles.is_empty() {
+                        return Err(parse::no_profiles(&report));
+                    }
+                    let target = AddTarget::Keys {
+                        group: into,
+                        device,
+                    };
+                    let added = lease.commit(|| {
+                        servers.commit_import(report.profiles, target, false, None, legacy_selected)
+                    })?;
+                    Ok(added.map(|added| AddOutcome::Added {
+                        report: added,
+                        skipped: report.skipped,
+                        providers: Vec::new(),
+                    }))
+                })
+                .await;
+        };
         let mut request = FetchRequest::new(url.clone(), device);
         request.send_hwid = send_hwid;
         request.headers = headers;
@@ -150,12 +185,17 @@ impl Servers {
                     route,
                     from_link: request.from_link,
                 });
-                let added = lease.commit(|| servers.add_marked(profiles, target, hidden, first))?;
-                Ok(AddOutcome::Added {
+                if cancel.is_cancelled() {
+                    return Err(AppError::cancelled());
+                }
+                let added = lease.commit(|| {
+                    servers.commit_import(profiles, target, hidden, first, legacy_selected)
+                })?;
+                Ok(added.map(|added| AddOutcome::Added {
                     report: added,
                     skipped,
                     providers,
-                })
+                }))
             })
             .await
     }

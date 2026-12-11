@@ -156,7 +156,14 @@ fn first_subscription_snapshot_contains_link_provenance() {
         from_link: true,
     };
     let report = s
-        .add_marked(three(), sub(FEED, ClientDevice::Pc), false, Some(first))
+        .commit_import(
+            three(),
+            sub(FEED, ClientDevice::Pc),
+            false,
+            Some(first),
+            None,
+        )
+        .unwrap()
         .unwrap();
     assert_eq!(events.try_recv().unwrap(), ServersEvent::Changed);
     assert_eq!(

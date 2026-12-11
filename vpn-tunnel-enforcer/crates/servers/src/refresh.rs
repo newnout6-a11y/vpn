@@ -17,7 +17,7 @@ use vpnte_profiles::model::Skipped;
 
 use crate::legacy::LegacyDirect;
 use crate::model::{FetchOutcome, GroupId, ServerGroup, ServersDoc};
-use crate::store::{AddReport, SelectBy, Servers, ServersEvent};
+use crate::store::{AddReport, Servers, ServersEvent};
 use crate::subscription::{Fetched, ProviderFetch, SubscriptionFetcher};
 
 mod add;
@@ -302,19 +302,8 @@ impl Servers {
         // A migrated subscription keeps sending the HWID the old app sent (its device slot).
         let mut options = AddOptions::new(None, ClientDevice::Pc);
         options.send_hwid = true;
-        let outcome = self
-            .add_from_input_with(ctx, input, options, cancel)
-            .await?;
-        if let AddOutcome::Added { report, .. } = &outcome
-            && let Some(first) = &report.selected
-            && let Some(id) = report
-                .added
-                .get(direct.selected.min(report.added.len().saturating_sub(1)))
-            && id != first
-        {
-            self.select(id, SelectBy::User)?;
-        }
-        Ok(Some(outcome))
+        self.import_input(ctx, input, options, cancel, Some(direct.selected))
+            .await
     }
 
     /// One background pass: purges the archive past 30 days, then refreshes the due groups as
@@ -388,15 +377,11 @@ impl Servers {
     }
 }
 
-/// Single-flight key of an import: the same URL for the same device and target is one operation.
-fn import_resource(url: &Url, device: ClientDevice, into: Option<&GroupId>) -> String {
+/// Single-flight key of an import. Neither pasted keys nor URLs go into the operation log.
+fn import_resource(input: &str, device: ClientDevice, into: Option<&GroupId>) -> String {
     let mut hash = Sha256::new();
     let device = format!("{device:?}");
-    for part in [
-        url.as_str(),
-        device.as_str(),
-        into.map_or("", GroupId::as_str),
-    ] {
+    for part in [input, device.as_str(), into.map_or("", GroupId::as_str)] {
         hash.update(part.as_bytes());
         hash.update([0]);
     }
