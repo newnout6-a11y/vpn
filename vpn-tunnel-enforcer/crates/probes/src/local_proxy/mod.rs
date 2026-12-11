@@ -71,6 +71,38 @@ pub struct ScanOptions {
     pub skip_pids: Vec<u32>,
 }
 
+/// Keep source priority, excluding this application's own local endpoints.
+fn upstream_candidates(
+    configs: Vec<Candidate>,
+    system: Vec<Candidate>,
+    rows: &[ListenerRow],
+    options: &ScanOptions,
+) -> Vec<Candidate> {
+    let mut pids = options.skip_pids.clone();
+    pids.push(std::process::id());
+    let listeners = listener_candidates(rows, &pids, &options.skip_ports);
+    let mut candidates = merge([configs, system, listeners, typical_candidates()]);
+
+    // WinINet can point straight back to our own proxy. The settings and
+    // typical-port groups must respect the same exclusions as the listener
+    // table. An IPv6 wildcard may accept IPv4 traffic too.
+    let own: Vec<_> = rows
+        .iter()
+        .filter(|row| pids.contains(&row.pid))
+        .map(|row| row.local)
+        .collect();
+    candidates.retain(|candidate| {
+        let addr = candidate.addr;
+        !options.skip_ports.contains(&addr.port())
+            && !own.iter().any(|local| {
+                local.port() == addr.port()
+                    && (local.ip().to_canonical() == addr.ip().to_canonical()
+                        || (local.ip().is_unspecified() && (local.is_ipv6() || addr.is_ipv4())))
+            })
+    });
+    candidates
+}
+
 /// One full scan of the system, budget [`SCAN_BUDGET`].
 pub async fn scan(options: ScanOptions) -> Option<LocalProxy> {
     let deadline = Instant::now() + SCAN_BUDGET;
@@ -78,20 +110,15 @@ pub async fn scan(options: ScanOptions) -> Option<LocalProxy> {
         let roots = config_roots();
         let configs = tokio::task::spawn_blocking(move || scan_configs(&roots));
         let system = tokio::task::spawn_blocking(|| SystemProxy::read().candidates());
-        let listeners = tokio::task::spawn_blocking(move || {
-            let mut pids = options.skip_pids.clone();
-            pids.push(std::process::id());
-            listener_rows()
-                .map(|rows| listener_candidates(&rows, &pids, &options.skip_ports))
-                .unwrap_or_default()
-        });
+        let listeners = tokio::task::spawn_blocking(listener_rows);
         let (configs, system, listeners) = tokio::join!(configs, system, listeners);
-        merge([
+        let rows = listeners.ok().and_then(Result::ok).unwrap_or_default();
+        upstream_candidates(
             configs.unwrap_or_default(),
             system.unwrap_or_default(),
-            listeners.unwrap_or_default(),
-            typical_candidates(),
-        ])
+            &rows,
+            &options,
+        )
     };
     let candidates = timeout_at(deadline, gather).await.ok()?;
     let (winner, kind) = timeout_at(deadline, pick(candidates)).await.ok()??;

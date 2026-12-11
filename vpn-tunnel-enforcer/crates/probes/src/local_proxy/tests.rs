@@ -156,6 +156,64 @@ fn system_proxy_order_and_proxy_enable_gate() {
     assert_eq!(ports, vec![8118, 8888, 10809]);
 }
 
+/// A Soft session sets WinINet to its own mixed inbound. A config, system
+/// hint or fallback must never put the same endpoint back into the list.
+#[test]
+fn own_ports_stay_excluded_across_all_sources() {
+    let options = ScanOptions {
+        skip_ports: vec![7890, 2080, 10808, 21987],
+        ..ScanOptions::default()
+    };
+    let found = upstream_candidates(
+        config_candidates("mixed-port: 7890\nsocks-port: 45678", "test.yaml"),
+        text_candidates("127.0.0.1:2080;[::1]:21987", &Source::System("test".into())),
+        &[],
+        &options,
+    );
+    assert_eq!(found[0].addr, lo(45678));
+    assert!(
+        found
+            .iter()
+            .all(|c| !options.skip_ports.contains(&c.addr.port()))
+    );
+}
+
+/// Ignore hints about a process we own even if the hint outranks the
+/// listener table. An unrelated listener on a different IP still qualifies.
+#[test]
+fn own_listener_pid_excludes_loopback_aliases_in_hints() {
+    let this = std::process::id();
+    let app = this.wrapping_add(1);
+    let options = ScanOptions {
+        skip_ports: Vec::new(),
+        skip_pids: vec![app],
+    };
+    let rows = [
+        row(lo(10808), app, "app.exe"),
+        row("0.0.0.0:7890".parse().unwrap(), this, "app.exe"),
+        row("[::]:2080".parse().unwrap(), app, "app.exe"),
+        row("[::1]:12345".parse().unwrap(), app, "app.exe"),
+        row("192.0.2.1:45678".parse().unwrap(), app, "app.exe"),
+    ];
+    let found = upstream_candidates(
+        config_candidates("mixed-port: 7890\nsocks-port: 45678", "test.yaml"),
+        text_candidates(
+            "127.0.0.1:10808;[::1]:12345;[::1]:2080;[::1]:10808",
+            &Source::System("test".into()),
+        ),
+        &rows,
+        &options,
+    );
+    let has = |addr| found.iter().any(|c| c.addr == addr);
+    for port in [10808, 7890, 2080] {
+        assert!(!has(lo(port)), "must skip port {port}");
+    }
+    assert!(!has("[::1]:12345".parse().unwrap()));
+    assert!(!has("[::1]:2080".parse().unwrap()));
+    assert!(has("[::1]:10808".parse().unwrap()));
+    assert!(has(lo(45678)));
+}
+
 fn row(local: SocketAddr, pid: u32, process: &str) -> ListenerRow {
     ListenerRow {
         local,
