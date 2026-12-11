@@ -472,6 +472,30 @@ impl Env {
 }
 
 #[tokio::test]
+async fn manual_paste_imports_known_socks_aliases_not_generic_web_addresses() {
+    let e = env();
+    let input = "SoCkS5://one.example:1080#One Server\nsecond: (socks5h://two.example:1080#Two).\nhttps://sub.example:443/feed";
+    let AddOutcome::Added {
+        report, skipped, ..
+    } = e.paste(input, ClientDevice::Pc).await.unwrap()
+    else {
+        panic!("manual keys should not trigger a subscription fetch")
+    };
+    assert!(e.group(&report.group).is_manual());
+    assert_eq!((report.added.len(), skipped.len()), (2, 0));
+    let rows = e.rows();
+    assert_eq!(
+        rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+        ["One Server", "Two"]
+    );
+    for row in rows {
+        let expected =
+            vpnte_profiles::uri::parse_uri(&format!("socks://{}:1080", row.server)).unwrap();
+        assert_eq!(row.identity(), Some(expected.identity()));
+    }
+}
+
+#[tokio::test]
 async fn clipped_json_preserves_an_overdue_feed_row_until_a_complete_answer() {
     let e = env();
     let other = serde_json::json!({

@@ -55,6 +55,11 @@ fn excerpts_are_redacted() {
             "vless://h.example:443",
         ),
         ("vmess://eyJhZGQiOiJoLmV4YW1wbGUifQ==#Node", "vmess://…"),
+        (
+            "socks5h://user@h.example:80/order/@SECRET",
+            "socks5h://h.example:80…",
+        ),
+        ("ssr://h.example:80/@SECRET", "ssr://…"),
         ("ss://bWV0aG9kOnBhc3M@1.2.3.4:8388/#n", "ss://1.2.3.4:8388…"),
         (
             "trojan://p@h.example:443/SECRET-PATH?type=ws",

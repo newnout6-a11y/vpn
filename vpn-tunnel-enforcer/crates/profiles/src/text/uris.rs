@@ -13,6 +13,8 @@ pub const URI_SCHEMES: &[&str] = &[
     "ss",
     "ssr",
     "socks",
+    "socks5",
+    "socks5h",
     "hysteria2",
     "hy2",
     "hysteria",

@@ -45,13 +45,16 @@ pub fn excerpt(line: &str) -> String {
     let head = line.trim().split(['?', '#']).next().unwrap_or_default();
     let excerpt = match head.split_once("://") {
         Some((scheme, rest)) => {
-            let host = rest.rsplit_once('@').map_or("", |(_, host)| host);
+            // Never interpret an @ *inside the path* as the start of the host.
+            // If an ambiguous base64 userinfo contains '/', omit the host as well.
+            let (authority, path) = parts::split_once(rest, '/');
+            let host = authority.rsplit_once('@').map_or("", |(_, host)| host);
             // A path can be an access token, and in a broken line whatever follows a stray `@`
             // can be a password: only characters an authority holds are shown.
             let end = host
                 .find(|c: char| !(c.is_alphanumeric() || ".-_:[]%".contains(c)))
                 .unwrap_or(host.len());
-            let cut = if end < host.len() || host.is_empty() {
+            let cut = if path.is_some() || end < host.len() || host.is_empty() {
                 "…"
             } else {
                 ""
