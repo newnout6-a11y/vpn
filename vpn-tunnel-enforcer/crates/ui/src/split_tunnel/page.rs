@@ -59,10 +59,13 @@ pub fn SplitTunnelPage() -> Element {
         let api = api.clone();
         move |_| {
             let api = api.clone();
+            let previous = query.peek().clone();
             add_job.start(move |_| async move {
                 match api.add_app().await {
-                    // A new row the search would hide: clear the search so it is seen.
-                    Ok(Some(app)) if !matches(&app, &query.peek()) => query.set(String::new()),
+                    // Reveal the new row unless the user has since changed the search.
+                    Ok(Some(app)) if *query.peek() == previous && !matches(&app, &previous) => {
+                        query.set(String::new())
+                    }
                     Ok(_) => {}
                     Err(err) => toasts.failed(&Msg::new("splitTunneling.addFailed"), &err),
                 }
@@ -216,13 +219,18 @@ fn BypassCommand() -> Element {
     let mut text = use_signal(String::new);
     let mut outcome = use_signal(|| None::<Result<String, Msg>>);
     let submit = move || {
-        let raw = text.peek().trim().to_owned();
+        let submitted = text.peek().clone();
+        let raw = submitted.trim().to_owned();
         if raw.is_empty() {
             return;
         }
         let api = api.clone();
         job.start(move |_| async move {
-            match api.add_process(raw).await {
+            let result = api.add_process(raw).await;
+            if *text.peek() != submitted {
+                return Ok(());
+            }
+            match result {
                 Ok(app) => {
                     tracing::info!("process bypass added");
                     text.set(String::new());
@@ -337,7 +345,7 @@ fn AppRow(app: SplitApp) -> Element {
     let pick = {
         let (api, id, current) = (api.clone(), app.id.clone(), app.rule);
         move |rule: AppRule| {
-            if rule == current || rule_job.running() {
+            if rule == current || rule_job.running() || remove_job.running() {
                 return;
             }
             pending.set(Some(rule));
@@ -355,6 +363,9 @@ fn AppRow(app: SplitApp) -> Element {
     let remove = {
         let (api, id) = (api.clone(), app.id.clone());
         move |_| {
+            if rule_job.running() || remove_job.running() {
+                return;
+            }
             let (api, id) = (api.clone(), id.clone());
             remove_job.start(move |_| async move {
                 if let Err(err) = api.remove(id).await {

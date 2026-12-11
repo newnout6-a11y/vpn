@@ -3,7 +3,7 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use dioxus::core::NoOpMutations;
+use dioxus::core::{AttributeValue, ElementId, Mutation, Mutations, NoOpMutations};
 use dioxus::prelude::*;
 
 /// Runs `rounds` rounds of "wait for work (at most `step_ms`), then render": enough for spawned
@@ -92,4 +92,53 @@ pub(crate) fn click(dom: &VirtualDom, id: dioxus::core::ElementId) {
     ));
     let event = dioxus::core::Event::new(Rc::new(data) as Rc<dyn std::any::Any>, true);
     dom.runtime().handle_event("click", event, id);
+}
+
+fn text(dom: &VirtualDom, key: &str) -> String {
+    dom.in_runtime(|| crate::lang::translate_now(key, &[]))
+}
+
+pub(crate) fn attr(dom: &VirtualDom, edits: &Mutations, name: &str, key: &str) -> ElementId {
+    let expected = text(dom, key);
+    edits
+        .edits
+        .iter()
+        .find_map(|m| match m {
+            Mutation::SetAttribute {
+                name: n,
+                value: AttributeValue::Text(v),
+                id,
+                ..
+            } if *n == name && v == &expected => Some(*id),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no {name} for {key}"))
+}
+
+pub(crate) fn button(dom: &VirtualDom, edits: &Mutations, key: &str) -> ElementId {
+    let label = text(dom, key);
+    let mut last = None;
+    for m in &edits.edits {
+        match m {
+            Mutation::SetAttribute {
+                name: "class",
+                value: AttributeValue::Text(v),
+                id,
+                ..
+            } if v.starts_with("w-btn ") => last = Some(*id),
+            Mutation::CreateTextNode { value, .. } if value == &label => {
+                return last.expect("button");
+            }
+            _ => {}
+        }
+    }
+    panic!("no button for {key}")
+}
+
+pub(crate) fn input(dom: &VirtualDom, id: ElementId, value: &str) {
+    let data = dioxus::html::PlatformEventData::new(Box::new(
+        dioxus::html::SerializedFormData::new(value.to_owned(), Vec::new()),
+    ));
+    let event = dioxus::core::Event::new(Rc::new(data) as Rc<dyn std::any::Any>, true);
+    dom.runtime().handle_event("input", event, id);
 }

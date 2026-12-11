@@ -19,19 +19,31 @@ pub fn RoutingPanel(offers: Vec<RoutingOffer>) -> Element {
     let import_job = use_job::<()>();
     let mut text = use_signal(String::new);
     let mut preview = use_signal(|| None::<RoutingPreview>);
+    // Identify an edit without retaining a second copy of the pasted profile.
+    let mut revision = use_signal(|| 0u64);
     // A calm result line, or the reason a value was not read.
     let mut outcome = use_signal(|| None::<Result<String, Msg>>);
 
     let show = {
         let api = api.clone();
         move |source: RoutingSource| {
+            if preview_job.running() || import_job.running() {
+                return;
+            }
+            // Invalidate the previous token synchronously, including clicks
+            // queued before the button disappears on the next render.
+            let (mut shown, mut feedback) = (preview, outcome);
+            shown.set(None);
+            feedback.set(None);
+            let submitted = *revision.peek();
             let api = api.clone();
             preview_job.start(move |_| async move {
-                match api.preview_routing(source).await {
-                    Ok(next) => {
-                        outcome.set(None);
-                        preview.set(Some(next));
-                    }
+                let result = api.preview_routing(source).await;
+                if submitted != *revision.peek() {
+                    return Ok(());
+                }
+                match result {
+                    Ok(next) => preview.set(Some(next)),
                     Err(err) if err.kind == ErrorKind::Cancelled => {}
                     Err(err) => {
                         preview.set(None);
@@ -45,9 +57,23 @@ pub fn RoutingPanel(offers: Vec<RoutingOffer>) -> Element {
     let import = {
         let api = api.clone();
         move |token: u64| {
+            let current = move || {
+                preview
+                    .peek()
+                    .as_ref()
+                    .is_some_and(|p| p.token == token && p.changes())
+            };
+            if preview_job.running() || import_job.running() || !current() {
+                return;
+            }
             let api = api.clone();
             import_job.start(move |_| async move {
-                match api.import_routing(token).await {
+                let result = api.import_routing(token).await;
+                // The approved write finishes, but can't erase a later draft.
+                if !current() {
+                    return Ok(());
+                }
+                match result {
                     Ok(done) => {
                         preview.set(None);
                         text.set(String::new());
@@ -94,7 +120,10 @@ pub fn RoutingPanel(offers: Vec<RoutingOffer>) -> Element {
                         // A failed subscription preview is not about the (blank) input.
                         invalid: !blank && matches!(&*outcome.read(), Some(Err(_))),
                         oninput: move |v: String| {
+                            let next = revision.peek().wrapping_add(1);
+                            revision.set(next);
                             text.set(v);
+                            preview.set(None);
                             outcome.set(None);
                         },
                         on_enter: move |()| enter(),
@@ -115,7 +144,11 @@ pub fn RoutingPanel(offers: Vec<RoutingOffer>) -> Element {
                         preview: shown,
                         busy: import_job.running(),
                         on_import: import.clone(),
-                        on_cancel: move |()| preview.set(None),
+                        on_cancel: move |()| {
+                            if !import_job.running() {
+                                preview.set(None);
+                            }
+                        },
                     }
                 }
                 match outcome() {
@@ -173,7 +206,7 @@ pub(super) fn done_msgs(done: RoutingImported) -> Vec<Msg> {
     }
     if parts.is_empty() {
         parts.push(Msg::new("splitTunneling.routing.nothingAdded"));
-    } else {
+    } else if done.added > 0 || done.smart_ru_on {
         if done.added > 0 {
             parts.push(Msg::new("splitTunneling.routing.whereRules"));
         }

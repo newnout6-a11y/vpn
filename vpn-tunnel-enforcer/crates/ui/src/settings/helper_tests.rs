@@ -195,7 +195,7 @@ async fn reverting_during_save_still_requires_the_next_explicit_save() {
 
 mod overlapping_edits {
     use super::*;
-    use crate::test_support::{click, settle};
+    use crate::test_support::{attr, button, click, input, settle};
     use dioxus::core::{AttributeValue, ElementId, Mutation, Mutations};
     use std::time::Duration;
 
@@ -211,51 +211,6 @@ mod overlapping_edits {
         let mut mount = Mutations::default();
         dom.rebuild(&mut mount);
         (dom, demo, mount)
-    }
-
-    fn attr(dom: &VirtualDom, edits: &Mutations, name: &str, key: &str) -> ElementId {
-        let expected = text(dom, key);
-        edits
-            .edits
-            .iter()
-            .find_map(|m| match m {
-                Mutation::SetAttribute {
-                    name: n,
-                    value: AttributeValue::Text(v),
-                    id,
-                    ..
-                } if *n == name && v == &expected => Some(*id),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("no {name} for {key}"))
-    }
-
-    fn button(dom: &VirtualDom, edits: &Mutations, key: &str) -> ElementId {
-        let label = text(dom, key);
-        let mut last = None;
-        for m in &edits.edits {
-            match m {
-                Mutation::SetAttribute {
-                    name: "class",
-                    value: AttributeValue::Text(v),
-                    id,
-                    ..
-                } if v.starts_with("w-btn ") => last = Some(*id),
-                Mutation::CreateTextNode { value, .. } if value == &label => {
-                    return last.expect("button");
-                }
-                _ => {}
-            }
-        }
-        panic!("no button for {key}")
-    }
-
-    fn input(dom: &VirtualDom, id: ElementId, value: &str) {
-        let data = dioxus::html::PlatformEventData::new(Box::new(
-            dioxus::html::SerializedFormData::new(value.to_owned(), Vec::new()),
-        ));
-        let event = dioxus::core::Event::new(Rc::new(data) as Rc<dyn std::any::Any>, true);
-        dom.runtime().handle_event("input", event, id);
     }
 
     async fn finish(dom: &mut VirtualDom) {

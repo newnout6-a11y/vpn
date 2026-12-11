@@ -338,3 +338,241 @@ fn import_result_line() {
         [Msg::new("splitTunneling.routing.nothingAdded")]
     );
 }
+
+mod overlap {
+    use super::*;
+    use crate::test_support::{attr, button, click, input, settle};
+    use crate::widgets::Toasts;
+    use dioxus::core::{AttributeValue, ElementId, Mutation, Mutations};
+    use std::time::Duration;
+
+    fn root() -> Element {
+        Toasts::use_provider();
+        rsx! { SplitTunnelPage {} }
+    }
+
+    fn start(scene: &str) -> (VirtualDom, Rc<DemoSplitTunnel>, Mutations) {
+        crate::test_locales::init_locales();
+        dioxus::html::set_event_converter(Box::new(dioxus::html::SerializedHtmlEventConverter));
+        let demo = Rc::new(DemoSplitTunnel::new(scene));
+        let mut dom =
+            VirtualDom::new(root).with_root_context(demo.clone() as Rc<dyn SplitTunnelApi>);
+        let mut mount = Mutations::default();
+        dom.rebuild(&mut mount);
+        (dom, demo, mount)
+    }
+
+    async fn finish(dom: &mut VirtualDom) -> Mutations {
+        settle(dom, 3, 10).await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let mut seen = Mutations::default();
+        for _ in 0..5 {
+            let _ = tokio::time::timeout(Duration::from_millis(20), dom.wait_for_work()).await;
+            dom.render_immediate(&mut seen);
+        }
+        seen
+    }
+
+    fn text_shown(dom: &VirtualDom, seen: &Mutations, key: &str) -> bool {
+        let label = dom.in_runtime(|| crate::lang::translate_now(key, &[]));
+        seen.edits.iter().any(|m| matches!(m, Mutation::CreateTextNode{value,..} | Mutation::SetText{value,..} if value == &label))
+    }
+
+    const OFF: &str = "happ://routing/off";
+
+    // "empty" has no subscription offer with a second, identically labelled
+    // Show button; these events must exercise the pasted-profile path.
+    fn routing_inputs(dom: &VirtualDom, mount: &Mutations) -> (ElementId, ElementId) {
+        (
+            attr(
+                dom,
+                mount,
+                "placeholder",
+                "splitTunneling.routing.placeholder",
+            ),
+            button(dom, mount, "splitTunneling.routing.show"),
+        )
+    }
+
+    async fn plan(dom: &mut VirtualDom, field: ElementId, show: ElementId) -> ElementId {
+        input(dom, field, "profile");
+        settle(dom, 3, 10).await;
+        click(dom, show);
+        let seen = finish(dom).await;
+        button(dom, &seen, "splitTunneling.routing.import")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_preview_cannot_return_for_edited_input() {
+        let (mut dom, _demo, mount) = start("empty");
+        let (field, show) = routing_inputs(&dom, &mount);
+        input(&dom, field, "profile");
+        settle(&mut dom, 3, 10).await;
+        click(&dom, show);
+        settle(&mut dom, 3, 10).await;
+        input(&dom, field, OFF);
+        let seen = finish(&mut dom).await;
+        assert!(!text_shown(&dom, &seen, "splitTunneling.routing.import"));
+        click(&dom, show);
+        let seen = finish(&mut dom).await;
+        assert!(text_shown(&dom, &seen, "splitTunneling.routing.off"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn edit_invalidates_previous_token_before_the_button_rerenders() {
+        let (mut dom, demo, mount) = start("empty");
+        let (field, show) = routing_inputs(&dom, &mount);
+        let import = plan(&mut dom, field, show).await;
+        input(&dom, field, OFF);
+        click(&dom, import);
+        finish(&mut dom).await;
+        let after = demo
+            .preview_routing(RoutingSource::Pasted("probe".into()))
+            .await
+            .unwrap();
+        assert!(
+            after.smart_ru.unwrap().turn_on,
+            "the old plan must not have been applied"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn approved_import_does_not_clear_a_new_draft() {
+        let (mut dom, demo, mount) = start("empty");
+        let (field, show) = routing_inputs(&dom, &mount);
+        let import = plan(&mut dom, field, show).await;
+        click(&dom, import);
+        settle(&mut dom, 3, 10).await;
+        input(&dom, field, OFF);
+        finish(&mut dom).await;
+        click(&dom, show);
+        let seen = finish(&mut dom).await;
+        assert!(text_shown(&dom, &seen, "splitTunneling.routing.off"));
+        let after = demo
+            .preview_routing(RoutingSource::Pasted("probe".into()))
+            .await
+            .unwrap();
+        assert!(
+            !after.smart_ru.unwrap().turn_on,
+            "the confirmed plan must finish"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adding_a_process_keeps_the_next_typed_value() {
+        let (mut dom, demo, mount) = start("empty");
+        let field = attr(
+            &dom,
+            &mount,
+            "placeholder",
+            "splitTunneling.bypassCommandPlaceholder",
+        );
+        let add = button(&dom, &mount, "splitTunneling.bypassCommandAdd");
+        input(&dom, field, "first");
+        settle(&mut dom, 3, 10).await;
+        click(&dom, add);
+        settle(&mut dom, 3, 10).await;
+        input(&dom, field, "second");
+        finish(&mut dom).await;
+        click(&dom, add);
+        finish(&mut dom).await;
+        let state = demo.state();
+        let snapshot = state.borrow();
+        let rows = snapshot.apps.ready().unwrap();
+        for name in ["first.exe", "second.exe"] {
+            assert!(rows.iter().any(|a| a.path == name), "{name}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_file_picker_does_not_clear_new_search() {
+        let (mut dom, demo, mount) = start("empty");
+        let field = attr(
+            &dom,
+            &mount,
+            "placeholder",
+            "splitTunneling.searchPlaceholder",
+        );
+        let add = button(&dom, &mount, "splitTunneling.addApp");
+        click(&dom, add);
+        settle(&mut dom, 3, 10).await;
+        input(&dom, field, "Firefox");
+        let seen = finish(&mut dom).await;
+        assert!(
+            demo.state()
+                .borrow()
+                .apps
+                .ready()
+                .unwrap()
+                .iter()
+                .any(|a| a.name == "Spotify")
+        );
+        assert!(!seen.edits.iter().any(|m| matches!(m, Mutation::SetAttribute {name:"value",id,value:AttributeValue::Text(v),..} if *id == field && v.is_empty())));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_row_edit_and_removal_do_not_race_before_next_render() {
+        let (mut dom, demo, mount) = start("full");
+        let find = |name: &str, expected: &str| {
+            mount
+                .edits
+                .iter()
+                .find_map(|m| match m {
+                    Mutation::SetAttribute {
+                        name: n,
+                        value: AttributeValue::Text(v),
+                        id,
+                        ..
+                    } if *n == name && v == expected => Some(*id),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no {name}"))
+        };
+        let first = demo.state().borrow().apps.ready().unwrap()[0].clone();
+        assert_eq!(first.rule, AppRule::Vpn);
+        let label = dom.in_runtime(|| {
+            crate::lang::translate_now("splitTunneling.removeItem", &[("name", first.name)])
+        });
+        let direct = find("data-rule", "Direct");
+        let remove = find("aria-label", &label);
+        click(&dom, direct);
+        click(&dom, remove);
+        finish(&mut dom).await;
+        let rule = || {
+            demo.state()
+                .borrow()
+                .apps
+                .ready()
+                .unwrap()
+                .iter()
+                .find(|r| r.id == first.id)
+                .map(|r| r.rule)
+        };
+        assert_eq!(rule(), Some(AppRule::Direct));
+        click(&dom, remove);
+        finish(&mut dom).await;
+        assert_eq!(rule(), None);
+    }
+
+    #[tokio::test]
+    async fn off_never_arms_import_even_with_leftover_rows() {
+        let demo = DemoSplitTunnel::new("full").instant();
+        let mut plan = demo
+            .preview_routing(RoutingSource::Pasted("profile".into()))
+            .await
+            .unwrap();
+        assert!(plan.changes());
+        plan.off = true;
+        assert!(!plan.changes());
+    }
+
+    #[test]
+    fn only_over_limit_does_not_claim_a_next_connection_change() {
+        let messages = super::super::routing_panel::done_msgs(RoutingImported {
+            over_limit: 2,
+            ..RoutingImported::default()
+        });
+        assert!(messages.iter().any(|m| m.key.ends_with("overLimit")));
+        assert!(!messages.iter().any(|m| m.key.ends_with("nextConnect")));
+    }
+}

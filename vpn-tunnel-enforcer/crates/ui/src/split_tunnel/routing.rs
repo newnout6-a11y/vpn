@@ -157,7 +157,7 @@ pub struct RoutingPreview {
 impl RoutingPreview {
     /// The import would change something.
     pub fn changes(&self) -> bool {
-        !self.add.is_empty() || self.smart_ru.as_ref().is_some_and(|s| s.turn_on)
+        !self.off && (!self.add.is_empty() || self.smart_ru.as_ref().is_some_and(|s| s.turn_on))
     }
 }
 
