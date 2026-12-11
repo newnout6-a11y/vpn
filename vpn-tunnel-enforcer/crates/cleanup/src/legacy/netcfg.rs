@@ -6,15 +6,14 @@
 //! from `netcfgx.h` (every method in vtable order; only some are called).
 #![allow(non_snake_case, clippy::upper_case_acronyms)]
 
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::net::Ipv4Addr;
 
 use windows::Win32::Foundation::{HWND, WIN32_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
-    ConvertInterfaceGuidToLuid, DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1,
-    DNS_SETTING_NAMESERVER,
+    DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_NAMESERVER,
 };
-use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -377,12 +376,13 @@ pub(crate) fn static_dns(guid: GUID) -> Res<Vec<Ipv4Addr>> {
     }
     // SAFETY: NameServer is null or a NUL-terminated string owned by `settings`.
     let text = match settings.NameServer.is_null() {
-        true => String::new(),
-        false => unsafe { settings.NameServer.to_string() }.unwrap_or_default(),
+        true => Ok(String::new()),
+        false => unsafe { settings.NameServer.to_string() }
+            .map_err(|_| "invalid NameServer text".to_string()),
     };
     // SAFETY: filled by GetInterfaceDnsSettings, freed once.
     unsafe { free(&mut settings) };
-    parse_name_servers(&text)
+    parse_name_servers(&text?)
 }
 
 /// `NameServer` lists are separated by commas, semicolons or blanks.
@@ -434,16 +434,10 @@ pub(crate) fn flush_resolver_cache() {
     }
 }
 
-/// The adapter still exists: its GUID maps to a LUID whose interface row carries that GUID.
-pub(crate) fn present(guid: GUID) -> bool {
-    let mut luid = NET_LUID_LH::default();
-    // SAFETY: valid in / out pointers.
-    if unsafe { ConvertInterfaceGuidToLuid(&guid, &mut luid) }.0 != 0 {
-        return false;
-    }
-    // SAFETY: plain integer view of the LUID union.
-    let value = unsafe { luid.Value };
-    matches!(vpnte_winnet::counters::read(value), Ok(Some(row)) if row.guid == guid.to_u128())
+/// Which adapters still exist, including inactive ones. Only a successful, complete
+/// interface-table read can confirm absence; GUID-to-LUID conversion errors cannot.
+pub(crate) fn interfaces() -> Res<HashSet<GUID>> {
+    vpnte_winnet::adapters::interface_guids().map_err(|e| format!("GetIfTable2: {e}"))
 }
 
 #[cfg(test)]
@@ -469,9 +463,14 @@ mod tests {
     #[test]
     fn reads_real_bindings_and_dns() {
         let adapters = vpnte_winnet::adapters::inventory().expect("adapter inventory");
+        let present = interfaces().expect("interface table");
         let mut checked = 0;
         for adapter in adapters.iter().filter(|a| a.physical) {
-            assert!(present(adapter.guid), "{} not present", adapter.alias);
+            assert!(
+                present.contains(&adapter.guid),
+                "{} not present",
+                adapter.alias
+            );
             match ipv6_binding(adapter.guid) {
                 Ok(state) => {
                     assert_eq!(state, Some(adapter.ipv6_enabled), "{}", adapter.alias);
@@ -483,9 +482,7 @@ mod tests {
                 static_dns(adapter.guid).expect("static DNS read");
             }
         }
-        assert!(!present(GUID::from_u128(
-            0x0bad0bad_0000_4000_8000_000000000001
-        )));
+        assert!(!present.contains(&GUID::from_u128(0x0bad0bad_0000_4000_8000_000000000001)));
         assert_eq!(
             ipv6_binding(GUID::from_u128(0x0bad0bad_0000_4000_8000_000000000001)),
             Ok(None)

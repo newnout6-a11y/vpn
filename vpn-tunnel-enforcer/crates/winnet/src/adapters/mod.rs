@@ -38,6 +38,12 @@ pub use tun::{
 };
 pub use watch::{NetChange, NetChangeKind, watch_network};
 
+/// Returns the GUIDs in a complete IP Helper table, including inactive interfaces.
+/// An unreadable table is not proof that an adapter is gone.
+pub fn interface_guids() -> windows::core::Result<std::collections::HashSet<windows::core::GUID>> {
+    Ok(ffi::if_rows()?.into_iter().map(|row| row.guid).collect())
+}
+
 /// Our TUN's IPv4 (sing-box side, also the gateway) in its /30. Disguised as "another LAN" on
 /// purpose: anti-VPN scanners flag unusual subnets such as the old `172.19.0.1/30`.
 pub const TUN_V4: Ipv4Net = Ipv4Net::new_assert(Ipv4Addr::new(192, 168, 250, 253), 30);
