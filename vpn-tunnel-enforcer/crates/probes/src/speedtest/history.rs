@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vpnte_core::store::Document;
 
-use super::{Egress, SpeedResult};
+use super::{Egress, SpeedPath, SpeedResult};
 
 /// Rows kept.
 pub const MAX_HISTORY: usize = 50;
@@ -74,8 +74,18 @@ fn legacy_row(row: &Value) -> Option<SpeedResult> {
         upload_mbps: number(row, "uploadMbps"),
         latency_ms: number(row, "latencyMs")
             .map_or(0, |ms| ms.round().min(f64::from(u32::MAX)) as u32),
+        jitter_ms: None,
+        latency_samples: None,
         server_name: text("serverName").unwrap_or_default(),
+        upload_server: None,
         profile_used: text("profileUsed").filter(|p| p != "Unknown"),
+        path: SpeedPath::Tunnel,
+        download_streams: None,
+        upload_streams: None,
+        download_estimate: false,
+        upload_estimate: false,
+        data_bytes: None,
+        connections: None,
         egress,
         transport_warning: None,
     })
@@ -94,8 +104,18 @@ mod tests {
             download_mbps: 10.0,
             upload_mbps: Some(5.0),
             latency_ms: 40,
+            jitter_ms: Some(3),
+            latency_samples: Some(10),
             server_name: "Cloudflare".into(),
+            upload_server: Some("Cloudflare".into()),
             profile_used: None,
+            path: SpeedPath::Direct,
+            download_streams: Some(8),
+            upload_streams: Some(4),
+            download_estimate: false,
+            upload_estimate: false,
+            data_bytes: Some(20_000_000),
+            connections: Some(1),
             egress: Egress::Match,
             transport_warning: None,
         }
@@ -132,6 +152,10 @@ mod tests {
         assert_eq!(doc.history[1].egress, Egress::NotChecked);
         assert_eq!(doc.history[1].profile_used, None);
         assert_eq!(doc.history[1].latency_ms, 80);
+        assert_eq!(
+            (doc.history[0].path, doc.history[0].jitter_ms),
+            (SpeedPath::Tunnel, None)
+        );
         let json = serde_json::to_value(&doc).unwrap();
         assert_eq!(json["history"][0]["downloadMbps"], json!(93.41));
         assert_eq!(
@@ -140,5 +164,28 @@ mod tests {
         );
         assert!(json["history"][0].get("transportWarning").is_none());
         assert_eq!(serde_json::from_value::<SpeedTests>(json).unwrap(), doc);
+    }
+
+    /// A row of the first Rust format (no path, jitter, streams or bytes) reads as a tunnel run
+    /// without those figures; a new row keeps them through a save.
+    #[test]
+    fn rows_without_the_new_figures() {
+        let old = json!({"history": [{"id": "x", "timestamp": 1, "downloadMbps": 5.0,
+            "uploadMbps": null, "latencyMs": 40, "serverName": "Cloudflare",
+            "profileUsed": null, "egress": {"kind": "match"}}]});
+        let doc: SpeedTests = serde_json::from_value(old).unwrap();
+        let first = &doc.history[0];
+        assert_eq!(first.path, SpeedPath::Tunnel);
+        assert_eq!(
+            (first.jitter_ms, first.download_streams, first.data_bytes),
+            (None, None, None)
+        );
+        let new = SpeedTests {
+            history: vec![row(7)],
+        };
+        let json = serde_json::to_value(&new).unwrap();
+        assert_eq!(json["history"][0]["path"], json!("direct"));
+        assert_eq!(json["history"][0]["jitterMs"], json!(3));
+        assert_eq!(serde_json::from_value::<SpeedTests>(json).unwrap(), new);
     }
 }

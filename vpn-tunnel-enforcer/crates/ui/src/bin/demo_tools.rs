@@ -1,9 +1,11 @@
 //! `demo_tools`: the Availability and Speed test pages inside the shell, over the demo APIs.
 //! Flags: `--theme light|dark|system`, `--lang ru|en`, `--size WxH`, `--page availability|
 //! speedtest` (start page, default availability), `--scene <name>`: `connected` (default: tunnel
-//! up, saved history), `off` (tunnel down), `empty` (no history), `history-error` (the saved
-//! history could not be read), `mismatch` (the next speed test sees another exit IP), `fail`
-//! (the next speed test fails during the download).
+//! up, saved history), `off` (tunnel down: the speed test runs direct), `other-vpn` (tunnel down,
+//! another VPN carries the traffic), `held` (the VPN reconnects: Start waits, the line says
+//! why), `empty` (no history), `history-error` (the saved history could not be read),
+//! `mismatch` (the next speed test sees another exit IP), `fail` (the next speed test fails
+//! during the download).
 #![windows_subsystem = "windows"]
 
 use std::rc::Rc;
@@ -17,7 +19,7 @@ use vpnte_ui::launch::{DemoArgs, LaunchOptions, launch};
 use vpnte_ui::pages::{Page, PageRegistry};
 use vpnte_ui::shell::Shell;
 use vpnte_ui::speedtest::demo::{DemoOutcome, DemoSpeedTest};
-use vpnte_ui::speedtest::{SpeedTestApi, SpeedTestPage, SpeedTestState};
+use vpnte_ui::speedtest::{SpeedPath, SpeedTestApi, SpeedTestPage, SpeedTestState};
 
 fn main() {
     let args = DemoArgs::parse();
@@ -36,7 +38,13 @@ fn main() {
 
 /// The two fake backends for a scene.
 fn demo_apis(scene: &str) -> (Rc<dyn AvailabilityApi>, Rc<dyn SpeedTestApi>) {
-    let tunnel = scene != "off";
+    let tunnel = !matches!(scene, "off" | "other-vpn" | "held");
+    // Without a tunnel the speed test measures the line itself, or the other VPN carrying it.
+    let path = match scene {
+        "other-vpn" => SpeedPath::OtherVpn,
+        _ if tunnel => SpeedPath::Tunnel,
+        _ => SpeedPath::Direct,
+    };
     let (availability, speed) = match scene {
         "empty" => (
             DemoAvailability::with_state(AvailabilityState {
@@ -44,7 +52,7 @@ fn demo_apis(scene: &str) -> (Rc<dyn AvailabilityApi>, Rc<dyn SpeedTestApi>) {
                 ..Default::default()
             }),
             DemoSpeedTest::with_state(SpeedTestState {
-                tunnel_running: true,
+                path: SpeedPath::Tunnel,
                 ..Default::default()
             }),
         ),
@@ -57,7 +65,9 @@ fn demo_apis(scene: &str) -> (Rc<dyn AvailabilityApi>, Rc<dyn SpeedTestApi>) {
                     history_error: error.clone(),
                 }),
                 DemoSpeedTest::with_state(SpeedTestState {
-                    tunnel_running: true,
+                    path: SpeedPath::Tunnel,
+                    profile: None,
+                    hold: None,
                     history: Vec::new(),
                     history_error: error,
                 }),
@@ -65,13 +75,17 @@ fn demo_apis(scene: &str) -> (Rc<dyn AvailabilityApi>, Rc<dyn SpeedTestApi>) {
         }
         "mismatch" => (
             DemoAvailability::new(tunnel),
-            DemoSpeedTest::new(tunnel).with_outcome(DemoOutcome::Mismatch),
+            DemoSpeedTest::new(path).with_outcome(DemoOutcome::Mismatch),
         ),
         "fail" => (
             DemoAvailability::new(tunnel),
-            DemoSpeedTest::new(tunnel).with_outcome(DemoOutcome::Fail),
+            DemoSpeedTest::new(path).with_outcome(DemoOutcome::Fail),
         ),
-        _ => (DemoAvailability::new(tunnel), DemoSpeedTest::new(tunnel)),
+        "held" => (
+            DemoAvailability::new(tunnel),
+            DemoSpeedTest::new(path).with_hold(Msg::new("ui.tools.demo.hold")),
+        ),
+        _ => (DemoAvailability::new(tunnel), DemoSpeedTest::new(path)),
     };
     (Rc::new(availability), Rc::new(speed))
 }

@@ -258,6 +258,12 @@ impl HandshakeBudget {
             .collect()
     }
 
+    /// Reservations of `endpoint` still in its window (tests: what the budget saw).
+    #[cfg(test)]
+    pub(crate) fn reserved(&self, endpoint: &Endpoint) -> usize {
+        self.slots.lock().get(endpoint).map_or(0, |s| s.at.len())
+    }
+
     fn release(&self, endpoint: &Endpoint, at: Instant) {
         if let Some(slots) = self.slots.lock().get_mut(endpoint) {
             slots.at.retain(|&s| s != at);

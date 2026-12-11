@@ -312,6 +312,8 @@ pub struct DashboardView {
     pub conn: vpnte_view::swiss::ConnView,            // projection of the tunnel lifecycle snapshot
     pub exit: vpnte_view::identity::ExitIp,           // public / exit address from the IP monitor
     pub exit_country: Option<String>,                 // ISO alpha-2 of exit.geo (flag coin)
+    pub exit_check: Option<vpnte_view::labels::ExitCheck>, // p-fix-connectlive: the exit reads in
+                                                      // numbers; the exit block ticks 1 s while `failed`
     pub firewall: vpnte_view::labels::FirewallStatus, // kill-switch read-back
     pub leak: Verdict,                                // last leak check; NotChecked = none
     pub soft_mode: bool, pub smart_ru: bool,          // settings (apply on the next connect)
@@ -328,6 +330,13 @@ pub struct DashboardView {
                                                       // outside the live region; `ui.dashboard.provingSlot`)
     pub same_exit: SameExit,                          // exit == the address without us, explained: one calm line
                                                       // `SameExit::key()` (never the leak card)
+    pub steps: Option<vpnte_view::swiss::steps::StepsView>, // p-connect-live: the operation's steps in
+                                                      // place of the ruler (one cell per step: number, label,
+                                                      // time; running ticks every 100 ms, waiting counts down,
+                                                      // failed in the signal colour with its reason; ended:
+                                                      // «Подключено за 2,1 с» + the steps folded); `None` =
+                                                      // the ruler as before. With steps the caption's slot
+                                                      // countdown is left to the handshake step.
 }
 pub enum SameExit { No, OtherVpn, Server }  // p-live2: another VPN here (`ui.dashboard.sameExit`); p-wire5 L10-7:
     // our exit proof saw this server leave from that address (`ui.dashboard.sameExitServer`)
@@ -384,6 +393,11 @@ pub struct ServersView { pub rows: Vec<ServerRowView>, pub active_id: Option<Str
     pub tun_running: bool /*flip clears panel pings*/, pub locked: bool /*op or switch in flight*/ }
 pub struct ServerRowView { id, name, country: Option<String>, protocol: Option<String>, ping, health_latency: Option<u32>,
     health: vpnte_view::identity::ServerHealth, checked_at: Option<UnixMs> }
+// a row reads «Netherlands · Amsterdam» over «работает · 9 мин назад» / «не отвечает · 2 мин назад» /
+// «не проверялся», the ping «166 мс» on the right; hover: what the key check sent and how long the
+// answer took, and what the ping measured (address of the server outside the tunnel, or the check's
+// latency). Rules: panels::rules::{server_lines, age, health_texts, ping_title}, ServerLine::{status,
+// ping_text, ping_hover} (p-speed-live).
 pub struct ProxiesView { pub rows: Vec<ProxyRowView>, pub choices: Vec<ProxyChoice> }
 pub struct ProxyRowView { slot: u16, process_running, ready: bool, health: ProxyHealth, profile_name, country,
     proxy_url: Option<String>, port: Option<u16>, latency_ms: Option<u32>, last_error: Option<Msg>,
@@ -828,15 +842,28 @@ pub trait AvailabilityApi: 'static {     // root component AvailabilityPage
     async fn clear_history(&self) -> AppResult<()>;
 }
 pub trait SpeedTestApi: 'static {       // root component SpeedTestPage
-    fn state(&self) -> watch::Receiver<SpeedTestState>;      // { tunnel_running, history: Vec<SpeedResult>, history_error }
+    fn state(&self) -> watch::Receiver<SpeedTestState>;      // { path, profile, hold: Option<Msg>, history: Vec<SpeedResult>, history_error }
     async fn run(&self, progress: watch::Sender<SpeedProgress>, cancel: CancellationToken) -> AppResult<SpeedResult>;
-}                                       // no tunnel = Conflict; result saved before returning
+}   // over the session's path (no session: the line itself); session or path changed mid-run =
+    // Conflict; a held state (`hold`: a connect, a pause, a closed kill switch) = Conflict with that
+    // line, and the page keeps Start off with it as the reason; result saved before returning
+pub enum SpeedPath { Tunnel, Proxy, Direct, OtherVpn }   // said before the run (`next_run`) and in the result; ours()
+pub struct SpeedProgress { percent, phase, path, server: Option<String>,
+    latency: Option<LiveLatency { ms, jitter_ms: Option<u32>, samples }>,
+    live: Option<LiveTransfer { mbps, bytes, streams, elapsed_ms }>, download_mbps: Option<f64>,
+    slot_at: Option<UnixMs> }   // a wait for the next connection to the VPN server, counted down; Clone
+pub struct SpeedResult { .., jitter_ms /* None below 2 samples */, latency_samples, upload_server,
+    profile_used: Option<String>, path, download_streams, upload_streams,
+    download_estimate, upload_estimate /* «≈»: the byte cap came before the rate settled */,
+    data_bytes, connections, egress, plain_http }
 ```
 Types: `UrlCheck`, `UrlVerdict`, `PathReport` (+ `DnsStage`, `TcpStage`, `TlsStage`, `HttpStage`,
 `PathSource`), `GeoInfo`, `RoutingReport`, `RoutingVerdict`; `SpeedResult`, `SpeedProgress`,
 `SpeedPhase`, `Egress { Changed, Direct, NotChecked }`. Pure helpers take the language explicitly:
 `format_age(Lang, now, then)`, `stage_rows(Lang, &PathReport)`, `format_date_time(Lang, ts, &TimeZone)`,
-`verdict_look`, `routing_look`, `path_status`, `egress_look`, `phase_key`, `fmt_mbps`. An unusable
+`verdict_look`, `routing_look`, `path_status`, `egress_look`, `phase_key`, `fmt_mbps`; the speed
+page's `path_keys`, `next_run`, `live_line(Lang, &SpeedProgress, now)`, `result_line`,
+`method_line`, `figure(mbps, estimate)` (p-speed-live, p-fix-speedlive). An unusable
 link is `ErrorKind::Validation`. Demos: `availability::demo::DemoAvailability`,
 `speedtest::demo::DemoSpeedTest`. No backend package has a native STUN / UDP egress probe yet.
 

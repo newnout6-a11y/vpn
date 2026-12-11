@@ -1,7 +1,6 @@
-//! Pure arithmetic of the speed test: throughput, latency median, progress percent, egress
-//! comparison.
+//! Pure arithmetic of the speed test: throughput units, latency median and jitter, progress
+//! percent, egress comparison.
 use std::net::IpAddr;
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use vpnte_base::Msg;
@@ -9,23 +8,42 @@ use vpnte_core::net::unmap;
 
 use super::SpeedPhase;
 
-/// Megabits per second, rounded to 2 decimals; the window is at least 1 ms.
-pub fn mbps(bytes: u64, elapsed: Duration) -> f64 {
-    let secs = elapsed.as_secs_f64().max(0.001);
-    let mbps = bytes as f64 * 8.0 / secs / 1_000_000.0;
-    (mbps * 100.0).round() / 100.0
+/// Megabits per second from bits per second, rounded to 2 decimals.
+pub fn mbps(bps: u64) -> f64 {
+    (bps as f64 / 10_000.0).round() / 100.0
 }
 
-/// Latency from timed samples: with three or more, the min and max are dropped and the middle
-/// of the rest is taken; with one or two, the middle (upper) sample. `None` without samples.
-pub fn latency_ms(mut samples: Vec<u32>) -> Option<u32> {
-    samples.sort_unstable();
-    let pool = if samples.len() >= 3 {
-        &samples[1..samples.len() - 1]
-    } else {
-        &samples[..]
-    };
-    pool.get(pool.len() / 2).copied()
+/// Latency figures of a run, from requests on a warm connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Latency {
+    /// Median round trip.
+    pub ms: u32,
+    /// Mean difference between consecutive round trips (how much the delay wanders); `None`
+    /// with a single sample: there is nothing to compare (b5: never a measured-looking 0).
+    pub jitter_ms: Option<u32>,
+    /// Timed requests behind the figures.
+    pub samples: u8,
+}
+
+/// Median (the upper middle for an even count) and jitter (mean absolute difference of
+/// consecutive samples, in the order taken, from two samples on) of the timed round trips;
+/// `None` without samples.
+pub fn latency(samples: &[u32]) -> Option<Latency> {
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let ms = *sorted.get(sorted.len() / 2)?;
+    let steps: Vec<u64> = samples
+        .windows(2)
+        .map(|w| u64::from(w[0].abs_diff(w[1])))
+        .collect();
+    let jitter = (!steps.is_empty())
+        .then(|| (steps.iter().sum::<u64>() as f64 / steps.len() as f64).round() as u32);
+    Some(Latency {
+        ms,
+        jitter_ms: jitter,
+        samples: u8::try_from(samples.len()).unwrap_or(u8::MAX),
+    })
 }
 
 /// Progress percent of a phase at `ratio` (0..=1) of its work: download 5..=50, upload
@@ -104,21 +122,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mbps_is_rounded_and_floored() {
-        assert_eq!(mbps(1_250_000, Duration::from_secs(1)), 10.0);
-        assert_eq!(mbps(1_000, Duration::from_secs(3)), 0.0);
-        assert_eq!(mbps(123_456, Duration::from_millis(1000)), 0.99);
-        // Zero elapsed counts as 1 ms.
-        assert_eq!(mbps(125, Duration::ZERO), 1.0);
+    fn mbps_is_rounded() {
+        assert_eq!(mbps(10_000_000), 10.0);
+        assert_eq!(mbps(2_666), 0.0);
+        assert_eq!(mbps(987_648), 0.99);
+        assert_eq!(mbps(2_194_999), 2.19);
     }
 
+    /// The median of warm round trips and the jitter between consecutive ones (the order
+    /// matters for jitter, not for the median). b5: one sample has a median but no jitter.
     #[test]
-    fn latency_drops_extremes() {
-        assert_eq!(latency_ms(vec![50, 10, 30, 20, 40]), Some(30));
-        assert_eq!(latency_ms(vec![100, 1, 7]), Some(7));
-        assert_eq!(latency_ms(vec![9, 3]), Some(9));
-        assert_eq!(latency_ms(vec![4]), Some(4));
-        assert_eq!(latency_ms(Vec::new()), None);
+    fn latency_median_and_jitter() {
+        let l = latency(&[50, 10, 30, 20, 40]).unwrap();
+        assert_eq!((l.ms, l.jitter_ms, l.samples), (30, Some(23), 5));
+        let steady = latency(&[166, 168, 165, 167, 166, 170]).unwrap();
+        assert_eq!((steady.ms, steady.jitter_ms), (167, Some(2)));
+        assert_eq!(latency(&[9, 3]).unwrap().ms, 9);
+        assert_eq!(
+            latency(&[4]).unwrap(),
+            Latency {
+                ms: 4,
+                jitter_ms: None,
+                samples: 1
+            }
+        );
+        assert_eq!(latency(&[]), None);
     }
 
     #[test]

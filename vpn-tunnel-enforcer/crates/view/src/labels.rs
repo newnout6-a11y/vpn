@@ -4,10 +4,14 @@
 use std::net::IpAddr;
 
 use vpnte_base::Msg;
-use vpnte_base::types::Verdict;
+use vpnte_base::types::{UnixMs, Verdict};
 
 use crate::identity::{ExitIp, ServerHealth, visible_leak};
 use crate::swiss::{Busy, ConnView, TunnelState};
+
+mod exit_check;
+
+pub use exit_check::ExitCheck;
 
 /// The status caption (`role=status`, and the power button's text while busy), first match:
 /// cancelling, switching, connecting, disconnecting, a faulted tunnel, proxy down, degraded,
@@ -295,6 +299,8 @@ pub struct SubLine {
     pub alert: bool,
     /// Country for the flag coin before the text (geo line only).
     pub flag: Option<String>,
+    /// What answered the exit's latest read, after the text («· ответ ipify за 420 мс»).
+    pub extra: Option<Msg>,
 }
 
 impl SubLine {
@@ -304,6 +310,7 @@ impl SubLine {
             dash: false,
             alert: false,
             flag: None,
+            extra: None,
         }
     }
 
@@ -331,8 +338,16 @@ pub struct ExitLine {
 /// The exit-IP block. Mid-transition or with a faulted tunnel nothing about the exit is proven
 /// (D-29: exposure wording only when settled off): the address is dim and the sub-line is the
 /// status text. The snapshot keeps the previous exit IP during a protected transition, so
-/// «ваш провайдер» under it would be false.
-pub fn exit_line(conn: &ConnView, exit: &ExitIp) -> ExitLine {
+/// «ваш провайдер» under it would be false. Connected, the sub-line says the exit's reads in
+/// numbers (`check`, p-fix-connectlive): who answered and how fast, «проверено 40 с назад»
+/// while a read gets no answer and the last pass is recent (the app keeps the verdict then),
+/// «нет ответа 3 мин» once the reads failed longer; ages at `now`.
+pub fn exit_line(
+    conn: &ConnView,
+    exit: &ExitIp,
+    check: Option<&ExitCheck>,
+    now: UnixMs,
+) -> ExitLine {
     let connected = conn.connected();
     let leak = exit.ip.is_some() && visible_leak(conn, exit);
     let neutral = conn.swiss_busy() || (!leak && conn.state.faulted());
@@ -346,10 +361,24 @@ pub fn exit_line(conn: &ConnView, exit: &ExitIp) -> ExitLine {
             SubLine::dashed("dashboard.ipChangedUnverified")
         }
         Some(_) if connected && exit.verdict == Verdict::NotChecked => {
-            SubLine::dashed("dashboard.ipNotChecked")
+            match check.filter(|c| c.failed).and_then(|c| c.no_answer(now)) {
+                Some(text) => SubLine {
+                    dash: true,
+                    ..SubLine::plain(text)
+                },
+                None => SubLine::dashed("dashboard.ipNotChecked"),
+            }
         }
         Some(_) if connected && exit.verdict == Verdict::Ok => {
-            geo_line(exit).unwrap_or_else(|| SubLine::plain(Msg::new("dashboard.swissViaVpn")))
+            let held = check.filter(|c| c.failed).and_then(|c| c.checked_ago(now));
+            match held {
+                Some(text) => SubLine::plain(text),
+                None => SubLine {
+                    extra: check.and_then(ExitCheck::answer),
+                    ..geo_line(exit)
+                        .unwrap_or_else(|| SubLine::plain(Msg::new("dashboard.swissViaVpn")))
+                },
+            }
         }
         _ if connected => SubLine::plain(Msg::new("dashboard.swissIpDetecting")),
         _ => SubLine::plain(Msg::new("dashboard.swissIpYourIsp")),
@@ -438,8 +467,8 @@ pub fn node_meta(protocol: Option<&str>, ping: Option<u32>, health: ServerHealth
     let protocol = protocol.filter(|p| !p.is_empty()).map(str::to_uppercase);
     let (with_protocol, bare) = match (ping, health) {
         (Some(_), _) => ("view.identity.metaPing", "view.identity.ping"),
-        (None, ServerHealth::Offline) => ("view.identity.metaOffline", "dashboard.swissOffline"),
-        (None, _) => ("view.identity.metaUnchecked", "dashboard.swissUnchecked"),
+        (None, ServerHealth::Offline) => ("view.identity.metaOffline", "view.identity.offline"),
+        (None, _) => ("view.identity.metaUnchecked", "view.identity.unchecked"),
     };
     let mut msg = Msg::new(if protocol.is_some() {
         with_protocol
@@ -453,18 +482,6 @@ pub fn node_meta(protocol: Option<&str>, ping: Option<u32>, health: ServerHealth
         msg = msg.arg("ms", ms);
     }
     msg
-}
-
-/// Health cell of a server row: offline, not checked, or online with the age of the last check
-/// (`minutes_ago` from [`crate::fmt::minutes_ago`]).
-pub fn health_label(health: ServerHealth, minutes_ago: Option<u64>) -> Msg {
-    match (health, minutes_ago) {
-        (ServerHealth::Offline, _) => Msg::new("swiss.offline"),
-        (ServerHealth::Unknown, _) => Msg::new("swiss.unchecked"),
-        (ServerHealth::Online, None) => Msg::new("swiss.online"),
-        (ServerHealth::Online, Some(0)) => Msg::new("swiss.justNow"),
-        (ServerHealth::Online, Some(n)) => Msg::new("swiss.minAgo").arg("n", n),
-    }
 }
 
 /// The kill-switch banner's text.

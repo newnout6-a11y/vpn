@@ -66,7 +66,13 @@ fn report(items: Vec<CheckItem>) -> CheckReport {
 /// the old `Warn` said beside it.
 #[test]
 fn the_calm_exit_is_not_checked_and_no_leak() {
-    let (exit, _) = project::exit_ip(&connected(), &read(HOME, IpVerdict::Failed), None, Lang::Ru);
+    let (exit, _) = project::exit_ip(
+        &connected(),
+        &read(HOME, IpVerdict::Failed),
+        None,
+        Lang::Ru,
+        false,
+    );
     let calm = project::calm_exit(exit);
     assert!(!calm.leak);
     assert_eq!(calm.verdict, Verdict::NotChecked);

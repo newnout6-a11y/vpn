@@ -37,6 +37,7 @@ mod recovery;
 mod slot_wait;
 mod spawn;
 mod start;
+mod steps;
 mod stop;
 mod switch_ops;
 mod watchdog;

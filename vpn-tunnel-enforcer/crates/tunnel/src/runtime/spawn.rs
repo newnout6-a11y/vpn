@@ -178,5 +178,7 @@ pub(super) fn running_status(s: &Session, attempt: u8) -> TunStatus {
         listed_only: Some(s.listed_only),
         proven_exit: s.exit,
         proof_waits_until: None,
+        // `Actor::publish` keeps the steps of the operation that brought it up.
+        steps: None,
     }
 }

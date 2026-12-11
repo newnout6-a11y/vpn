@@ -1,6 +1,34 @@
 {
   "ui": {
     "panels": {
+      "server": {
+        "state": {
+          "up": "working",
+          "down": "not answering",
+          "unchecked": "not checked yet"
+        },
+        "age": {
+          "now": "just now",
+          "minutes": "{{n}} min ago",
+          "hours": "{{n}} h ago",
+          "days": "{{n}} d ago"
+        },
+        "title": {
+          "up": "Last key check: a request through this server was answered in {{ms}} ms.",
+          "upNoTime": "Last key check: a request through this server was answered.",
+          "down": "Last key check: a request through this server got no answer.",
+          "unchecked": "This server's key has not been checked yet."
+        },
+        "ping": {
+          "ms": "{{ms}} ms",
+          "measured": "Ping to the server's address, outside the tunnel: {{ms}} ms. Click to measure again.",
+          "check": "Latency of the last key check: {{ms}} ms. Click to measure the ping.",
+          "noAnswer": "The server's address did not answer the ping. Click to try again.",
+          "running": "Measuring the ping…",
+          "none": "No ping measured yet. Click to measure."
+        },
+        "best": "Lowest ping in the list."
+      },
       "proxy": {
         "title": "External proxies",
         "stopAll": "stop all",

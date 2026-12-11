@@ -17,31 +17,48 @@ use vpnte_profiles::emit_singbox::SingBoxFragment;
 
 use super::engines::Engines;
 
-/// Resolves the names `fragment` dials and pins them; returns what the user must be told (a
-/// last known address stands in, or a name stays with sing-box's lookup).
+/// What [`pin_native`] did: what the user must be told (a last known address stands in, or a
+/// name stays with sing-box's lookup), and whether every dialed name was pinned ahead.
+pub(super) struct Pinned {
+    pub warnings: Vec<Msg>,
+    pub ahead: bool,
+}
+
+/// Resolves the names `fragment` dials and pins them.
 pub(super) async fn pin_native(
     engines: &dyn Engines,
     fragment: &mut SingBoxFragment,
     op: &CancellationToken,
-) -> AppResult<Vec<Msg>> {
+) -> AppResult<Pinned> {
     let names = dialed_names(fragment);
     if names.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Pinned {
+            warnings: Vec::new(),
+            ahead: true,
+        });
     }
+    let left = || Pinned {
+        warnings: vec![Msg::new("tunnel.runtime.serverNotPreResolved")],
+        ahead: false,
+    };
     let resolved = match engines.resolve(&names, ResolvePath::Direct, op).await {
         Ok(resolved) => resolved,
         Err(ResolveFault::Cancelled) => return Err(AppError::cancelled()),
         Err(fault) => {
             tracing::warn!(error = %fault, "native server name not pre-resolved; sing-box looks it up over DoH");
-            return Ok(vec![Msg::new("tunnel.runtime.serverNotPreResolved")]);
+            return Ok(left());
         }
     };
-    let mut warnings: Vec<Msg> = resolved.warning.into_iter().collect();
     if !pin(fragment, &resolved.addrs) {
         tracing::warn!("a native server name keeps sing-box's own lookup");
-        warnings.push(Msg::new("tunnel.runtime.serverNotPreResolved"));
+        let mut pinned = left();
+        pinned.warnings.splice(0..0, resolved.warning);
+        return Ok(pinned);
     }
-    Ok(warnings)
+    Ok(Pinned {
+        warnings: resolved.warning.into_iter().collect(),
+        ahead: true,
+    })
 }
 
 /// The host names the fragment's dialers connect to (deduplicated, in order).

@@ -268,23 +268,107 @@ fn server_lines_match_the_reference_panel() {
     assert_eq!(best, ["srv-de-fra"]);
     assert!(lines[0].selected && !lines[0].muted);
     assert!(lines[5].muted && !lines[5].selected);
+    let up = Msg::new("ui.panels.server.state.up");
+    assert_eq!((&lines[0].state, &lines[0].age), (&up, &Some(age(3))));
     assert_eq!(
-        lines[0].health_text,
-        Msg::new("swiss.minAgo").arg("n", 3_u64)
+        lines[0].health_title,
+        Msg::new("ui.panels.server.title.up").arg("ms", 38)
     );
+    assert_eq!(lines[3].age, Some(age(12)));
+    assert_eq!(lines[4].state, Msg::new("ui.panels.server.state.unchecked"));
+    assert_eq!(lines[4].age, None);
+    assert_eq!(lines[5].state, Msg::new("ui.panels.server.state.down"));
+    assert_eq!(lines[5].age, Some(age(5)));
     assert_eq!(
-        lines[3].health_text,
-        Msg::new("swiss.minAgo").arg("n", 12_u64)
+        lines[5].health_title,
+        Msg::new("ui.panels.server.title.down")
     );
-    assert_eq!(lines[4].health_text, Msg::new("swiss.unchecked"));
-    assert_eq!(lines[5].health_text, Msg::new("swiss.offline"));
     assert_eq!(lines[4].ping, None);
+    assert_eq!(lines[4].ping_title, Msg::new("ui.panels.server.ping.none"));
+    assert_eq!(
+        lines[1].ping_title,
+        Msg::new("ui.panels.server.ping.measured").arg("ms", 31)
+    );
     assert_eq!(lines[1].country.as_deref(), Some("DE"));
     let mut just = reference();
     just.rows[0].checked_at = Some(NOW - 10_000);
     just.rows[0].health = ServerHealth::Online;
     let line = &server_lines(&just, &LocalPings::default(), NOW)[0];
-    assert_eq!(line.health_text, Msg::new("swiss.justNow"));
+    assert_eq!(line.age, Some(Msg::new("ui.panels.server.age.now")));
+}
+
+/// Ages read as minutes, hours or days ago; the ping cell says which measurement it shows.
+#[test]
+fn ages_and_ping_sources() {
+    let key = |m: u64| age(m).key.to_string();
+    assert_eq!(key(0), "ui.panels.server.age.now");
+    assert_eq!(
+        age(9),
+        Msg::new("ui.panels.server.age.minutes").arg("n", 9_u64)
+    );
+    assert_eq!(age(59).key, "ui.panels.server.age.minutes");
+    assert_eq!(
+        age(60),
+        Msg::new("ui.panels.server.age.hours").arg("n", 1_u64)
+    );
+    assert_eq!(
+        age(1439),
+        Msg::new("ui.panels.server.age.hours").arg("n", 23_u64)
+    );
+    assert_eq!(
+        age(3 * 1440 + 5),
+        Msg::new("ui.panels.server.age.days").arg("n", 3_u64)
+    );
+    let check = Msg::new("ui.panels.server.ping.check").arg("ms", 420);
+    assert_eq!(ping_title(None, None, Some(420)), check);
+    let noanswer = Msg::new("ui.panels.server.ping.noAnswer");
+    assert_eq!(
+        ping_title(Some(LocalPing::Done(None)), Some(40), Some(420)),
+        noanswer
+    );
+    let measured = Msg::new("ui.panels.server.ping.measured").arg("ms", 55);
+    assert_eq!(
+        ping_title(Some(LocalPing::Done(Some(55))), Some(40), None),
+        measured
+    );
+    let running = Msg::new("ui.panels.server.ping.running");
+    assert_eq!(ping_title(Some(LocalPing::Pinging), None, None), running);
+    let (state, title) = health_texts(ServerHealth::Online, None);
+    assert_eq!(state.key, "ui.panels.server.state.up");
+    assert_eq!(title.key, "ui.panels.server.title.upNoTime");
+}
+
+/// The row in the owner's words (15.11): what the status means and when it was checked, the
+/// ping with its unit, and on hover what was checked, what answered and what the ping measured.
+#[test]
+fn row_texts_read_in_full() {
+    crate::test_locales::init_locales();
+    let ru = |m: &Msg| m.render(vpnte_base::i18n::Lang::Ru);
+    let mut view = reference();
+    view.rows[0].checked_at = Some(NOW - 9 * MIN);
+    view.rows[5].checked_at = Some(NOW - 2 * MIN);
+    let lines = server_lines(&view, &LocalPings::default(), NOW);
+    assert_eq!(lines[0].status(ru), "работает · 9 мин назад");
+    assert_eq!(lines[5].status(ru), "не отвечает · 2 мин назад");
+    assert_eq!(lines[4].status(ru), "не проверялся");
+    assert_eq!(lines[0].ping_text(ru), "38 мс");
+    assert_eq!(lines[4].ping_text(ru), "—");
+    assert_eq!(
+        ru(&lines[0].health_title),
+        "Последняя проверка ключа: запрос через этот сервер получил ответ за 38 мс."
+    );
+    assert_eq!(
+        ru(&lines[5].health_title),
+        "Последняя проверка ключа: запрос через этот сервер остался без ответа."
+    );
+    assert_eq!(
+        lines[1].ping_hover(ru),
+        "Лучший пинг в списке. Пинг до адреса сервера напрямую: 31 мс. Нажмите, чтобы измерить снова."
+    );
+    assert_eq!(
+        lines[4].ping_hover(ru),
+        "Пинг ещё не измерялся. Нажмите, чтобы измерить."
+    );
 }
 
 /// Local pings (`SwissPanels.tsx:143-194`): an in-flight ping hides the number, a result

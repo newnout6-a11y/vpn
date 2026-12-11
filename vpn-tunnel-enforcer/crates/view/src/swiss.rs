@@ -9,6 +9,8 @@ use vpnte_base::types::{UnixMs, Verdict};
 use crate::MascotPhase;
 use crate::identity::{ExitIp, visible_leak};
 
+pub mod steps;
+
 /// Stable lifecycle state of our tunnel (transitions are separate, see [`Transition`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TunnelState {
@@ -211,40 +213,53 @@ pub enum SwissState {
 /// then hazards (leak > alert > blocked > degraded), then verification. SECURE needs a connected,
 /// healthy tunnel with a passed IP check.
 pub fn derive_swiss_state(i: &SwissInput) -> SwissState {
+    derive_swiss_cause(i).0
+}
+
+/// [`derive_swiss_state`] with the rule that decided it, for the log line of every change of the
+/// big word (p-fix-connectlive): plain English, never an address.
+pub fn derive_swiss_cause(i: &SwissInput) -> (SwissState, &'static str) {
     use SwissState::*;
     if i.cancelling {
-        return Cancel;
+        return (Cancel, "cancelling");
     }
     if i.switching {
-        return Switch;
+        return (Switch, "switching server");
     }
     if i.connecting {
-        return Linking;
+        return (Linking, "connecting");
     }
     if i.disconnecting {
-        return Closing;
+        return (Closing, "disconnecting");
     }
     if i.restarting {
-        return Restart;
+        return (Restart, "restarting");
     }
     // A leak only counts while connected.
     if i.connected && i.leak {
-        return Leak;
+        return (Leak, "the exit read shows the real address");
     }
     // Not gated by `connected`: an unknown tunnel alerts even when off.
     if i.tunnel_state.faulted() {
-        return Alert;
+        return (Alert, "tunnel faulted");
     }
     if i.connected && i.proxy_down {
-        return Blocked;
+        return (Blocked, "proxy down");
     }
     if i.connected && i.degraded {
-        return Degraded;
+        return (Degraded, "degraded");
+    }
+    if i.connected && i.verdict == Verdict::Warn {
+        return (Verify, "the exit changed");
     }
     if i.connected && i.verdict != Verdict::Ok {
-        return Verify;
+        return (Verify, "the exit is not checked");
     }
-    if i.connected { Secure } else { Exposed }
+    if i.connected {
+        (Secure, "connected, exit checked")
+    } else {
+        (Exposed, "not connected")
+    }
 }
 
 impl SwissState {

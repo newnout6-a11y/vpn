@@ -8,16 +8,17 @@
 //! The session follows «Не через прокси» ([`follow`]): the engine re-reads the rules at every
 //! restart, crash restarts included, so an entry the rules no longer justify is taken out of the
 //! running session at once instead of at the next connection (owner answer 4, pbypass-a1).
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use vpnte_automation::tweaks::{
     DevTargets, Feature, Journal, ProxyOwner, Soft, Target, Val, env, sysproxy,
 };
-use vpnte_base::types::{Level, Notice, ProxyKind};
+use vpnte_base::types::{Level, Notice, ProxyKind, UnixMs, now_ms};
 use vpnte_base::{AppError, AppResult, ErrorKind, Msg};
 use vpnte_core::net::HostPort;
 use vpnte_core::store::Store;
@@ -39,6 +40,26 @@ static SESSION: Mutex<Option<Applied>> = Mutex::new(None);
 
 /// The follower task (started with the first session; again after its runtime ended).
 static FOLLOWER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+/// The system-proxy step of the last Proxy-mode connect (p-connect-live): the start page shows
+/// it after the runtime's own steps. One per process, like the system proxy.
+static PROXY_STEP: LazyLock<watch::Sender<Option<ProxyStep>>> =
+    LazyLock::new(|| watch::Sender::new(None));
+
+/// When the session's system proxy was written and how it went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProxyStep {
+    pub started_at: UnixMs,
+    /// How long the write took, once it ended.
+    pub ms: Option<u64>,
+    /// It holds; `false`: the write failed (the lifecycle reports why).
+    pub ok: bool,
+}
+
+/// The system-proxy step for the start page.
+pub(crate) fn proxy_steps() -> watch::Receiver<Option<ProxyStep>> {
+    PROXY_STEP.subscribe()
+}
 
 /// First wait before a failed follower write is tried again; it doubles per try.
 const RETRY: Duration = Duration::from_secs(5);
@@ -77,6 +98,44 @@ pub(super) struct SoftTweaks {
 }
 
 impl SoftTweaks {
+    /// Writes the Soft tweaks for `addr` (`SoftProxy::apply` times it as a step).
+    async fn apply_now(&self, addr: &str, kind: ProxyKind) -> AppResult<()> {
+        let addr = host_port(addr)?;
+        let _writes = WRITES.lock().await;
+        // Before the first write, so a crash halfway through is covered as well.
+        if tokio::task::spawn_blocking(crash_watch::arm).await.is_err() {
+            tracing::warn!("crash watcher start panicked");
+        }
+        let dev = self.doc.read(|d| d.dev_targets);
+        let report = match self.soft.apply(addr.clone(), kind, dev).await {
+            Ok(report) => report,
+            Err(e) => {
+                self.follow_journal().await;
+                return Err(e);
+            }
+        };
+        if !report.not_detected.is_empty() {
+            tracing::info!(skipped = ?report.not_detected, "soft: selected dev tools not installed");
+        }
+        if !report.dropped.is_complete() {
+            tracing::warn!(
+                failed = report.dropped.failed.len(),
+                "soft: deselected dev tools not restored"
+            );
+        }
+        *SESSION.lock() = Some(Applied {
+            soft: self.soft.clone(),
+            journal: self.journal.clone(),
+            addr,
+            kind,
+            dev,
+        });
+        follow();
+        self.watch_proxy();
+        self.read_back().await;
+        Ok(())
+    }
+
     /// Restores every Soft value still journalled; `Err` keeps the rest journalled for a retry.
     /// Values the user changed since are kept, and the user is told so.
     pub async fn restore(&self) -> AppResult<()> {
@@ -263,40 +322,14 @@ impl SoftProxy for SoftTweaks {
     }
 
     async fn apply(&self, addr: &str, kind: ProxyKind) -> AppResult<()> {
-        let addr = host_port(addr)?;
-        let _writes = WRITES.lock().await;
-        // Before the first write, so a crash halfway through is covered as well.
-        if tokio::task::spawn_blocking(crash_watch::arm).await.is_err() {
-            tracing::warn!("crash watcher start panicked");
-        }
-        let dev = self.doc.read(|d| d.dev_targets);
-        let report = match self.soft.apply(addr.clone(), kind, dev).await {
-            Ok(report) => report,
-            Err(e) => {
-                self.follow_journal().await;
-                return Err(e);
-            }
-        };
-        if !report.not_detected.is_empty() {
-            tracing::info!(skipped = ?report.not_detected, "soft: selected dev tools not installed");
-        }
-        if !report.dropped.is_complete() {
-            tracing::warn!(
-                failed = report.dropped.failed.len(),
-                "soft: deselected dev tools not restored"
-            );
-        }
-        *SESSION.lock() = Some(Applied {
-            soft: self.soft.clone(),
-            journal: self.journal.clone(),
-            addr,
-            kind,
-            dev,
-        });
-        follow();
-        self.watch_proxy();
-        self.read_back().await;
-        Ok(())
+        let started_at = now_ms();
+        let began = std::time::Instant::now();
+        let step = |ms, ok| PROXY_STEP.send_replace(Some(ProxyStep { started_at, ms, ok }));
+        step(None, true);
+        let applied = self.apply_now(addr, kind).await;
+        let ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        step(Some(ms), applied.is_ok());
+        applied
     }
 
     async fn rollback(&self) -> AppResult<()> {

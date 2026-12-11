@@ -1,6 +1,7 @@
 //! A fake [`SpeedTestApi`] with realistic figures (documentation IPs, no network): used by
-//! `demo_tools` and the page tests. A run walks through the phases with live progress, then
-//! saves a result; without a tunnel it fails like the backend (`Conflict`).
+//! `demo_tools` and the page tests. A run walks through the phases with live figures (latency
+//! samples, a climbing rate, more streams, bytes, time), then saves a result over the state's
+//! path (no session: a direct run).
 use std::cell::Cell;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
@@ -11,7 +12,10 @@ use vpnte_base::types::{UnixMs, now_ms};
 use vpnte_base::{AppError, AppResult, ErrorKind, Msg};
 
 use super::SpeedTestApi;
-use super::model::{Egress, SpeedPhase, SpeedProgress, SpeedResult, SpeedTestState};
+use super::model::{
+    Egress, LiveLatency, LiveTransfer, SpeedPath, SpeedPhase, SpeedProgress, SpeedResult,
+    SpeedTestState,
+};
 
 const HOUR: UnixMs = 3_600_000;
 
@@ -36,8 +40,8 @@ pub struct DemoSpeedTest {
 }
 
 impl DemoSpeedTest {
-    /// Tunnel up or down, with five saved results.
-    pub fn new(tunnel_running: bool) -> Self {
+    /// A session on `path` (Netherlands · Amsterdam unless direct), with five saved results.
+    pub fn new(path: SpeedPath) -> Self {
         let now = now_ms();
         let row = |id: &str, ago: UnixMs, down: f64, up: f64, ms: u32, profile: &str| SpeedResult {
             id: id.to_owned(),
@@ -45,8 +49,18 @@ impl DemoSpeedTest {
             download_mbps: down,
             upload_mbps: Some(up),
             latency_ms: ms,
+            jitter_ms: Some(ms / 20 + 1),
+            latency_samples: Some(10),
             server_name: "Cloudflare".to_owned(),
-            profile_used: profile.to_owned(),
+            upload_server: Some("Cloudflare".to_owned()),
+            profile_used: Some(profile.to_owned()),
+            path: SpeedPath::Tunnel,
+            download_streams: Some(8),
+            upload_streams: Some(4),
+            download_estimate: false,
+            upload_estimate: false,
+            data_bytes: Some(((down + up) * 1.4e6) as u64),
+            connections: Some(1),
             egress: Egress::Match,
             plain_http: false,
         };
@@ -69,9 +83,14 @@ impl DemoSpeedTest {
         };
         history[3].server_name = "OVH".to_owned();
         history[3].plain_http = true;
+        history[1].download_estimate = true;
+        history[4].path = SpeedPath::Direct;
+        history[4].profile_used = None;
         history[4].egress = Egress::NotChecked;
         Self::with_state(SpeedTestState {
-            tunnel_running,
+            path,
+            profile: path.ours().then(|| "Netherlands · Amsterdam".to_owned()),
+            hold: None,
             history,
             history_error: None,
         })
@@ -85,6 +104,13 @@ impl DemoSpeedTest {
             outcome: Cell::new(DemoOutcome::Normal),
             next_id: Cell::new(6),
         }
+    }
+
+    /// The page's state says why no run starts now (a held VPN, a closed kill switch).
+    #[must_use]
+    pub fn with_hold(self, hold: Msg) -> Self {
+        self.state.send_modify(|state| state.hold = Some(hold));
+        self
     }
 
     /// Pause between two progress events (zero in tests).
@@ -106,18 +132,47 @@ impl DemoSpeedTest {
         self.state.send_modify(change);
     }
 
+    /// Sends `frame` and waits one step (or the cancellation).
     async fn report(
         &self,
         progress: &watch::Sender<SpeedProgress>,
         cancel: &CancellationToken,
-        percent: u8,
-        phase: SpeedPhase,
+        frame: SpeedProgress,
     ) -> AppResult<()> {
-        progress.send_replace(SpeedProgress { percent, phase });
+        progress.send_replace(frame);
         tokio::select! {
             () = cancel.cancelled() => Err(AppError::cancelled()),
             () = tokio::time::sleep(self.step) => Ok(()),
         }
+    }
+}
+
+/// A transfer frame `i` of 10: the rate climbs and settles, streams join, bytes add up.
+fn transfer(
+    base: &SpeedProgress,
+    phase: SpeedPhase,
+    server: &str,
+    peak: f64,
+    i: u32,
+) -> SpeedProgress {
+    let t = f64::from(i + 1) / 10.0;
+    let mbps = peak * (1.0 - (-4.0 * t).exp());
+    let (from, span) = if phase == SpeedPhase::Download {
+        (5.0, 45.0)
+    } else {
+        (50.0, 50.0)
+    };
+    SpeedProgress {
+        percent: (from + span * t).round() as u8,
+        phase,
+        server: Some(server.to_owned()),
+        live: Some(LiveTransfer {
+            mbps,
+            bytes: (peak * 1e6 / 8.0 * 8.0 * t * t) as u64,
+            streams: if i < 3 { 4 } else { 8 },
+            elapsed_ms: (i + 1) * 800,
+        }),
+        ..base.clone()
     }
 }
 
@@ -132,26 +187,45 @@ impl SpeedTestApi for DemoSpeedTest {
         progress: watch::Sender<SpeedProgress>,
         cancel: CancellationToken,
     ) -> AppResult<SpeedResult> {
-        if !self.state.borrow().tunnel_running {
-            return Err(AppError::conflict(Msg::new("speedTest.vpnNotConnected")));
+        let (path, profile) = {
+            let state = self.state.borrow();
+            (state.path, state.profile.clone())
+        };
+        let mut frame = SpeedProgress {
+            path,
+            server: Some("speed.cloudflare.com".to_owned()),
+            ..SpeedProgress::default()
+        };
+        self.report(&progress, &cancel, frame.clone()).await?;
+        let mut samples = Vec::new();
+        for ms in [41, 38, 44, 39, 40] {
+            samples.push(ms);
+            let mut sorted = samples.clone();
+            sorted.sort_unstable();
+            frame.latency = Some(LiveLatency {
+                ms: sorted[sorted.len() / 2],
+                jitter_ms: (samples.len() > 1).then_some(3),
+                samples: samples.len() as u8,
+            });
+            self.report(&progress, &cancel, frame.clone()).await?;
         }
-        for _ in 0..4 {
-            self.report(&progress, &cancel, 0, SpeedPhase::Latency)
-                .await?;
-        }
-        for percent in (5..=50).step_by(5) {
-            self.report(&progress, &cancel, percent, SpeedPhase::Download)
-                .await?;
-            if self.outcome.get() == DemoOutcome::Fail && percent == 30 {
+        let down = f64::from(fastrand::u32(6000..12_000)) / 100.0;
+        for i in 0..10 {
+            let next = transfer(&frame, SpeedPhase::Download, "Cloudflare", down, i);
+            self.report(&progress, &cancel, next).await?;
+            if self.outcome.get() == DemoOutcome::Fail && i == 5 {
                 return Err(AppError::new(ErrorKind::Network));
             }
         }
-        for percent in (55..=100).step_by(5) {
-            self.report(&progress, &cancel, percent, SpeedPhase::Upload)
-                .await?;
+        frame.download_mbps = Some(down);
+        let up = f64::from(fastrand::u32(2500..6000)) / 100.0;
+        for i in 0..10 {
+            let next = transfer(&frame, SpeedPhase::Upload, "Cloudflare", up, i);
+            self.report(&progress, &cancel, next).await?;
         }
-        self.report(&progress, &cancel, 100, SpeedPhase::Complete)
-            .await?;
+        frame.phase = SpeedPhase::Complete;
+        frame.percent = 100;
+        self.report(&progress, &cancel, frame).await?;
         let id = self.next_id.get();
         self.next_id.set(id + 1);
         let egress = match self.outcome.get() {
@@ -163,12 +237,26 @@ impl SpeedTestApi for DemoSpeedTest {
         let result = SpeedResult {
             id: format!("st-{id}"),
             timestamp: now_ms(),
-            download_mbps: (f64::from(fastrand::u32(6000..12_000)) / 100.0),
-            upload_mbps: Some(f64::from(fastrand::u32(2500..6000)) / 100.0),
-            latency_ms: fastrand::u32(28..64),
+            download_mbps: (down * 100.0).round() / 100.0,
+            upload_mbps: Some((up * 100.0).round() / 100.0),
+            latency_ms: 40,
+            jitter_ms: Some(3),
+            latency_samples: Some(5),
             server_name: "Cloudflare".to_owned(),
-            profile_used: "Netherlands · Amsterdam".to_owned(),
-            egress,
+            upload_server: Some("Cloudflare".to_owned()),
+            profile_used: profile,
+            path,
+            download_streams: Some(8),
+            upload_streams: Some(8),
+            download_estimate: false,
+            upload_estimate: false,
+            data_bytes: Some(((down + up) * 1e6) as u64),
+            connections: Some(if path.ours() { 3 } else { 1 }),
+            egress: if path.ours() {
+                egress
+            } else {
+                Egress::NotChecked
+            },
             plain_http: false,
         };
         self.state.send_modify(|state| {

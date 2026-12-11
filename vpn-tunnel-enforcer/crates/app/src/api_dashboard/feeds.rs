@@ -123,6 +123,8 @@ async fn tunnel_feed(hub: Arc<Hub>, cancel: CancellationToken) {
     let mut traffic = w.traffic.clone();
     let mut kill_switch = w.kill_switch.clone();
     let mut proxy_taken = w.proxy_taken.clone();
+    let mut proxy_step = w.proxy_step.clone();
+    let mut exit_read = w.exit_read.clone();
     hub.on_snapshot();
     loop {
         tokio::select! {
@@ -145,6 +147,11 @@ async fn tunnel_feed(hub: Arc<Hub>, cancel: CancellationToken) {
             // pause (its sender gone) simply never wakes this branch.
             // Another program took the system proxy over (ks-b); same rule for a closed sender.
             () = crate::support::changed(&mut proxy_taken) => hub.publish_dashboard(),
+            // The system-proxy step of a Proxy-mode connect (p-connect-live).
+            () = crate::support::changed(&mut proxy_step) => hub.publish_dashboard(),
+            // Every read of the exit monitor: the sub-line's numbers, and an unanswered read's
+            // hold ends on time (p-fix-connectlive).
+            () = crate::support::changed(&mut exit_read) => hub.publish_dashboard(),
             () = crate::support::changed(&mut kill_switch) => {
                 hub.publish_dashboard();
                 hub.publish_tray();

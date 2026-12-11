@@ -290,7 +290,7 @@ impl Actor {
             self.warn(TunWarning::ReleaseUnverified);
             avoid.extend(plan.alias.iter().cloned());
         }
-        match self.start_run(next, op, &avoid).await {
+        match self.start_run(next, op, &avoid, false).await {
             Ok(mut receipt) if !op.is_cancelled() => {
                 warnings.append(&mut receipt.warnings);
                 receipt.warnings = warnings;

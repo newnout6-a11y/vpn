@@ -1,5 +1,46 @@
 {
   "view": {
+    "steps": {
+      "address": "Адрес сервера",
+      "xray": "Xray",
+      "handshake": "Рукопожатие",
+      "routing": "Правила",
+      "singBox": "sing-box",
+      "tun": "TUN",
+      "inbound": "Локальный прокси",
+      "proof": "Проверка выхода",
+      "candidate": "Проверка сервера",
+      "handOver": "Переключение",
+      "restore": "Возврат",
+      "backoff": "Пауза",
+      "tunGone": "Старый TUN",
+      "systemProxy": "Системный прокси",
+      "other": "Шаг",
+      "ms": "{{ms}} мс",
+      "seconds": "{{whole}},{{tenth}} с",
+      "wholeSeconds": "{{s}} с",
+      "left": "через {{s}} с",
+      "note": {
+        "ahead": "известен заранее",
+        "lookedUp": "найден через DNS",
+        "engineLookup": "не найден заранее: его ищет sing-box",
+        "slotA": "слот A",
+        "slotB": "слот B",
+        "echo": "ответ пришёл через сервер",
+        "traffic": "трафик пошёл через сервер"
+      },
+      "done": {
+        "connect": "Подключено за",
+        "switch": "Сервер сменён за",
+        "recovery": "Восстановлено за"
+      },
+      "failed": {
+        "connect": "Не подключено",
+        "switch": "Сервер не сменён",
+        "recovery": "Не восстановлено"
+      },
+      "cancelled": "Отменено"
+    },
     "dash": "—",
     "leak": {
       "outsideProxy": "Вне прокси",
@@ -10,13 +51,31 @@
       "degraded": "Подключено — защита ослаблена",
       "degradedTun": "Подключено — защита ослаблена: второй VPN/TUN {{name}}"
     },
+    "exit": {
+      "answer": {
+        "ms": "ответ {{reader}} за {{ms}} мс",
+        "seconds": "ответ {{reader}} за {{whole}},{{tenth}} с"
+      },
+      "checked": {
+        "s": "проверено {{n}} с назад",
+        "m": "проверено {{n}} мин назад",
+        "h": "проверено {{n}} ч назад"
+      },
+      "noAnswer": {
+        "s": "нет ответа {{n}} с",
+        "m": "нет ответа {{n}} мин",
+        "h": "нет ответа {{n}} ч"
+      }
+    },
     "identity": {
       "country": "{{country}}",
       "countryCity": "{{country}}, {{city}}",
       "ping": "{{ms}} мс",
       "metaPing": "{{protocol}} · {{ms}} мс",
-      "metaOffline": "{{protocol}} · офлайн",
-      "metaUnchecked": "{{protocol}} · не проверен",
+      "metaOffline": "{{protocol}} · не отвечает",
+      "offline": "не отвечает",
+      "metaUnchecked": "{{protocol}} · не проверялся",
+      "unchecked": "не проверялся",
       "unmeasured": "ещё не определён"
     },
     "traffic": {

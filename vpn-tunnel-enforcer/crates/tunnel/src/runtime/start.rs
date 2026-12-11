@@ -29,10 +29,10 @@ use super::capture::{self, Capture, CapturePlan, PROBE_BOUND, Passing};
 use super::engines::{CoreProc, EchoFailure, Engines, WARM_NAME, echo_failure};
 use super::pin::pin_native;
 use super::spawn::Parts;
-use super::{UserInputs, config};
+use super::{UserInputs, config, steps};
 use crate::api::{
-    CaptureKind, EngineRun, Mode, NameHint, Origin, StartReceipt, StartRequest, TunError,
-    TunStatusKind, TunnelEvent, VpnProfile,
+    CaptureKind, EngineRun, Mode, NameHint, OpKind, Origin, StartReceipt, StartRequest, StepKind,
+    StepNote, TunError, TunStatusKind, TunnelEvent, VpnProfile,
 };
 
 /// The engine `server` runs on under its own choice and the app setting, with the reason; a
@@ -143,7 +143,10 @@ impl Actor {
         }
         let op = cancel.child_token();
         self.guard_op(&op);
-        let result = self.start_run(req, &op, &[]).await;
+        // connectlive-a7: a recovery start from outside (the app's failover to a sibling while
+        // the helper service waits to restart) continues the crash's recovery operation.
+        let recovery = req.origin == Origin::Recovery;
+        let result = self.start_run(req, &op, &[], recovery).await;
         self.clear_op();
         result
     }
@@ -256,9 +259,40 @@ impl Actor {
 }
 
 impl Actor {
+    /// One start under `op` as an operation of its own (p-connect-live): a connect, or the
+    /// restart of the crash recovery in flight (its wait was the recovery's first step). The
+    /// operation ends with the start, refusals before the first step included. `recovery`: the
+    /// caller's start recovers a crash (the lane's or the app's failover).
+    pub(super) async fn start_run(
+        &mut self,
+        req: StartRequest,
+        op: &CancellationToken,
+        avoid: &[String],
+        recovery: bool,
+    ) -> Result<StartReceipt, TunError> {
+        // A crash recovery's own start or its failover (a restart from `last` after a recovery
+        // inherits its origin but is a connect: speed3-a4).
+        let recovery = recovery || self.recovering || self.failing_over.is_some();
+        let kind = match (recovery, steps::open_op(&self.status)) {
+            (true, Some(OpKind::Recovery)) => {
+                // Its wait is over: this start is the restart it waited for.
+                steps::done_open(&self.status, StepKind::Backoff);
+                None
+            }
+            (true, _) => Some(OpKind::Recovery),
+            (false, _) => Some(OpKind::Connect),
+        };
+        if let Some(kind) = kind {
+            self.begin_op(kind);
+        }
+        let result = self.start_once(req, op, avoid).await;
+        self.end_op(result.as_ref().map(|_| ()).map_err(|e| &e.error));
+        result
+    }
+
     /// One start under `op`: a new native generation, `StartBegan` / `StartFinished` exactly
     /// once, compensation of every effect on failure. `avoid` = capture identities not to reuse.
-    pub(super) async fn start_run(
+    async fn start_once(
         &mut self,
         req: StartRequest,
         op: &CancellationToken,
@@ -391,8 +425,22 @@ impl Actor {
                             work.warnings.push(msg);
                         }
                         let engines = &*self.deps.engines;
-                        work.warnings
-                            .extend(pin_native(engines, fragment, op).await?);
+                        let named = matches!(
+                            profile.profile.server,
+                            vpnte_profiles::model::Host::Domain(_)
+                        );
+                        let mark = named.then(|| steps::begin(&self.status, StepKind::Address));
+                        let pinned = pin_native(engines, fragment, op).await;
+                        if let Some(mark) = mark {
+                            // connectlive-a4: a lookup that found nothing left the name to
+                            // sing-box; the step says so, never «найден через DNS».
+                            let note = match &pinned {
+                                Ok(p) if !p.ahead => StepNote::EngineLookup,
+                                _ => StepNote::LookedUp,
+                            };
+                            steps::end(&self.status, mark, &pinned, Some(note));
+                        }
+                        work.warnings.extend(pinned?.warnings);
                     }
                     if let vpnte_profiles::model::Host::Domain(name) = &profile.profile.server {
                         // Its pin looked the name up (S3-09 (e): dropped if the start fails).
@@ -411,9 +459,23 @@ impl Actor {
                     addrs: HashMap::new(),
                     warning: None,
                 };
+                let named = !hinted.is_empty() || !ask.is_empty();
+                let mark = named.then(|| steps::begin(&self.status, StepKind::Address));
                 if !ask.is_empty() {
                     let path = ResolvePath::Direct;
-                    resolved = self.deps.engines.resolve(&ask, path, op).await?;
+                    let looked: AppResult<Resolved> = self
+                        .deps
+                        .engines
+                        .resolve(&ask, path, op)
+                        .await
+                        .map_err(Into::into);
+                    if let Some(mark) = mark {
+                        let note = Some(StepNote::LookedUp);
+                        steps::end(&self.status, mark, &looked, note);
+                    }
+                    resolved = looked?;
+                } else if let Some(mark) = mark {
+                    steps::done(&self.status, mark, Some(StepNote::Ahead));
                 }
                 work.names = (ask.iter())
                     .map(|n| {
@@ -543,7 +605,16 @@ impl Actor {
         // way up, so a proof beside it runs from the moment slot A accepts, not after them.
         let up = async {
             let step = Instant::now();
-            let user = (&mut user.0).await.map_err(AppError::internal)??;
+            let held =
+                (!user.0.is_finished()).then(|| steps::begin(&self.status, StepKind::Routing));
+            let user = (&mut user.0)
+                .await
+                .map_err(AppError::internal)
+                .and_then(|u| u);
+            if let Some(mark) = held {
+                steps::end(&self.status, mark, &user, None);
+            }
+            let user = user?;
             tracing::info!(ms = ms_since(step), "routing inputs ready");
             let listed_only = user.only_listed.is_some();
             let (routing, warnings) =
@@ -558,14 +629,28 @@ impl Actor {
                 direct_vpn: !local,
             };
             let step = Instant::now();
-            let ready = self.spawn_ready(&parts, op, work).await?;
+            let mark = steps::begin(&self.status, StepKind::SingBox);
+            let ready = self.spawn_ready(&parts, op, work).await;
+            steps::end(&self.status, mark, &ready, None);
+            let ready = ready?;
             tracing::info!(ms = ms_since(step), "sing-box ready");
             // From here the traffic of a recovery can be read (L10-2).
             let _ = core_up.send(ready.1.clone());
             let step = Instant::now();
             let timeout = self.deps.timings.capture_ready;
-            let proof = self.capture.ready(&plan, timeout, op).await?;
-            if !self.passes(op).await? {
+            let kind = match req.capture {
+                CaptureKind::Tun => StepKind::Tun,
+                CaptureKind::Proxy => StepKind::Inbound,
+            };
+            let mark = steps::begin(&self.status, kind);
+            let captured = async {
+                let proof = self.capture.ready(&plan, timeout, op).await?;
+                Ok((proof, self.passes(op).await?))
+            }
+            .await;
+            steps::end(&self.status, mark, &captured, None);
+            let (proof, passing) = captured?;
+            if !passing {
                 work.warnings.push(Msg::new("tunnel.runtime.tunSlow"));
             }
             tracing::info!(ms = ms_since(step), "capture ready");
@@ -671,19 +756,22 @@ impl Actor {
         };
         self.proving(engine);
         let step = Instant::now();
+        let mark = steps::begin(&self.status, StepKind::Proof);
         let proof = self
             .deps
             .engines
             .egress_via(server, port, creds, None, op)
             .await;
         tracing::info!(ms = ms_since(step), ok = proof.is_ok(), "native exit proof");
-        match proof {
+        let proof = match proof {
             Ok(ip) => Ok(Some(ip)),
             // Answers came back through the server: the traffic is proven, only the address
             // is unknown (the start page's exit check reads it later).
             Err(e) if echo_failure(&e) == Some(EchoFailure::NoAddress) => Ok(None),
             Err(e) => Err(exit_unproven(e)),
-        }
+        };
+        steps::end(&self.status, mark, &proof, Some(StepNote::Echo));
+        proof
     }
 
     /// The exit of the start in progress is being proven: its engine runs, the session is not
@@ -730,8 +818,11 @@ impl Actor {
             restarts: Vec::new(),
         };
         let step = Instant::now();
+        let mark = steps::begin(&self.status, StepKind::Xray);
         let started = session.slots.start(Slot::A, a.clone(), launch, op).await;
         work.slots = Some(session);
+        let started: AppResult<()> = started.map_err(Into::into);
+        steps::end(&self.status, mark, &started, Some(StepNote::SlotA));
         started?;
         tracing::info!(ms = ms_since(step), "slot A accepts");
         Ok(settle)
@@ -751,10 +842,12 @@ impl Actor {
         let step = Instant::now();
         let engines = &self.deps.engines;
         let wait = engines.handshake_wait(&profile.profile);
-        let echo = engines.egress_via(&profile.profile, a.port(), a.creds(), settle, op);
-        let ip = super::slot_wait::shown(self.status_sender(), wait, echo)
-            .await
-            .map_err(exit_unproven)?;
+        // Converted inside: the proof step carries the reason the start reports.
+        let echo = async {
+            let echo = engines.egress_via(&profile.profile, a.port(), a.creds(), settle, op);
+            echo.await.map_err(exit_unproven)
+        };
+        let ip = super::slot_wait::shown(self.status_sender(), wait, echo).await?;
         // Lab L12-4: a balancer that has not judged its members yet hands the echo any of them,
         // so the proven exit may be another member's than the session's later reads.
         let balanced = settle.is_some();
@@ -789,6 +882,8 @@ impl Actor {
                 .map(Some);
         };
         let step = Instant::now();
+        // One proof step for the traffic and the echo, whichever proves it (`steps::proven`).
+        let _ = steps::begin(&self.status, StepKind::Proof);
         let free = self.deps.engines.handshake_wait(&profile.profile).is_zero();
         let echo = async {
             if !free {
@@ -813,6 +908,7 @@ impl Actor {
             ip = echo => ip.map(Some),
             () = traffic => {
                 tracing::info!(ms = ms_since(step), "slot A proven by its traffic");
+                steps::proven(&self.status, StepNote::Traffic, ms_since(step));
                 Ok(None)
             }
         }

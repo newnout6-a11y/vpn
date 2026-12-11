@@ -17,6 +17,12 @@
       "restartStopFailed": "The restart failed: the previous connection did not stop. Disconnect and connect again.",
       "restartCancelled": "Restart cancelled",
       "switchUnconfirmed": "The new server did not confirm internet access.",
+      "switch": {
+        "previousLeft": "The previous Xray slot has not stopped yet.",
+        "coreExited": "The VPN core exited during the switch.",
+        "slotBusy": "The Xray slot for the new server is still taken.",
+        "slotStopped": "An Xray slot stopped during the switch."
+      },
       "tunSlow": "The first pages may open slower than usual.",
       "tunSetup": {
         "adapter": "The tunnel interface did not come up; the connection was cancelled.",

@@ -269,6 +269,10 @@ impl IpMonitor {
         cancel: &CancellationToken) -> Result<IpAddr, AdoptError>;   // p-speed conn3: the exit read runs while
         // `home` re-reads the real IP (`set_real_ip`); judged once both are done (an exit equal to it is refused)
     pub fn set_real_ip(&self, ip: Option<IpAddr>);  pub fn invalidate_baseline(&self);
+    pub fn readopt(&self, conn: ConnId, proven: IpAddr) -> bool;   // p-fix-connectlive: a fresh
+        // read equal to the run's own proof through its server becomes the baseline when it is
+        // `Indeterminate` or no baseline was adopted yet; never the real IP, never after a failed
+        // read, never during an adoption
     pub fn suspend(&self) -> SuspendGuard;  pub fn is_suspended(&self) -> bool;   // guards nest; Drop resumes
     pub fn evidence(&self) -> IpEvidence;   pub fn subscribe(&self) -> watch::Receiver<IpEvidence>;
     pub fn last_alive(&self) -> Option<Instant>;   // TUN-bound read showed the baseline (watchdog liveness)
@@ -429,26 +433,65 @@ geo-block reasons; an unmeasured path is `Unknown`, never "blocked". Geo-block s
 
 ```rust
 pub enum SpeedPhase { Latency, Download, Upload, Complete, Error }   // msg()
-pub struct SpeedProgress { pub percent: u8, pub phase: SpeedPhase }  // latency 0, download 5..=50, upload 50..=100
-pub struct SpeedResult { pub id: String, pub timestamp: UnixMs, pub download_mbps: f64, pub upload_mbps: Option<f64>,
-    pub latency_ms: u32, pub server_name: String, pub profile_used: Option<String>, pub egress: Egress,
-    pub transport_warning: Option<TransportWarning> }                // camelCase
+pub enum SpeedPath { Tunnel, Proxy, Direct, OtherVpn }               // stored ("other-vpn"); old rows = Tunnel
+pub enum Via { Tun(Ipv4Addr), Proxy(Url /* socks5h://127.0.0.1:<port> */), Direct, OtherVpn }  // path(); OtherVpn routes as Direct
+pub enum Hold { Connecting, Reconnecting, Blocked }   // msg(): probes.speed.hold.*; error(): Conflict with it
+pub struct Live { pub bps: u64, pub bytes: u64, pub streams: u8, pub elapsed_ms: u32 }  // from 500 ms into the round, rate over >= 500 ms
+pub struct Latency { pub ms: u32, pub jitter_ms: Option<u32> /* None below 2 samples */, pub samples: u8 }
+pub struct SpeedProgress { pub percent: u8, pub phase: SpeedPhase, pub path: SpeedPath,
+    pub server: Option<String>, pub latency: Option<Latency>, pub live: Option<Live>,
+    pub download_bps: Option<u64>,
+    pub slot_at: Option<UnixMs> }   // a new connection waits for its budget slot until then (countdown)
+pub struct SpeedResult { pub id: String, pub timestamp: UnixMs, pub download_mbps: f64,
+    pub upload_mbps: Option<f64>, pub latency_ms: u32, pub jitter_ms: Option<u32>,
+    pub latency_samples: Option<u8>,
+    pub server_name: String, pub upload_server: Option<String>, pub profile_used: Option<String>,
+    pub path: SpeedPath, pub download_streams: Option<u8>, pub upload_streams: Option<u8>,
+    pub download_estimate: bool, pub upload_estimate: bool,   // the byte cap ended the round before a steady window
+    pub data_bytes: Option<u64>,      // everything the run moved: failed rounds, every server, upload bodies handed
+    pub connections: Option<u32>,     // new connections the run opened (the exit-IP samples included)
+    pub egress: Egress,
+    pub transport_warning: Option<TransportWarning> }                // camelCase; new fields default
 pub enum Egress { Match, Changed { seen: Option<IpAddr> }, Direct { seen: IpAddr }, NotChecked }   // msg()
 pub struct EgressRef { pub baseline: Option<IpAddr>, pub real_ip: Option<IpAddr> }
 pub trait EgressSource: Send + Sync { fn reference(&self) -> EgressRef;
     fn sample(&self, family: IpFamily) -> BoxFuture<'_, Option<IpAddr>>; }   // app: over IpMonitor / IpReader
-pub struct Connection { pub tun_v4: Option<Ipv4Addr>, pub profile: Option<String> }
-#[derive(Clone)] pub struct SpeedEnv { pub connection: Option<Connection>, pub egress: Option<Arc<dyn EgressSource>>, pub plan: Plan }
+pub struct Connection { pub via: Via, pub profile: Option<String>,
+    pub server: Option<Endpoint> }   // the VPN server a session run reaches: its budget gates every new connection
+#[derive(Clone)] pub struct SpeedEnv { pub connection: Connection, pub egress: Option<Arc<dyn EgressSource>>, pub plan: Plan }
+pub struct Round { pub adapt: Adapt, pub request_bytes: u64, pub time_box: Duration, pub byte_cap: u64 }
+pub struct Adapt { pub start: usize, pub step: usize, pub max: usize, pub window: Duration, pub measure: Duration }
 pub async fn measure(connection: &Connection, egress: Option<&dyn EgressSource>, plan: &Plan,
     progress: &watch::Sender<SpeedProgress>, cancel: &CancellationToken) -> AppResult<SpeedResult>;   // stores nothing
 pub async fn run(ops: &OperationRegistry, history: Arc<Store<SpeedTests>>, env: SpeedEnv,
     switched: impl Future<Output = ()> + Send + 'static, progress: watch::Sender<SpeedProgress>,
-    opts: RunOpts) -> AppResult<SpeedResult>;   // single flight; `switched` fires on a server change
+    opts: RunOpts) -> AppResult<SpeedResult>;   // single flight; `switched` fires when the session or its path changes
 pub struct SpeedTests { pub history: Vec<SpeedResult> }   // history/speed-tests.json, 50; push / clear / from_legacy
 ```
-Errors: `Conflict` `probes.speed.{notConnected,serverChanged}` (and `core.ops.busy`), `Network`
-`probes.speed.{latencyFailed,downloadFailed}`, `Cancelled`, `Timeout`. `Plan::standard()` is the
-production plan (time-boxed rounds, Cloudflare / OVH / Tele2 / thinkbroadband targets).
+Method (p-speed-live, 15.11; p-fix-speedlive): latency = one warm-up request (handshake, not
+counted) + 10 timed requests on that connection, median and jitter; a failed or timed-out request
+leaves the next connection cold, so an untimed request warms it first, and a timed request that
+had to dial is no sample. Each direction is one adaptive round: one stream first; on HTTP/2 (ALPN)
+the others share its connection, on HTTP/1.1 each needs its own; 4 streams that repeat their
+requests, +4 while a plateau still rises by 10 % (16 down / 12 up at most); the figure is the rate
+over the steady window after the last stream joined (3 s), or the last 3 s of a round cut by its
+time box (12 s down / 10 s up) or by the direction's byte cap (300 / 100 MiB across every server
+tried; a figure cut by the cap before a steady window is flagged `*_estimate`). A round that
+measured its steady window or ran to its time box has its figure however few bytes that took;
+one cut by its cap needs `min_round_bytes`. Upload bytes count for the rate when the server's
+answer confirms them, for the data used once handed to the connection.
+
+Connections: every new connection passes a gate on reqwest's connector. Through a session
+(`Connection::server` set) each takes one slot of the server's handshake budget first (the wait is
+`SpeedProgress::slot_at`, never skipped or shortened; a server held after a freeze verdict ends the
+run with `Conflict` `probes.speed.serverResting` {{seconds}}, nothing dialled); an HTTP/1.1 round
+opens only the streams whose slot comes while it runs; the exit-IP samples take a slot each. Run
+and phase time limits leave the slot waits out. A direct run counts connections only.
+Errors: `Conflict` `probes.speed.serverChanged` (and `core.ops.busy`), `probes.speed.serverResting`;
+`Network` `probes.speed.latencyFailed`, `downloadFailed` (no server answered) or
+`downloadNoFigure` (servers answered, no usable figure); `Cancelled`, `Timeout`.
+`Plan::standard()` is the production plan (Cloudflare / OVH / Tele2 / thinkbroadband targets);
+`Plan::prior_knowledge` (HTTP/2 to plain-HTTP servers) is for loopback tests only.
 
 ## live_stages (`vpnte_probes::live_stages`)
 
@@ -509,6 +552,8 @@ impl HandshakeBudget {
     // a cancelled wait, or one dropped before its slot (a caller's deadline, review live2-a1), gives it back
     pub fn hold(&self, e: &Endpoint, quiet: Duration);   // after a freeze: no handshake before `quiet` passed
 }
+// the speed test reserves through crate-private `acquire_noting` (names the wait) and reads
+// `waits_in_turn` (how many HTTP/1.1 streams of a round get a slot while it runs)
 // transfer check (one connection = one handshake): GET /cdn-cgi/trace (keep-alive), then
 // GET /__down?bytes=65536 on https://speed.cloudflare.com (exact byte count, no per-client cap)
 pub const TRANSFER_HOST: &str; pub const TRANSFER_BYTES: u64 /*64 KiB*/; pub const FREEZE_BAND: RangeInclusive<u64> /*12..=24 KiB raw*/;

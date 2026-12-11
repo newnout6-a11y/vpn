@@ -357,6 +357,39 @@ impl IpMonitor {
         self.inner.publish(&snapshot);
     }
 
+    /// A changed exit of connection `conn` that the run's own proof through its server saw
+    /// (`proven`) becomes the baseline (p-fix-connectlive), as does that exit when the
+    /// post-connect adoption gave up: only a fresh read showing exactly it, never the user's real
+    /// IP, never during an adoption. Returns whether it was adopted.
+    pub fn readopt(&self, conn: ConnId, proven: IpAddr) -> bool {
+        let Ok(_serial) = self.inner.adopt.try_lock() else {
+            return false;
+        };
+        let snapshot = {
+            let mut state = self.inner.state.lock();
+            let session = state.session.as_ref().filter(|s| s.conn == conn);
+            let (current, via_tun) = (session.is_some(), session.is_some_and(|s| s.route.is_tun()));
+            let e = &mut state.evidence;
+            let seen = e.fresh && e.last.map(|s| s.ip) == Some(proven);
+            let open = match e.verdict {
+                IpVerdict::Indeterminate => true,
+                IpVerdict::NotChecked => e.baseline.is_none(),
+                IpVerdict::Passed | IpVerdict::Failed => false,
+            };
+            if !current || !seen || !open || e.real_ip == Some(proven) {
+                return false;
+            }
+            e.baseline = Some(proven);
+            e.verdict = IpVerdict::Passed;
+            if via_tun {
+                state.last_alive = Some(Instant::now());
+            }
+            state.evidence.clone()
+        };
+        self.inner.publish(&snapshot);
+        true
+    }
+
     /// Silences the monitor for a protected transition: aborts reads in flight, skips
     /// background reads and refreshes until every guard is dropped. Guards nest.
     pub fn suspend(&self) -> SuspendGuard {

@@ -308,16 +308,19 @@ async fn drain<W: AsyncWrite + Unpin>(
     !status.has_changed().unwrap_or(false) || push_status(w, status).await
 }
 
-/// The runtime's status as this connection pushes it: with the last exit, fault, self-test and
-/// proven exit when the session is this client's (review service-b2), so the app reads them with
-/// the status of a crash, and the Smart RU lists the last start ran (to a client of protocol 4:
-/// older ones refuse the field).
+/// The runtime's status as this connection pushes it: with the last exit, fault, self-test,
+/// proven exit and operation steps when the session is this client's (reviews service-b2,
+/// connectlive-b3), so the app reads them with the status of a crash, and the Smart RU lists the
+/// last start ran (to a client of protocol 4: older ones refuse the field).
 struct Status {
     rx: tokio::sync::watch::Receiver<vpnte_tunnel::api::TunStatus>,
     host: Arc<Host>,
     user: String,
     /// The negotiated protocol: what the client's structs know.
     protocol: u32,
+    /// The client asked for the operation steps (`Request::Steps`): an app before them refuses
+    /// the field.
+    steps: bool,
 }
 
 impl Status {
@@ -340,8 +343,24 @@ impl Status {
             wire.proven_exit = None;
         }
         wire.self_test = self.host.self_test_for(&self.user, &wire);
+        self.host.steps_for(&self.user, &mut wire.steps);
         wire.rule_sets = self.host.deps.inputs.rule_sets();
-        wire.speak(self.protocol)
+        let wire = wire.speak(self.protocol);
+        if self.steps {
+            wire
+        } else {
+            wire.without_steps()
+        }
+    }
+
+    /// A reply as this client reads it.
+    fn reply(&self, reply: Reply) -> Reply {
+        let reply = reply.speak(self.protocol);
+        if self.steps {
+            reply
+        } else {
+            reply.without_steps()
+        }
     }
 }
 
@@ -371,6 +390,7 @@ async fn serve<W: AsyncWrite + Unpin>(
         host: host.clone(),
         user: client.user.clone(),
         protocol,
+        steps: false,
     };
     // A fresh result is pushed with the status (marked seen first: the first push carries it).
     let mut self_tests = host.self_tests.get().cloned();
@@ -397,6 +417,11 @@ async fn serve<W: AsyncWrite + Unpin>(
                         starts.cancel();
                         starts = cancel.child_token();
                     }
+                    if matches!(f.request, Request::Steps) && !status.steps {
+                        // From now on its status carries the steps; the current ones at once.
+                        status.steps = true;
+                        status.rx.mark_changed();
+                    }
                     let (host, client, token) = (host.clone(), client.clone(), starts.clone());
                     pending.push(Box::pin(async move {
                         (f.id, host.handle(&client, f.request, &token).await)
@@ -417,7 +442,7 @@ async fn serve<W: AsyncWrite + Unpin>(
             Some((id, result)) = pending.next(), if !pending.is_empty() => {
                 let removing = matches!(result, Ok(Reply::Done { removing: true }));
                 let frame = match result {
-                    Ok(reply) => ServerFrame::Reply { id, reply: Box::new(reply.speak(protocol)) },
+                    Ok(reply) => ServerFrame::Reply { id, reply: Box::new(status.reply(reply)) },
                     Err(error) => ServerFrame::Failed { id, error },
                 };
                 let sent = drain(&mut writer, &mut status, &mut events).await

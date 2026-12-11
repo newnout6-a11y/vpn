@@ -62,9 +62,10 @@ use crate::svc_core::notify::{NoticeCategory, Notifier};
 pub use domains::DomainHistory;
 pub(crate) use gate::BudgetGate;
 pub(crate) use inputs::own_exe;
-pub(crate) use monitor::exit_route;
+pub(crate) use monitor::{ExitRead, exit_reads, exit_route};
 pub(crate) use peers::vpn_profile;
 pub(crate) use probe::session_route;
+pub(crate) use soft::{ProxyStep, proxy_steps};
 
 /// The tunnel service and the automation over it, built together: automation drives this
 /// tunnel's lifecycle and shares its one tweak journal.
@@ -119,7 +120,7 @@ pub fn build(backend: &Arc<Backend>) -> AppResult<Built> {
     let reader = Arc::new(IpReader::new());
     let fingerprints = Fingerprints::default();
     let failover = Arc::new(ServerFailover::new(b.servers.clone(), fingerprints.clone()));
-    let ip = IpMonitor::new(reader.clone());
+    let ip = IpMonitor::new(Arc::new(monitor::Timed(reader.clone())));
     // One Soft capture for the whole process: the runtime writes its mixed port, the local-proxy
     // detector reads it so a scan can never pick our own inbound as the upstream.
     let proxy_capture = Arc::new(ProxyCapture::new());

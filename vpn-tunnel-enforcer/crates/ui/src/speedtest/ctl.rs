@@ -9,7 +9,7 @@ use tokio::sync::watch;
 use vpnte_base::Msg;
 
 use super::SpeedTestApi;
-use super::model::{SpeedProgress, SpeedResult};
+use super::model::{SpeedPath, SpeedProgress, SpeedResult};
 use crate::widgets::JobSlot;
 
 /// The run slot and its live progress (Copy handles owned by the page root).
@@ -31,21 +31,26 @@ pub(crate) fn use_controller(api: Rc<dyn SpeedTestApi>) -> Controller {
 }
 
 impl Controller {
-    /// Starts a test unless one runs. Progress comes through a channel of this run only, so an
+    /// Starts a test over `path` (the page state's: the run's own path shows from the first
+    /// render, a7) unless one runs. Progress comes through a channel of this run only, so an
     /// event of an older run can never move the bar.
-    pub fn start(self) {
+    pub fn start(self, path: SpeedPath) {
         let mut progress = self.progress;
         if self.job.running() {
             return;
         }
         self.job.clear();
-        progress.set(Some(SpeedProgress::default()));
+        let first = SpeedProgress {
+            path,
+            ..SpeedProgress::default()
+        };
+        progress.set(Some(first.clone()));
         let api = self.api.read().clone();
         self.job.start(move |token| async move {
-            let (tx, mut rx) = watch::channel(SpeedProgress::default());
+            let (tx, mut rx) = watch::channel(first);
             let pump = async move {
                 while rx.changed().await.is_ok() {
-                    let next = *rx.borrow_and_update();
+                    let next = rx.borrow_and_update().clone();
                     progress.set(Some(next));
                 }
             };
@@ -106,7 +111,7 @@ mod tests {
     use vpnte_base::{AppError, AppResult, ErrorKind};
 
     use super::*;
-    use crate::speedtest::model::{Egress, SpeedPhase, SpeedTestState};
+    use crate::speedtest::model::{Egress, SpeedPath, SpeedPhase, SpeedTestState};
 
     /// The Russian catalog text of `key`.
     fn ru_text(key: &str) -> String {
@@ -180,7 +185,7 @@ mod tests {
     fn mount() -> (VirtualDom, Probe) {
         let api = Rc::new(Script {
             state: watch::Sender::new(SpeedTestState {
-                tunnel_running: true,
+                path: SpeedPath::Tunnel,
                 ..Default::default()
             }),
             replies: RefCell::default(),
@@ -203,7 +208,7 @@ mod tests {
     }
 
     fn progress(dom: &VirtualDom, ctl: Controller) -> Option<SpeedProgress> {
-        dom.in_runtime(|| *ctl.progress.peek())
+        dom.in_runtime(|| ctl.progress.peek().clone())
     }
 
     fn result(download: f64) -> SpeedResult {
@@ -213,8 +218,18 @@ mod tests {
             download_mbps: download,
             upload_mbps: Some(10.0),
             latency_ms: 40,
+            jitter_ms: Some(3),
+            latency_samples: Some(10),
             server_name: "Cloudflare".into(),
-            profile_used: "Test".into(),
+            upload_server: Some("Cloudflare".into()),
+            profile_used: Some("Test".into()),
+            path: SpeedPath::Tunnel,
+            download_streams: Some(8),
+            upload_streams: Some(4),
+            download_estimate: false,
+            upload_estimate: false,
+            data_bytes: Some(90_000_000),
+            connections: Some(1),
             egress: Egress::Match,
             plain_http: false,
         }
@@ -222,23 +237,30 @@ mod tests {
 
     /// §7.7 "owns a request before progress": the previous run's late event is ignored, the own
     /// event moves the bar; Cancel cancels; a cancelled run shows no text and frees the button.
+    /// a7: before the backend's first frame the run already shows its own path (a Tunnel run
+    /// never reads «напрямую, без VPN»).
     #[tokio::test]
     async fn only_the_own_run_moves_the_bar_and_cancel_is_silent() {
         let (mut dom, probe) = mount();
         let ctl = ctl(&probe);
         let _first = probe.api.reply();
-        dom.in_runtime(|| ctl.start());
+        dom.in_runtime(|| ctl.start(SpeedPath::Tunnel));
         settle(&mut dom, 4, 30).await;
-        assert_eq!(progress(&dom, ctl), Some(SpeedProgress::default()));
+        let first = SpeedProgress {
+            path: SpeedPath::Tunnel,
+            ..SpeedProgress::default()
+        };
+        assert_eq!(progress(&dom, ctl), Some(first));
         dom.in_runtime(|| ctl.cancel());
         let (old_tx, old_token) = probe.api.run(0);
         assert!(old_token.is_cancelled());
         let _second = probe.api.reply();
-        dom.in_runtime(|| ctl.start());
+        dom.in_runtime(|| ctl.start(SpeedPath::Direct));
         settle(&mut dom, 4, 30).await;
         let late = SpeedProgress {
             percent: 77,
             phase: SpeedPhase::Upload,
+            ..SpeedProgress::default()
         };
         assert!(
             old_tx.send(late).is_err(),
@@ -248,8 +270,9 @@ mod tests {
         let own = SpeedProgress {
             percent: 45,
             phase: SpeedPhase::Download,
+            ..SpeedProgress::default()
         };
-        tx.send(own).expect("own run alive");
+        tx.send(own.clone()).expect("own run alive");
         settle(&mut dom, 4, 30).await;
         assert_eq!(progress(&dom, ctl), Some(own));
         dom.in_runtime(|| ctl.cancel());
@@ -268,7 +291,7 @@ mod tests {
         let (mut dom, probe) = mount();
         let reply = probe.api.reply();
         let ctl = ctl(&probe);
-        dom.in_runtime(|| ctl.start());
+        dom.in_runtime(|| ctl.start(SpeedPath::Direct));
         settle(&mut dom, 4, 30).await;
         let (_, token) = probe.api.run(0);
         probe.show.set(false);
@@ -289,7 +312,7 @@ mod tests {
         let ctl = ctl(&probe);
         let no_tunnel = AppError::conflict(Msg::new("speedTest.vpnNotConnected"));
         probe.api.reply().send(Err(no_tunnel)).expect("queued");
-        dom.in_runtime(|| ctl.start());
+        dom.in_runtime(|| ctl.start(SpeedPath::Direct));
         settle(&mut dom, 4, 30).await;
         let text = "VPN не подключён. Подключите VPN перед запуском теста скорости.";
         dom.in_runtime(|| {
@@ -298,7 +321,7 @@ mod tests {
             assert_eq!(*ctl.progress.peek(), None);
         });
         probe.api.reply().send(Ok(result(87.4))).expect("queued");
-        dom.in_runtime(|| ctl.start());
+        dom.in_runtime(|| ctl.start(SpeedPath::Direct));
         settle(&mut dom, 4, 30).await;
         assert_ne!(probe.api.run(0).1, probe.api.run(1).1);
         dom.in_runtime(|| {

@@ -40,8 +40,6 @@
     "swissCopied": "copied",
     "swissNoServer": "No server selected",
     "swissMs": "ms",
-    "swissOffline": "offline",
-    "swissUnchecked": "not checked",
     "swissInTunnel": "in the tunnel",
     "swissEnable": "Turn protection on",
     "swissDisable": "Turn protection off",
@@ -782,8 +780,6 @@
     "wanderLogs": "What's in the log…"
   },
   "swiss": {
-    "justNow": "now",
-    "bestPing": "Best ping · click to ping again",
     "traffic": "Traffic",
     "mbps": "Mbit/s",
     "secondsAgo": "{{n}} s ago",
@@ -799,9 +795,6 @@
     "pingFailed": "Could not ping servers",
     "serversEmpty": "No servers yet — add a subscription",
     "best": "best",
-    "offline": "offline",
-    "unchecked": "unchecked",
-    "online": "online",
     "minAgo": "{{n}} min",
     "serverSelected": "Server selected: {{name}}",
     "serverSelectFailed": "Could not select server",

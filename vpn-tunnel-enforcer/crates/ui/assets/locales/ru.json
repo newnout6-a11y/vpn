@@ -40,8 +40,6 @@
     "swissCopied": "скопировано",
     "swissNoServer": "Сервер не выбран",
     "swissMs": "мс",
-    "swissOffline": "офлайн",
-    "swissUnchecked": "не проверен",
     "swissInTunnel": "в туннеле",
     "swissEnable": "Включить защиту",
     "swissDisable": "Снять защиту",
@@ -784,8 +782,6 @@
     "wanderLogs": "Что там в журнале…"
   },
   "swiss": {
-    "justNow": "сейчас",
-    "bestPing": "Лучший пинг · нажмите, чтобы пингануть",
     "traffic": "Трафик",
     "mbps": "Мбит/с",
     "secondsAgo": "{{n}} с назад",
@@ -801,9 +797,6 @@
     "pingFailed": "Не удалось пингануть серверы",
     "serversEmpty": "Серверов пока нет — добавьте подписку",
     "best": "лучший",
-    "offline": "офлайн",
-    "unchecked": "не пров.",
-    "online": "онлайн",
     "minAgo": "{{n}} мин",
     "serverSelected": "Выбран сервер: {{name}}",
     "serverSelectFailed": "Не удалось выбрать сервер",

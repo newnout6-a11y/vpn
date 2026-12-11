@@ -19,9 +19,11 @@ use vpnte_base::{AppError, ErrorKind, Msg};
 use vpnte_profiles::model::Profile;
 
 mod status;
+mod steps;
 mod switch;
 
 pub use status::{ProxyEndpoint, SessionEndpoints, TunStatus, TunStatusKind, TunWarning};
+pub use steps::{OpEnd, OpKind, OpOutcome, OpSteps, Step, StepKind, StepNote, StepState};
 pub use switch::{OwnerCheck, Slot, SwitchFailure, SwitchOutcome, SwitchPhase, SwitchReceipt};
 
 /// A server key ready to run: the typed profile, the server-list id and the device to imitate.

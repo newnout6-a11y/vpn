@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use vpnte_base::types::{Engine, Loopback};
 use vpnte_base::{AppError, AppResult, ErrorKind, Msg};
@@ -20,10 +21,10 @@ use vpnte_winnet::adapters::{TUN_V4, TUN_V6};
 use super::actor::{Actor, Phase, SlotSession};
 use super::capture::{Capture, CaptureProof, EngineParts};
 use super::engines::{CoreProc, EchoFailure, Engines, core_budget, echo_failed, echo_failure};
-use super::{Timings, config};
+use super::{Timings, config, steps};
 use crate::api::{
-    Mode, NameHint, Origin, OwnerCheck, Slot, StartRequest, SwitchFailure, SwitchOutcome,
-    SwitchPhase, SwitchReceipt, TunnelEvent, VpnProfile,
+    Mode, NameHint, OpKind, OpOutcome, Origin, OwnerCheck, Slot, StartRequest, StepKind, StepNote,
+    SwitchFailure, SwitchOutcome, SwitchPhase, SwitchReceipt, TunStatus, TunnelEvent, VpnProfile,
 };
 use crate::switch::{SwitchOps, run_protected_switch};
 
@@ -84,6 +85,10 @@ struct RuntimeSwitch<'a> {
     staged_at: Option<tokio::time::Instant>,
     /// The candidate's names answered from this process's memory (lab L11-4).
     recalled: Vec<String>,
+    /// The status watch: the switch's steps (p-connect-live).
+    status: &'a watch::Sender<TunStatus>,
+    /// How the candidate's proof after the select was made (its step's note).
+    proved_by: Option<StepNote>,
 }
 
 /// The switch failed where its candidate was dialled (staged, probed, confirmed): an address it
@@ -97,6 +102,22 @@ pub fn dial_failed(receipt: &SwitchReceipt) -> bool {
         )
     };
     receipt.outcome == SwitchOutcome::Failed && receipt.failures.iter().any(dialled)
+}
+
+/// The note of a proof after the select: an echo's address, or `None` = proven by traffic.
+fn proof_note(echoed: Option<&IpAddr>) -> StepNote {
+    match echoed {
+        Some(_) => StepNote::Echo,
+        None => StepNote::Traffic,
+    }
+}
+
+/// The Xray slot's step note.
+fn slot_note(slot: EngineSlot) -> StepNote {
+    match slot {
+        EngineSlot::A => StepNote::SlotA,
+        EngineSlot::B => StepNote::SlotB,
+    }
 }
 
 /// How long a candidate proven by its own traffic may take to show it.
@@ -227,10 +248,14 @@ impl RuntimeSwitch<'_> {
         let limit = budget.saturating_mul(2);
         match self.data_back(slot, limit, None, budget).await {
             Ok(ip) => {
+                self.proved_by = Some(proof_note(ip.as_ref()));
                 self.slots.egress[slot.index()] = ip;
                 Ok(())
             }
-            Err(e) if echo_failure(&e) == Some(EchoFailure::NoAddress) => Ok(()),
+            Err(e) if echo_failure(&e) == Some(EchoFailure::NoAddress) => {
+                self.proved_by = Some(StepNote::Echo);
+                Ok(())
+            }
             Err(e) if echo_failure(&e) == Some(EchoFailure::NoReply) => {
                 Err(unconfirmed("no answer through the fresh candidate"))
             }
@@ -247,6 +272,7 @@ impl RuntimeSwitch<'_> {
             let carried = self.engines.slot_downloads(self.clash, slot).await;
             if carried.is_ok_and(|c| c.iter().any(|(_, down)| *down > 0)) {
                 tracing::info!(?slot, "switch: the new slot carries traffic");
+                self.proved_by = Some(StepNote::Traffic);
                 return Ok(());
             }
             if tokio::time::Instant::now() >= until {
@@ -264,6 +290,7 @@ impl RuntimeSwitch<'_> {
         let ip = engines
             .egress_via(profile, ep.port(), creds, self.settle, self.cancel)
             .await?;
+        self.proved_by = Some(StepNote::Echo);
         self.slots.egress[slot.index()] = Some(ip);
         Ok(())
     }
@@ -363,15 +390,27 @@ impl SwitchOps for RuntimeSwitch<'_> {
         // The TUN is up: names resolve through sing-box's bootstrap inbound, never by Xray.
         let dns = SocketAddr::from((Ipv4Addr::LOCALHOST, self.slots.dns_bootstrap));
         let step = std::time::Instant::now();
+        let hosts = graph.hosts();
+        let mark = (!hosts.is_empty()).then(|| steps::begin(self.status, StepKind::Address));
         // speed3 S3-10 (b): a name the app's hint answers skips the bootstrap's cold direct DoH,
         // and so does one this process already holds (lab L11-4).
-        let (hinted, ask) = hinted(&graph.hosts(), &self.hints);
+        let (hinted, ask) = hinted(&hosts, &self.hints);
         let (recalled, ask) = recalled(ask, cancel).await;
         self.recalled = recalled.keys().cloned().collect();
         let mut resolved = Resolved::default();
         if !ask.is_empty() {
             let path = ResolvePath::ViaSingBox(dns);
-            resolved = self.engines.resolve(&ask, path, cancel).await?;
+            let looked: AppResult<Resolved> = self
+                .engines
+                .resolve(&ask, path, cancel)
+                .await
+                .map_err(Into::into);
+            if let Some(mark) = mark {
+                steps::end(self.status, mark, &looked, Some(StepNote::LookedUp));
+            }
+            resolved = looked?;
+        } else if let Some(mark) = mark {
+            steps::done(self.status, mark, Some(StepNote::Ahead));
         }
         resolved.addrs.extend(hinted);
         resolved.addrs.extend(recalled);
@@ -397,7 +436,15 @@ impl SwitchOps for RuntimeSwitch<'_> {
         // A staged slot has no proven exit yet: an address of its last server must never be
         // published for this one when its traffic proves it.
         self.slots.egress[slot.index()] = None;
-        self.slots.slots.start(slot, ep, launch, cancel).await?;
+        let mark = steps::begin(self.status, StepKind::Xray);
+        let started: AppResult<()> = self
+            .slots
+            .slots
+            .start(slot, ep, launch, cancel)
+            .await
+            .map_err(Into::into);
+        steps::end(self.status, mark, &started, Some(slot_note(slot)));
+        started?;
         self.staged_at = Some(tokio::time::Instant::now());
         Ok(())
     }
@@ -424,6 +471,7 @@ impl SwitchOps for RuntimeSwitch<'_> {
             tracing::info!("switch: fresh evidence: select first, one proof after");
             return Ok(());
         }
+        let mark = steps::begin(self.status, StepKind::Candidate);
         let ip = self
             .engines
             .egress_via(
@@ -433,56 +481,42 @@ impl SwitchOps for RuntimeSwitch<'_> {
                 self.settle,
                 cancel,
             )
-            .await?;
-        self.slots.egress[i] = Some(ip);
+            .await;
+        steps::end(self.status, mark, &ip, Some(StepNote::Echo));
+        self.slots.egress[i] = Some(ip?);
         Ok(())
     }
 
     async fn select(&mut self, slot: Slot) -> AppResult<()> {
-        self.engines.select(self.clash, engine_slot(slot)).await
+        let slot = engine_slot(slot);
+        let back = slot == self.previous;
+        let mark = if back {
+            steps::begin_once(self.status, StepKind::Restore)
+        } else {
+            steps::begin(self.status, StepKind::HandOver)
+        };
+        let selected = self.engines.select(self.clash, slot).await;
+        // A restore ends with its proof (`confirm`), unless its select failed.
+        if !back || selected.is_err() {
+            steps::end(self.status, mark, &selected, None);
+        }
+        selected
     }
 
     async fn confirm(&mut self, slot: Slot) -> AppResult<()> {
         let slot = engine_slot(slot);
-        let running = self.slots.slots.running(slot);
-        if !proven(running, self.capture, self.proof).await {
-            return Err(unconfirmed("slot or routes not proven"));
-        }
-        if self.by_traffic && slot != self.previous {
-            return self.confirm_by_traffic(slot).await;
-        }
-        if self.fresh && slot != self.previous {
-            return self.confirm_fresh(slot).await;
-        }
-        // A slot proven by its traffic named no exit (a switch by traffic, a recovery proven by
-        // traffic: Lane A's L10-2): the selector was read back, so any answer proves it, as for a
-        // balanced slot.
-        let expected = self.slots.egress[slot.index()];
-        let balanced = self.slots.balanced[slot.index()] || expected.is_none();
-        let expected = expected.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-        if slot == self.previous {
-            // The retained upstream gets its own short, fresh proof the caller cannot cancel.
-            let (budget, token) = (self.timings.confirm_previous, CancellationToken::new());
-            let seen = self.echo(budget, None, &token).await;
-            tunnel_exit_matches(seen, expected, balanced)?;
+        let back = slot == self.previous;
+        let kind = if back {
+            StepKind::Restore
         } else {
-            // Lab L11-3: its own traffic proves it too (any exit: the selector was read back),
-            // and a balanced candidate not settled yet is asked again at its settle point.
-            let (limit, settle) = (self.timings.confirm_candidate, self.settle_left());
-            let within = core_budget(limit, settle).1.total;
-            if let Some(seen) = self
-                .data_back(slot, limit, settle, within)
-                .await
-                .transpose()
-            {
-                tunnel_exit_matches(seen, expected, balanced)?;
-            }
-        }
-        let running = self.slots.slots.running(slot);
-        if !proven(running, self.capture, self.proof).await {
-            return Err(unconfirmed("slot or routes lost during the proof"));
-        }
-        Ok(())
+            StepKind::Proof
+        };
+        let mark = steps::begin_once(self.status, kind);
+        self.proved_by = None;
+        let confirmed = self.confirmed(slot).await;
+        let note = if back { None } else { self.proved_by };
+        steps::end(self.status, mark, &confirmed, note);
+        confirmed
     }
 
     fn alive(&self, slot: Slot) -> bool {
@@ -514,6 +548,79 @@ impl SwitchOps for RuntimeSwitch<'_> {
     }
 }
 
+impl RuntimeSwitch<'_> {
+    /// Fresh proof that the tunnel egresses through `slot` (`SwitchOps::confirm`).
+    async fn confirmed(&mut self, slot: EngineSlot) -> AppResult<()> {
+        let running = self.slots.slots.running(slot);
+        if !proven(running, self.capture, self.proof).await {
+            return Err(unconfirmed("slot or routes not proven"));
+        }
+        if self.by_traffic && slot != self.previous {
+            return self.confirm_by_traffic(slot).await;
+        }
+        if self.fresh && slot != self.previous {
+            return self.confirm_fresh(slot).await;
+        }
+        // A slot proven by its traffic named no exit (a switch by traffic, a recovery proven by
+        // traffic: Lane A's L10-2): the selector was read back, so any answer proves it, as for a
+        // balanced slot.
+        let expected = self.slots.egress[slot.index()];
+        let balanced = self.slots.balanced[slot.index()] || expected.is_none();
+        let expected = expected.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        if slot == self.previous {
+            // The retained upstream gets its own short, fresh proof the caller cannot cancel.
+            let (budget, token) = (self.timings.confirm_previous, CancellationToken::new());
+            let seen = self.echo(budget, None, &token).await;
+            tunnel_exit_matches(seen, expected, balanced)?;
+        } else {
+            // Lab L11-3: its own traffic proves it too (any exit: the selector was read back),
+            // and a balanced candidate not settled yet is asked again at its settle point.
+            let (limit, settle) = (self.timings.confirm_candidate, self.settle_left());
+            let within = core_budget(limit, settle).1.total;
+            let seen = self.data_back(slot, limit, settle, within).await;
+            self.proved_by = match &seen {
+                Ok(ip) => Some(proof_note(ip.as_ref())),
+                Err(_) => None,
+            };
+            if let Some(seen) = seen.transpose() {
+                tunnel_exit_matches(seen, expected, balanced)?;
+            }
+        }
+        let running = self.slots.slots.running(slot);
+        if !proven(running, self.capture, self.proof).await {
+            return Err(unconfirmed("slot or routes lost during the proof"));
+        }
+        Ok(())
+    }
+}
+
+/// How a switch's steps end (reviews connectlive-a6/b5/b6): a committed switch stands (an old
+/// slot left running is its note), a failure names its reason (a failed step's own wins in
+/// `end_op_as`), and a cancel the core's crash caused names the crash, not the user; `None`
+/// (not in place after all) gives way to a restart.
+fn switch_end(receipt: Option<&SwitchReceipt>, crashed: bool) -> (OpOutcome, Option<Msg>) {
+    let Some(r) = receipt else {
+        return (OpOutcome::Cancelled, None);
+    };
+    let first = r.failures.first().map(|f| f.phase);
+    let key = match r.outcome {
+        SwitchOutcome::Success if r.previous_stopped => return (OpOutcome::Ok, None),
+        SwitchOutcome::Success => {
+            let note = Msg::new("tunnel.runtime.switch.previousLeft");
+            return (OpOutcome::Ok, Some(note));
+        }
+        SwitchOutcome::Cancelled if !crashed => return (OpOutcome::Cancelled, None),
+        SwitchOutcome::Cancelled => "tunnel.runtime.switch.coreExited",
+        // Admitted only while the active slot runs: before the stage, the candidate's is taken.
+        SwitchOutcome::Failed if !r.committed && first == Some(SwitchPhase::Ownership) => {
+            "tunnel.runtime.switch.slotBusy"
+        }
+        // No step failed: a fence found a slot stopped, or the committed one died.
+        SwitchOutcome::Failed => "tunnel.runtime.switch.slotStopped",
+    };
+    (OpOutcome::Failed, Some(Msg::new(key)))
+}
+
 impl Actor {
     /// Swaps the upstream behind the running tunnel, or `None` when that is not possible in
     /// place (anything but a compatible Xray-slot session). `stops` = the stop counter when the
@@ -531,6 +638,7 @@ impl Actor {
         if !admitted {
             return None;
         }
+        self.begin_op(OpKind::Switch);
         self.switches += 1;
         let generation = self.switches;
         self.emit(TunnelEvent::SwitchBegan { generation });
@@ -538,6 +646,10 @@ impl Actor {
         self.guard_op(&op);
         let receipt = self.run_switch(&next, &op, &is_owner, stops).await;
         self.clear_op();
+        let crashed = matches!(&self.phase,
+            Phase::Running(s) if s.core.exit_watch().borrow().is_some());
+        let (outcome, reason) = switch_end(receipt.as_ref(), crashed);
+        self.end_op_as(outcome, reason);
         if let Some(receipt) = &receipt {
             self.emit(TunnelEvent::SwitchFinished {
                 generation,
@@ -627,6 +739,7 @@ impl Actor {
         let deps = &self.deps;
         let capture = &*self.capture;
         let stops = &self.shared.stops;
+        let status = &self.status;
         let Phase::Running(s) = &mut self.phase else {
             return None;
         };
@@ -655,6 +768,8 @@ impl Actor {
             check,
             staged_at: None,
             recalled: Vec::new(),
+            status,
+            proved_by: None,
         };
         let candidate = previous.other();
         let mut receipt = {
@@ -676,6 +791,23 @@ impl Actor {
             .any(|f| f.phase == SwitchPhase::Stage);
         if receipt.previous_preserved && receipt.candidate_stopped && stage_failed {
             // Another listener may have claimed the standby port: reallocate next time.
+            ops.slots.suspect = true;
+        }
+        if !receipt.committed && !receipt.candidate_stopped {
+            // Review connectlive-a6: the candidate's slot may still run (its exit unconfirmed,
+            // or taken before the stage); the next switch takes a protected restart instead of
+            // failing on it.
+            ops.slots.suspect = true;
+        }
+        if receipt.committed
+            && receipt.outcome == SwitchOutcome::Failed
+            && receipt.active_slot.is_some()
+        {
+            // Review connectlive-b6: the traffic left through the proven candidate and is never
+            // rolled back; only the old slot's exit went unconfirmed. The switch stands, and the
+            // next one takes a protected restart: the leftover may still hold its slot.
+            tracing::warn!("previous upstream slot left running after the switch");
+            receipt.outcome = SwitchOutcome::Success;
             ops.slots.suspect = true;
         }
         if dial_failed(&receipt) && !ops.recalled.is_empty() {

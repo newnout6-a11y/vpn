@@ -252,6 +252,8 @@ impl Host {
             Request::Update(ask) => self.update(&client.user, ask).await,
             Request::ServiceLog => self.service_log(client).await,
             Request::EngineLog(log) => self.engine_log(client, log).await,
+            // The connection's status relay takes note of it (`conn`); nothing else changes.
+            Request::Steps => Ok(Reply::Done { removing: false }),
         }
     }
 
@@ -330,6 +332,7 @@ impl Host {
         let runtime = &self.deps.runtime;
         let mut tunnel = StatusWire::from(&*runtime.status().borrow());
         tunnel.self_test = self.self_test_for(&client.user, &tunnel);
+        self.steps_for(&client.user, &mut tunnel.steps);
         tunnel.rule_sets = self.deps.inputs.rule_sets();
         let own = self.session_user.lock().as_deref() == Some(client.user.as_str());
         if !own {

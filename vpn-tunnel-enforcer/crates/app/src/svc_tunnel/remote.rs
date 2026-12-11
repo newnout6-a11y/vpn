@@ -423,6 +423,12 @@ impl Remote {
             st.attaching = true;
         }
         tokio::spawn(dispatch(self.0.clone(), frames, gone.clone()));
+        // p-connect-live: the status carries the operation steps from now on (before the first
+        // view, so it has them). An older service answers `badRequest`: the start page then
+        // shows its caption and ruler as before.
+        if let Err(err) = self.send(&requests, Request::Steps).await {
+            tracing::debug!(error = ?err, "the service sends no operation steps");
+        }
         let view = self.send(&requests, Request::Status).await;
         self.settle(view);
         // The Hello made this connection the controller: the user's own lists go now.
@@ -840,6 +846,15 @@ fn on_lost(inner: &Inner) {
         let _ = inner
             .events
             .send(TunnelEvent::Status(TunStatusKind::Stopped));
+    } else {
+        // connectlive-a1: an operation still open (a start's proof, a recovery's pause) would
+        // tick on the page forever: its end can only come over the lost link. Its outcome is
+        // unknown here, so it goes rather than being called failed; after a relink the
+        // service's own record shows again.
+        inner.status.send_if_modified(|s| {
+            let open = s.steps.as_ref().is_some_and(|o| o.end.is_none());
+            open && s.steps.take().is_some()
+        });
     }
     if !inner.shutdown.is_cancelled() {
         inner.losses.send_modify(|n| *n += 1);

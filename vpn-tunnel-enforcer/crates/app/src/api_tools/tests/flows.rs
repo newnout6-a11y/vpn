@@ -1,6 +1,6 @@
 //! The pages' flows over a fake tunnel (no engine, no Internet, no system change): a check of a
 //! loopback site with the tunnel off, its history and push, a bad link, a cancelled check,
-//! clearing, the routing test without a session, the speed test's refusals, the pushed session
+//! clearing, the routing test without a session, the speed test's path, the pushed session
 //! flag, the progress bridge and the server-switch trigger.
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,22 +11,38 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use vpnte_base::types::{AdaptiveMode, Owner};
 use vpnte_base::{AppResult, ErrorKind};
-use vpnte_probes::speedtest as probe;
+use vpnte_probes::speedtest::{self as probe, Hold};
 use vpnte_tunnel::api::{CaptureKind, ProxyEndpoint, SessionEndpoints, TunStatus};
+use vpnte_tunnel::fsm::{Transition, TunnelSnapshot, TunnelState};
 use vpnte_tunnel::history::SessionMode;
-use vpnte_tunnel::lifecycle::SessionView;
+use vpnte_tunnel::lifecycle::{ForeignVpn, SessionView};
 use vpnte_ui::availability::{AvailabilityApi, RoutingVerdict, UrlVerdict};
-use vpnte_ui::speedtest::{SpeedPhase, SpeedProgress, SpeedTestApi};
+use vpnte_ui::speedtest::{SpeedPath, SpeedPhase, SpeedProgress, SpeedTestApi};
 
-use super::super::speed::{forward, server_switched};
-use super::super::{Availability, Shared, SpeedTest};
+use super::super::speed::{Facts, Next, changed, forward, next, server_switched};
+use super::super::{Availability, Session, Shared, SpeedTest};
 use crate::api_settings::test_support::{FakeTunnel, TempDir, backend};
+
+/// Another VPN's tunnel as a test sets it (none by default).
+#[derive(Default)]
+struct FakeForeign(parking_lot::Mutex<Option<String>>);
+
+impl ForeignVpn for FakeForeign {
+    fn full_tunnel(&self) -> Option<String> {
+        self.0.lock().clone()
+    }
+}
 
 /// Both pages' shared state over a throw-away backend and a fake, idle tunnel.
 fn shared(name: &str) -> (TempDir, Arc<FakeTunnel>, Arc<Shared>) {
+    shared_with(name, Arc::default())
+}
+
+/// [`shared`] with `foreign` as the PC's other VPN.
+fn shared_with(name: &str, foreign: Arc<FakeForeign>) -> (TempDir, Arc<FakeTunnel>, Arc<Shared>) {
     let dir = TempDir::new(name);
     let tunnel = FakeTunnel::new(false);
-    let shared = Shared::start(backend(&dir, tunnel.clone()));
+    let shared = Shared::start(backend(&dir, tunnel.clone()), foreign);
     (dir, tunnel, shared)
 }
 
@@ -156,64 +172,154 @@ async fn the_routing_test_without_a_session_reports_the_tunnel_off() {
     assert_eq!((report.vpn_ip, report.direct_ip), (None, None));
 }
 
-/// B-ST-6 / NOADMIN §2: no session is refused before any request; a Soft session too, since
-/// the measurement would time the direct line. Nothing is saved and no frame is sent.
-#[tokio::test]
-async fn the_speed_test_refuses_without_a_tun_session() {
-    let (_dir, tunnel, shared) = shared("tools-speed");
-    let api = SpeedTest(shared.clone());
-    let (progress, frames) = watch::channel(SpeedProgress::default());
-    let err = api
-        .run(progress.clone(), CancellationToken::new())
-        .await
-        .expect_err("no session");
-    assert_eq!(err.kind, ErrorKind::Conflict);
-    assert_eq!(
-        err.msg.map(|m| m.key),
-        Some("probes.speed.notConnected".into())
-    );
-    tunnel.status.send_replace(running(CaptureKind::Proxy));
-    let err = api
-        .run(progress.clone(), CancellationToken::new())
-        .await
-        .expect_err("soft");
-    assert_eq!(err.kind, ErrorKind::Conflict);
-    assert_eq!(
-        err.msg.map(|m| m.key),
-        Some("app.tools.speed.softUnavailable".into())
-    );
-    // `progress` is still held here, so the channel is open and simply untouched.
-    assert!(!frames.has_changed().expect("open"));
-    drop(progress);
-    assert_eq!(shared.speed_tests.read(|d| d.history.len()), 0);
+/// The facts of an idle PC: no session, nothing held, no other VPN.
+fn idle() -> Facts {
+    Facts {
+        session: Session::Off,
+        open: false,
+        state: TunnelState::Disconnected,
+        transition: None,
+        other_vpn: false,
+    }
 }
 
-/// The session flag follows the tunnel on both pages without a page action.
+fn routed(facts: &Facts) -> vpnte_probes::speedtest::Via {
+    match next(facts).expect("route") {
+        Next::Run { via, .. } => via,
+        Next::Held(hold) => panic!("held: {hold:?}"),
+    }
+}
+
+/// p-speed-live: no needless refusal. The run takes the session's path: bound to the TUN in
+/// Tunnel mode, through the engine's loopback inbound in Proxy mode (exit samples there too),
+/// the line itself without a session (nothing to compare the exit with). Checked on the route
+/// only: a real run would measure the Internet from this PC.
+#[test]
+fn the_speed_test_takes_the_session_path() {
+    use vpnte_probes::public_ip::IpRoute;
+    use vpnte_probes::speedtest::Via;
+    assert_eq!(
+        next(&idle()).expect("route"),
+        Next::Run {
+            via: Via::Direct,
+            exit: None
+        }
+    );
+    let tun = Facts {
+        session: Session::Tun {
+            direct: None,
+            profile: Some("Test".into()),
+        },
+        open: true,
+        state: TunnelState::Connected,
+        ..idle()
+    };
+    let Next::Run { via, exit } = next(&tun).expect("route") else {
+        panic!("held")
+    };
+    assert_eq!(via, Via::Tun(vpnte_winnet::adapters::TUN_V4.addr()));
+    assert!(matches!(exit, Some(IpRoute::Tun { .. })));
+    let proxy = Facts {
+        session: Session::Proxy {
+            proxy: Some(2080),
+            direct: None,
+        },
+        ..tun.clone()
+    };
+    let Next::Run { via, exit } = next(&proxy).expect("route") else {
+        panic!("held")
+    };
+    let url = reqwest::Url::parse("socks5h://127.0.0.1:2080").expect("url");
+    assert_eq!(via, Via::Proxy(url));
+    assert!(matches!(exit, Some(IpRoute::Loopback(l)) if l.port == 2080 && l.creds.is_none()));
+    // An engine whose inbound is not published yet is a start in progress, not "no session".
+    let unknown = Facts {
+        session: Session::Proxy {
+            proxy: None,
+            direct: None,
+        },
+        ..tun
+    };
+    assert_eq!(next(&unknown).expect("route"), Next::Held(Hold::Connecting));
+}
+
+/// b1: a session the lifecycle still holds (a restart, the kill switch's pause), a connect in
+/// flight, or a kill switch that keeps the internet closed is no "no session": the run never
+/// goes direct then (around the kill switch); only an idle PC measures the line.
+#[test]
+fn a_held_state_never_runs_direct() {
+    let paused = Facts {
+        open: true,
+        state: TunnelState::Blocked,
+        transition: Some(Transition::Reconnecting),
+        ..idle()
+    };
+    assert_eq!(next(&paused).expect("held"), Next::Held(Hold::Reconnecting));
+    let restarting = Facts {
+        open: true,
+        state: TunnelState::Connected,
+        ..idle()
+    };
+    assert_eq!(
+        next(&restarting).expect("held"),
+        Next::Held(Hold::Reconnecting)
+    );
+    let connecting = Facts {
+        transition: Some(Transition::Connecting),
+        ..idle()
+    };
+    assert_eq!(
+        next(&connecting).expect("held"),
+        Next::Held(Hold::Connecting)
+    );
+    for state in [TunnelState::Blocked, TunnelState::Unknown] {
+        let kept = Facts { state, ..idle() };
+        assert_eq!(next(&kept).expect("held"), Next::Held(Hold::Blocked));
+    }
+    let other = Facts {
+        other_vpn: true,
+        state: TunnelState::Blocked,
+        ..idle()
+    };
+    assert_eq!(
+        next(&other).expect("held"),
+        Next::Held(Hold::Blocked),
+        "never around a block"
+    );
+    assert_eq!(routed(&idle()), vpnte_probes::speedtest::Via::Direct);
+}
+
+/// The session flag follows the tunnel on both pages without a page action; the Speed test
+/// page gets the path of its next run and the VPN server.
 #[tokio::test]
 async fn the_session_flag_is_pushed_to_both_pages() {
     let (_dir, tunnel, shared) = shared("tools-flag");
     let mut availability = Availability(shared.clone()).state();
     let mut speed = SpeedTest(shared).state();
-    assert!(!availability.borrow().tunnel_running && !speed.borrow().tunnel_running);
+    assert!(!availability.borrow().tunnel_running);
+    assert_eq!(speed.borrow().path, SpeedPath::Direct);
     tunnel.status.send_replace(running(CaptureKind::Tun));
     let within = Duration::from_secs(5);
     tokio::time::timeout(within, availability.wait_for(|s| s.tunnel_running))
         .await
         .expect("availability pushed")
         .expect("open");
-    tokio::time::timeout(within, speed.wait_for(|s| s.tunnel_running))
+    tokio::time::timeout(within, speed.wait_for(|s| s.path == SpeedPath::Tunnel))
         .await
         .expect("speed pushed")
         .expect("open");
+    assert_eq!(speed.borrow().profile.as_deref(), Some("Test"));
     tunnel.status.send_replace(TunStatus::default());
-    tokio::time::timeout(within, speed.wait_for(|s| !s.tunnel_running))
+    tokio::time::timeout(within, speed.wait_for(|s| s.path == SpeedPath::Direct))
         .await
         .expect("stop pushed")
         .expect("open");
+    assert_eq!(speed.borrow().profile, None);
 }
 
-/// The run's frames reach the page's own channel while it runs; the probes' error frame does
-/// not; the last frame is copied even when it lands together with the answer.
+/// The run's frames reach the page's own channel while it runs, its first one at once; the
+/// probes' error frame does not; the last frame is copied even when it lands together with the
+/// answer.
 #[tokio::test]
 async fn progress_is_forwarded_into_the_page_channel() {
     let (frames, seen) = watch::channel(probe::SpeedProgress::default());
@@ -221,15 +327,20 @@ async fn progress_is_forwarded_into_the_page_channel() {
     let (step, mut next) = tokio::sync::mpsc::unbounded_channel::<probe::SpeedProgress>();
     let work = async move {
         while let Some(frame) = next.recv().await {
+            let complete = frame.phase == probe::SpeedPhase::Complete;
             frames.send_replace(frame);
-            if frame.phase == probe::SpeedPhase::Complete {
+            if complete {
                 return AppResult::Ok(7);
             }
             tokio::task::yield_now().await;
         }
         AppResult::Ok(0)
     };
-    let frame = |percent, phase| probe::SpeedProgress { percent, phase };
+    let frame = |percent, phase| probe::SpeedProgress {
+        percent,
+        phase,
+        ..probe::SpeedProgress::default()
+    };
     let driver = tokio::spawn(async move {
         step.send(frame(30, probe::SpeedPhase::Download))
             .expect("send");
@@ -242,7 +353,7 @@ async fn progress_is_forwarded_into_the_page_channel() {
     let mut phases = Vec::new();
     let watcher = async {
         while shown.changed().await.is_ok() {
-            let now = *shown.borrow_and_update();
+            let now = shown.borrow_and_update().clone();
             phases.push(now.phase);
             if now.phase == SpeedPhase::Complete {
                 break;
@@ -256,7 +367,15 @@ async fn progress_is_forwarded_into_the_page_channel() {
     });
     driver.await.expect("driver");
     assert_eq!(answer.expect("answer"), 7);
-    assert_eq!(phases, [SpeedPhase::Download, SpeedPhase::Complete]);
+    // The run's first frame (its path, a7) at once, then the run's own frames.
+    assert_eq!(
+        phases,
+        [
+            SpeedPhase::Latency,
+            SpeedPhase::Download,
+            SpeedPhase::Complete
+        ]
+    );
     assert_eq!(page.borrow().percent, 100);
 }
 
@@ -343,12 +462,14 @@ async fn progress_frames_reach_the_page_paced() {
             frames.send_replace(probe::SpeedProgress {
                 percent: step * 5,
                 phase: probe::SpeedPhase::Download,
+                ..probe::SpeedProgress::default()
             });
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         frames.send_replace(probe::SpeedProgress {
             percent: 100,
             phase: probe::SpeedPhase::Complete,
+            ..probe::SpeedProgress::default()
         });
         AppResult::Ok(7)
     };
@@ -356,7 +477,7 @@ async fn progress_frames_reach_the_page_paced() {
     let mut pushes = Vec::new();
     let watcher = async {
         while shown.changed().await.is_ok() {
-            let now = *shown.borrow_and_update();
+            let now = shown.borrow_and_update().clone();
             pushes.push((start.elapsed(), now.phase));
             if now.phase == SpeedPhase::Complete {
                 break;
@@ -382,6 +503,7 @@ async fn progress_frames_reach_the_page_paced() {
 #[tokio::test(start_paused = true)]
 async fn check_results_reach_the_pages_paced() {
     let (_status, status) = watch::channel(TunStatus::default());
+    let (_snapshot, snapshot) = watch::channel(TunnelSnapshot::default());
     let (checks, checks_seen) = watch::channel(0u64);
     let (_tests, tests) = watch::channel(0u64);
     let stop = CancellationToken::new();
@@ -389,6 +511,7 @@ async fn check_results_reach_the_pages_paced() {
     let seen = pushes.clone();
     let task = tokio::spawn(super::super::project::follow(
         status,
+        snapshot,
         checks_seen,
         tests,
         stop.clone(),
@@ -413,4 +536,115 @@ async fn check_results_reach_the_pages_paced() {
     }
     let last = pushes.last().map(|t| *t - start);
     assert!(last >= Some(Duration::from_millis(950)), "{last:?}");
+}
+
+/// b1: the page follows the connection state: a session the lifecycle holds while its engine
+/// recovers turns the Start button off with its calm line; connected again, it is gone.
+#[tokio::test]
+async fn the_page_says_why_a_run_waits() {
+    let (_dir, tunnel, shared) = shared("tools-held");
+    let mut speed = SpeedTest(shared).state();
+    assert_eq!(speed.borrow().hold, None);
+    tunnel.session.send_replace(session("a", 1));
+    tunnel.snapshot.send_replace(TunnelSnapshot {
+        state: TunnelState::Blocked,
+        transition: Some(Transition::Reconnecting),
+        ..TunnelSnapshot::default()
+    });
+    let within = Duration::from_secs(5);
+    let held = tokio::time::timeout(within, speed.wait_for(|s| s.hold.is_some()))
+        .await
+        .expect("pushed")
+        .expect("open")
+        .hold
+        .clone();
+    assert_eq!(
+        held.map(|m| m.key),
+        Some("probes.speed.hold.reconnecting".into())
+    );
+    tunnel.snapshot.send_replace(TunnelSnapshot {
+        state: TunnelState::Connected,
+        ..TunnelSnapshot::default()
+    });
+    tunnel.status.send_replace(running(CaptureKind::Tun));
+    tokio::time::timeout(
+        within,
+        speed.wait_for(|s| s.hold.is_none() && s.path == SpeedPath::Tunnel),
+    )
+    .await
+    .expect("cleared")
+    .expect("open");
+}
+
+/// b6: with another VPN carrying the default route a run without our session measures that
+/// VPN: the page says so before the run, and the run's path (the stored row's) says so after.
+#[tokio::test]
+async fn another_vpn_is_named_before_and_after() {
+    let foreign = Arc::new(FakeForeign::default());
+    *foreign.0.lock() = Some("Happ".into());
+    let (_dir, tunnel, shared) = shared_with("tools-other-vpn", foreign.clone());
+    let mut speed = SpeedTest(shared.clone()).state();
+    shared.refresh_foreign().await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        speed.wait_for(|s| s.path == SpeedPath::OtherVpn),
+    )
+    .await
+    .expect("pushed")
+    .expect("open");
+    let via = routed(&Facts::read(&shared, tunnel.as_ref()));
+    assert_eq!(via.path(), probe::SpeedPath::OtherVpn);
+    *foreign.0.lock() = None;
+    shared.refresh_foreign().await;
+    assert_eq!(speed.borrow().path, SpeedPath::Direct);
+}
+
+/// b4: the run ends when its path changes, not only when the server does: a session comes up
+/// under a direct run (the same server as before), a run through the tunnel loses its engine
+/// while the session stays open, another VPN takes the default route under a direct run. A
+/// change that keeps the path does not end it.
+#[tokio::test]
+async fn a_run_ends_when_its_path_changes() {
+    let short = Duration::from_millis(80);
+    let within = Duration::from_secs(5);
+    let (_dir, tunnel, shared) = shared("tools-path");
+    let mut direct = std::pin::pin!(changed(&shared, tunnel.as_ref(), probe::SpeedPath::Direct));
+    tunnel
+        .status
+        .send_modify(|s| s.profile_name = Some("Other".into()));
+    assert!(
+        tokio::time::timeout(short, &mut direct).await.is_err(),
+        "same path"
+    );
+    tunnel.status.send_replace(running(CaptureKind::Tun));
+    tokio::time::timeout(within, direct)
+        .await
+        .expect("a session came up");
+
+    tunnel.session.send_replace(session("a", 1));
+    let tun = changed(&shared, tunnel.as_ref(), probe::SpeedPath::Tunnel);
+    tunnel.status.send_replace(TunStatus::default());
+    tokio::time::timeout(within, tun)
+        .await
+        .expect("the engine went, the session stays");
+
+    tunnel.session.send_replace(None);
+    let direct = changed(&shared, tunnel.as_ref(), probe::SpeedPath::Direct);
+    shared.other_vpn.send_replace(true);
+    tokio::time::timeout(within, direct)
+        .await
+        .expect("another VPN took the route");
+}
+
+/// a7: the page gets the run's path at once, before the probes send anything.
+#[tokio::test]
+async fn the_page_gets_the_path_at_once() {
+    let (_frames, seen) = watch::channel(probe::SpeedProgress {
+        path: probe::SpeedPath::Tunnel,
+        ..probe::SpeedProgress::default()
+    });
+    let (page, shown) = watch::channel(SpeedProgress::default());
+    let work = async move { AppResult::Ok(shown.borrow().path) };
+    let path = forward(work, seen, &page).await.expect("answer");
+    assert_eq!(path, SpeedPath::Tunnel);
 }

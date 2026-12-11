@@ -317,24 +317,24 @@ fn exit(ip: Option<&str>, verdict: Verdict, leak: bool) -> ExitIp {
 #[test]
 fn exit_line_branches() {
     let vpn = "13.143.217.2";
-    let leak = exit_line(&on(), &exit(Some(vpn), Verdict::Fail, true));
+    let leak = exit_line(&on(), &exit(Some(vpn), Verdict::Fail, true), None, 0);
     assert_eq!(
         (key(&leak.sub.text), leak.sub.dash, leak.sub.alert),
         ("dashboard.swissIpLeak", true, true)
     );
-    let unverified = exit_line(&on(), &exit(Some(vpn), Verdict::NotChecked, false));
+    let unverified = exit_line(&on(), &exit(Some(vpn), Verdict::NotChecked, false), None, 0);
     assert_eq!(
         (key(&unverified.sub.text), unverified.sub.dash),
         ("dashboard.ipNotChecked", true)
     );
     assert_eq!(unverified.ip, Some(vpn.parse().unwrap()));
     assert!(!unverified.dim && !unverified.sub.alert);
-    let changed = exit_line(&on(), &exit(Some(vpn), Verdict::Warn, false));
+    let changed = exit_line(&on(), &exit(Some(vpn), Verdict::Warn, false), None, 0);
     assert_eq!(key(&changed.sub.text), "dashboard.ipChangedUnverified");
     assert!(changed.sub.dash && !changed.sub.alert);
     let mut verified = exit(Some(vpn), Verdict::Ok, false);
     assert_eq!(
-        key(&exit_line(&on(), &verified).sub.text),
+        key(&exit_line(&on(), &verified, None, 0).sub.text),
         "dashboard.swissViaVpn"
     );
     verified.geo = Some((
@@ -344,7 +344,7 @@ fn exit_line_branches() {
             city: Some("Amsterdam".into()),
         },
     ));
-    let geo = exit_line(&on(), &verified);
+    let geo = exit_line(&on(), &verified, None, 0);
     assert_eq!(
         geo.sub.text,
         Msg::new("view.identity.countryCity")
@@ -353,12 +353,14 @@ fn exit_line_branches() {
     );
     assert_eq!(geo.sub.flag.as_deref(), Some("Netherlands"));
     assert!(!geo.dim);
-    let detecting = exit_line(&on(), &exit(None, Verdict::NotChecked, false));
+    let detecting = exit_line(&on(), &exit(None, Verdict::NotChecked, false), None, 0);
     assert_eq!(key(&detecting.sub.text), "dashboard.swissIpDetecting");
     assert!(detecting.dim);
     let isp = exit_line(
         &ConnView::default(),
         &exit(Some("203.0.113.47"), Verdict::NotChecked, false),
+        None,
+        0,
     );
     assert_eq!(key(&isp.sub.text), "dashboard.swissIpYourIsp");
     assert!(!isp.unmeasured);
@@ -366,6 +368,8 @@ fn exit_line_branches() {
     let first = exit_line(
         &ConnView::default(),
         &exit(None, Verdict::NotChecked, false),
+        None,
+        0,
     );
     assert!(first.unmeasured && first.dim);
     assert_eq!(key(&first.sub.text), "dashboard.swissIpYourIsp");
@@ -375,7 +379,7 @@ fn exit_line_branches() {
         c.switching = Some("Riga-2".into());
         c.transition = Some(Transition::Reconnecting);
     });
-    let busy = exit_line(&switching, &verified);
+    let busy = exit_line(&switching, &verified, None, 0);
     assert!(busy.dim && !busy.sub.alert && busy.sub.flag.is_none());
     assert_eq!(key(&busy.sub.text), "dashboard.switchingServer");
     // A faulted tunnel proves nothing about the exit either (word ALERT, not EXPOSED): the fault
@@ -390,9 +394,9 @@ fn exit_line_branches() {
             state,
             ..ConnView::default()
         };
-        let line = exit_line(&faulted, &home_ip);
+        let line = exit_line(&faulted, &home_ip, None, 0);
         assert_eq!((key(&line.sub.text), line.dim), (text, true), "{state:?}");
-        let leaking = exit_line(&faulted, &exit(Some(vpn), Verdict::Fail, true));
+        let leaking = exit_line(&faulted, &exit(Some(vpn), Verdict::Fail, true), None, 0);
         assert_eq!(key(&leaking.sub.text), "dashboard.swissIpLeak");
         assert!(leaking.sub.alert && !leaking.dim);
     }
@@ -464,7 +468,7 @@ fn node_meta_variants() {
     );
     assert_eq!(
         node_meta(Some(""), None, Offline),
-        Msg::new("dashboard.swissOffline")
+        Msg::new("view.identity.offline")
     );
     assert_eq!(
         node_meta(Some("hy2"), None, Unknown),
@@ -472,26 +476,12 @@ fn node_meta_variants() {
     );
     assert_eq!(
         node_meta(None, None, Online),
-        Msg::new("dashboard.swissUnchecked")
+        Msg::new("view.identity.unchecked")
     );
     // A ping wins over an offline health mark, as before.
     assert_eq!(
         key(&node_meta(None, Some(5), Offline)),
         "view.identity.ping"
-    );
-}
-
-/// ui-dashboard §2.5 (`SwissPanels.tsx:249-253`).
-#[test]
-fn server_health_labels() {
-    use ServerHealth::*;
-    assert_eq!(health_label(Offline, Some(3)), Msg::new("swiss.offline"));
-    assert_eq!(health_label(Unknown, None), Msg::new("swiss.unchecked"));
-    assert_eq!(health_label(Online, None), Msg::new("swiss.online"));
-    assert_eq!(health_label(Online, Some(0)), Msg::new("swiss.justNow"));
-    assert_eq!(
-        health_label(Online, Some(7)),
-        Msg::new("swiss.minAgo").arg("n", 7)
     );
 }
 
@@ -678,7 +668,7 @@ fn emitted() -> Vec<Msg> {
         out.extend([power.label, power.title]);
         out.extend(cancel_label(conn));
         for e in &exits {
-            out.push(exit_line(conn, e).sub.text);
+            out.push(exit_line(conn, e, None, 0).sub.text);
             out.extend(real_line(conn, e, None).sub().map(|s| s.text));
         }
         for fw in &firewalls {
@@ -724,10 +714,50 @@ fn emitted() -> Vec<Msg> {
         ] {
             out.push(node_meta(protocol, ping, health));
         }
-        for ago in [None, Some(0), Some(4)] {
-            out.push(health_label(health, ago));
-        }
     }
     out.extend(TrafficHistory::new().hover_msg(HISTORY - 1));
     out
+}
+
+/// p-fix-connectlive (the owner's VERIFY report): connected, the sub-line says the exit's reads
+/// in numbers. A read that answered: the place, then who answered and how fast. A failed read
+/// while the verdict holds: when the exit was last checked, no dash, no alert. Reads failing
+/// past the hold: «— нет ответа 3 мин», still no alert.
+#[test]
+fn the_exit_line_says_its_reads_in_numbers() {
+    const T: i64 = 1_700_000_000_000;
+    let vpn = "13.143.217.2";
+    let answered = ExitCheck {
+        answered: Some(("ipify".into(), 420)),
+        passed_at: Some(T),
+        failed: false,
+    };
+    let ok = exit(Some(vpn), Verdict::Ok, false);
+    let fresh = exit_line(&on(), &ok, Some(&answered), T + 1_000);
+    assert_eq!(key(&fresh.sub.text), "dashboard.swissViaVpn");
+    let extra = fresh.sub.extra.expect("the answer");
+    assert_eq!(key(&extra), "view.exit.answer.ms");
+    let failed = ExitCheck {
+        answered: None,
+        failed: true,
+        ..answered
+    };
+    let held = exit_line(&on(), &ok, Some(&failed), T + 40_000);
+    assert_eq!(
+        (key(&held.sub.text), held.sub.dash, held.sub.alert),
+        ("view.exit.checked.s", false, false)
+    );
+    assert_eq!(held.sub.text.args[0].1, "40");
+    let unchecked = exit(Some(vpn), Verdict::NotChecked, false);
+    let failing = exit_line(&on(), &unchecked, Some(&failed), T + 185_000);
+    assert_eq!(
+        (key(&failing.sub.text), failing.sub.dash, failing.sub.alert),
+        ("view.exit.noAnswer.m", true, false)
+    );
+    let never = ExitCheck {
+        passed_at: None,
+        ..failed
+    };
+    let not_yet = exit_line(&on(), &unchecked, Some(&never), T);
+    assert_eq!(key(&not_yet.sub.text), "dashboard.ipNotChecked");
 }

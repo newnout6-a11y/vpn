@@ -1,4 +1,6 @@
-//! Servers panel: one row per server with flag, name (select), ping button, health; «ping all».
+//! Servers panel: one row per server with flag, name (select), the last key check under it
+//! («работает · 9 мин назад»), the ping with its unit (re-ping on click); «ping all». Every
+//! figure says on hover what was measured and what answered.
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -10,12 +12,12 @@ use vpnte_view::identity::{LocalPing, ServerHealth};
 
 use super::icons::{Flag, Spinner};
 use super::model::{Selected, ServersView};
-use super::rules::{DASH, LocalPings, ServerLine, server_lines};
+use super::rules::{LocalPings, ServerLine, server_lines};
 use super::{PanelHead, PanelsApi, notify};
 use crate::lang::tr;
 use crate::t;
 
-/// Health ages («3 мин») advance between pushes on this tick.
+/// Check ages («3 мин назад») advance between pushes on this tick.
 const AGE_TICK: Duration = Duration::from_secs(30);
 
 fn health_dot(health: ServerHealth) -> &'static str {
@@ -148,21 +150,16 @@ pub(super) fn ServersPanel(
     }
 }
 
-/// One server row.
+/// One server row: the name with the last key check under it, the ping on the right.
 #[component]
 fn ServerRow(line: ServerLine, on_select: Callback<String>, on_ping: Callback<String>) -> Element {
-    let ping_title = if line.best {
-        t!("swiss.bestPing")
-    } else {
-        t!("swiss.pingOne")
-    };
+    let ping_title = line.ping_hover(tr);
     let mut ping_aria = format!("{}: {}", t!("swiss.pingOne"), line.name);
     if line.best {
         ping_aria.push_str(&format!(", {}", t!("swiss.best")));
     }
-    let ping = line
-        .ping
-        .map_or_else(|| DASH.to_owned(), |ms| ms.to_string());
+    let ping = line.ping_text(tr);
+    let status = line.status(tr);
     let offline = line.health == ServerHealth::Offline;
     let (select_id, ping_id) = (line.id.clone(), line.id.clone());
     rsx! {
@@ -180,12 +177,21 @@ fn ServerRow(line: ServerLine, on_select: Callback<String>, on_ping: Callback<St
                     Flag { country, size: 14 }
                 }
             }
-            button {
-                r#type: "button",
-                class: "swiss-server-name",
-                title: "{line.name}",
-                onclick: move |_| on_select.call(select_id.clone()),
-                span { class: "truncate", "{line.name}" }
+            div { class: "swiss-server-main",
+                button {
+                    r#type: "button",
+                    class: "swiss-server-name",
+                    title: "{line.name}",
+                    onclick: move |_| on_select.call(select_id.clone()),
+                    span { class: "truncate", "{line.name}" }
+                }
+                span {
+                    class: "swiss-mono swiss-server-health",
+                    class: if offline { "is-offline" },
+                    title: tr(&line.health_title),
+                    span { class: health_dot(line.health) }
+                    span { class: "truncate", "{status}" }
+                }
             }
             button {
                 r#type: "button",
@@ -201,12 +207,73 @@ fn ServerRow(line: ServerLine, on_select: Callback<String>, on_ping: Callback<St
                     span { "{ping}" }
                 }
             }
-            span {
-                class: "swiss-mono swiss-server-health",
-                class: if offline { "is-offline" },
-                span { class: health_dot(line.health) }
-                {tr(&line.health_text)}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The rows as rendered (VirtualDom): the status with the age of the check, the ping with its
+    //! unit, and the hover texts, each from the panel rules.
+    use super::*;
+    use crate::panels::model::ServerRowView;
+    use crate::test_support::shown;
+
+    #[derive(Clone)]
+    struct Lines(Vec<ServerLine>);
+
+    fn root() -> Element {
+        let lines = use_context::<Lines>();
+        let noop = use_callback(|_: String| {});
+        rsx! {
+            for line in lines.0 {
+                ServerRow { key: "{line.id}", line, on_select: noop, on_ping: noop }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn rows_say_what_they_mean() {
+        crate::test_locales::init_locales();
+        const NOW: i64 = 1_794_387_900_000;
+        let row = |id: &str, health, rtt: Option<u32>, ago_min: Option<i64>| ServerRowView {
+            id: id.into(),
+            name: id.into(),
+            ping: rtt,
+            health_latency: rtt,
+            health,
+            checked_at: ago_min.map(|m| NOW - m * 60_000),
+            ..ServerRowView::default()
+        };
+        let view = ServersView {
+            rows: vec![
+                row("nl", ServerHealth::Online, Some(166), Some(9)),
+                row("us", ServerHealth::Offline, None, Some(2)),
+                row("se", ServerHealth::Unknown, None, None),
+            ],
+            ..ServersView::default()
+        };
+        let lines = server_lines(&view, &LocalPings::default(), NOW);
+        let mut dom = VirtualDom::new(root).with_root_context(Lines(lines.clone()));
+        let seen = shown(&mut dom).await;
+        dom.in_runtime(|| {
+            for line in &lines {
+                assert!(seen.shows(&line.status(tr)), "{}", line.status(tr));
+                assert!(
+                    seen.has("title", &tr(&line.health_title)),
+                    "{:?}",
+                    line.health_title
+                );
+                assert!(
+                    seen.has("title", &line.ping_hover(tr)),
+                    "{}",
+                    line.ping_hover(tr)
+                );
+            }
+            assert!(seen.shows(&lines[0].ping_text(tr)));
+            let offline =
+                |(name, value): &(&str, String)| *name == "class" && value.contains("is-offline");
+            assert!(seen.attrs.iter().any(offline), "the offline row is marked");
+        });
     }
 }

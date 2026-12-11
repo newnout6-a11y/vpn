@@ -6,7 +6,7 @@ use serde::Serialize;
 use vpnte_base::Msg;
 use vpnte_base::types::{ProxyKind, UnixMs};
 
-use super::{CaptureKind, EngineRun, ModeKind, names_leftover};
+use super::{CaptureKind, EngineRun, ModeKind, OpSteps, names_leftover};
 
 /// Runtime status as published on the status watch.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -50,6 +50,11 @@ pub struct TunStatus {
     /// the proof ends. `None`: it does not wait.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proof_waits_until: Option<UnixMs>,
+    /// The last operation's steps (p-connect-live): set when a connect, switch or recovery
+    /// begins, kept through every status that follows until the next one begins. `None`: none
+    /// ran yet, or a helper service that sends no steps runs the session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<OpSteps>,
 }
 
 impl Default for TunStatus {
@@ -73,6 +78,7 @@ impl Default for TunStatus {
             listed_only: None,
             proven_exit: None,
             proof_waits_until: None,
+            steps: None,
         }
     }
 }

@@ -50,6 +50,8 @@ mod recovery;
 mod speed_a;
 mod speed_b;
 mod spoof;
+mod steps;
+mod steps_switch;
 mod supervision;
 mod tricks;
 
@@ -138,6 +140,8 @@ pub struct World {
     /// Bytes downloaded through each Xray slot (its connections, as the Clash API lists them).
     pub slot_traffic: Mutex<[u64; 2]>,
     pub xray_stop_fail: AtomicBool,
+    /// Stopping one Xray slot leaves it running (its exit is never confirmed).
+    pub slot_stop_stuck: AtomicBool,
     /// The level the TUN protection enforces (the app's guard keeps it equal to the stored one).
     pub guard: Mutex<KillSwitchLevel>,
     pub avoid: Mutex<Vec<Vec<String>>>,
@@ -211,6 +215,7 @@ impl World {
             budget_spent: AtomicBool::new(false),
             slot_traffic: Mutex::new([0, 0]),
             xray_stop_fail: AtomicBool::new(false),
+            slot_stop_stuck: AtomicBool::new(false),
             guard: Mutex::new(KillSwitchLevel::Standard),
             avoid: Mutex::new(Vec::new()),
             aliases: AtomicU32::new(0),
@@ -433,7 +438,9 @@ impl Slots for FakeSlots {
     }
     async fn stop(&mut self, slot: Slot) -> Result<(), XrayError> {
         self.0.note(format!("xray-stop:{}", slot_name(slot)));
-        self.0.running.lock()[slot.index()] = false;
+        if !self.0.slot_stop_stuck.load(Ordering::SeqCst) {
+            self.0.running.lock()[slot.index()] = false;
+        }
         Ok(())
     }
     async fn stop_all(&mut self) -> Result<(), XrayError> {

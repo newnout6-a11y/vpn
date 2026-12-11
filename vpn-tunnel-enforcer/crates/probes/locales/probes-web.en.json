@@ -86,12 +86,16 @@
       }
     },
     "speed": {
-      "notConnected": "Connect the VPN first — the speed test runs through the tunnel.",
-      "serverChanged": "The server changed during the test — the result was not saved.",
+      "serverChanged": "The connection changed during the test — the result was not saved.",
       "latencyFailed": "Could not measure latency. Check your Internet connection and the VPN.",
       "downloadFailed": "Could not measure download speed: every test server is unavailable.",
-      "uploadNotMeasured": "Upload speed could not be measured.",
-      "profileUnknown": "Unknown",
+      "downloadNoFigure": "Could not measure download speed: the test servers' answers were not usable for a measurement.",
+      "serverResting": "New connections to the VPN server are paused so the network does not freeze it. You can run the test in {{seconds}} s.",
+      "hold": {
+        "connecting": "The VPN is connecting: you can run the test once it is connected.",
+        "reconnecting": "The VPN is reconnecting: you can run the test once it is connected.",
+        "blocked": "Protection keeps the internet closed without the VPN: you can run the test once it is connected."
+      },
       "phase": {
         "latency": "Latency",
         "download": "Download",

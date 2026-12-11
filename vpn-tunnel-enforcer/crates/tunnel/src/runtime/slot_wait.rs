@@ -7,32 +7,51 @@ use std::future::Future;
 use std::time::Duration;
 
 use tokio::sync::watch;
+use vpnte_base::AppResult;
 use vpnte_base::types::{UnixMs, now_ms};
 
-use crate::api::TunStatus;
+use super::steps;
+use crate::api::{StepKind, StepNote, TunStatus};
 
 /// Runs `proof`, which first waits `wait` for its handshake slot (zero: none). Meanwhile the
 /// status carries the moment the slot comes, until it comes or the proof ends or is dropped (the
-/// session's own traffic proved the start first).
+/// session's own traffic proved the start first). The steps (p-connect-live): the wait as a
+/// waiting step, then the echo as the proof step.
 pub(super) async fn shown<T>(
     status: &watch::Sender<TunStatus>,
     wait: Duration,
-    proof: impl Future<Output = T>,
-) -> T {
+    proof: impl Future<Output = AppResult<T>>,
+) -> AppResult<T> {
     if wait.is_zero() {
-        return proof.await;
+        return echoed(status, proof).await;
     }
     let until = now_ms().saturating_add(UnixMs::try_from(wait.as_millis()).unwrap_or(UnixMs::MAX));
     status.send_modify(|s| s.proof_waits_until = Some(until));
     let _gone = Cleared(status);
+    let slot = steps::wait(status, StepKind::HandshakeSlot, until);
     tokio::pin!(proof);
     tokio::select! {
-        out = &mut proof => out,
+        out = &mut proof => {
+            steps::end(status, slot, &out, None);
+            out
+        }
         () = tokio::time::sleep(wait) => {
             clear(status);
-            proof.await
+            steps::done(status, slot, None);
+            echoed(status, proof).await
         }
     }
+}
+
+/// The echo itself as the proof step.
+async fn echoed<T>(
+    status: &watch::Sender<TunStatus>,
+    proof: impl Future<Output = AppResult<T>>,
+) -> AppResult<T> {
+    let mark = steps::begin_once(status, StepKind::Proof);
+    let out = proof.await;
+    steps::end(status, mark, &out, Some(StepNote::Echo));
+    out
 }
 
 /// Clears the wait when dropped.

@@ -245,7 +245,8 @@ fn session_kinds_follow_the_runtime_status() {
     assert!(!Session::of(&stopped).running());
 }
 
-/// B-ST-1 / B-ST-4: egress and transport warnings reach the page; an unknown profile is a dash.
+/// B-ST-1 / B-ST-4: egress and transport warnings reach the page with the run's context (path,
+/// jitter, servers, streams, data); an unknown profile stays unknown.
 #[test]
 fn a_speed_result_maps_its_warnings() {
     let row = probe::SpeedResult {
@@ -254,8 +255,18 @@ fn a_speed_result_maps_its_warnings() {
         download_mbps: 87.4,
         upload_mbps: None,
         latency_ms: 38,
+        jitter_ms: Some(4),
+        latency_samples: Some(10),
         server_name: "OVH".into(),
+        upload_server: None,
         profile_used: None,
+        path: probe::SpeedPath::Proxy,
+        download_streams: Some(12),
+        upload_streams: None,
+        download_estimate: true,
+        upload_estimate: false,
+        data_bytes: Some(160_000_000),
+        connections: Some(2),
         egress: Egress::Changed {
             seen: Some(ip("198.51.100.77")),
         },
@@ -264,9 +275,25 @@ fn a_speed_result_maps_its_warnings() {
     let shown = speed_result(&row);
     assert_eq!((shown.id.as_str(), shown.timestamp), ("s-1", 5));
     assert_eq!((shown.download_mbps, shown.upload_mbps), (87.4, None));
-    assert_eq!(shown.latency_ms, 38);
+    assert_eq!((shown.latency_ms, shown.jitter_ms), (38, Some(4)));
     assert_eq!(shown.server_name, "OVH");
-    assert_eq!(shown.profile_used, "—");
+    assert_eq!(shown.profile_used, None);
+    assert_eq!(shown.path, ui_speed::SpeedPath::Proxy);
+    assert_eq!(
+        (shown.download_streams, shown.upload_streams),
+        (Some(12), None)
+    );
+    assert_eq!(shown.data_bytes, Some(160_000_000));
+    assert_eq!(
+        (shown.latency_samples, shown.connections),
+        (Some(10), Some(2))
+    );
+    assert!(shown.download_estimate && !shown.upload_estimate);
+    let other = probe::SpeedResult {
+        path: probe::SpeedPath::OtherVpn,
+        ..row.clone()
+    };
+    assert_eq!(speed_result(&other).path, ui_speed::SpeedPath::OtherVpn);
     assert_eq!(
         shown.egress,
         ui_speed::Egress::Changed {
@@ -283,7 +310,7 @@ fn a_speed_result_maps_its_warnings() {
         ..row.clone()
     };
     let shown = speed_result(&plain);
-    assert_eq!(shown.profile_used, "Germany");
+    assert_eq!(shown.profile_used.as_deref(), Some("Germany"));
     assert!(!shown.plain_http);
     assert_eq!(
         shown.egress,
@@ -303,15 +330,60 @@ fn a_speed_result_maps_its_warnings() {
     }
 }
 
-/// The page's bar has no error phase: the failed run's error is the answer.
+/// The page's bar has no error phase: the failed run's error is the answer. The live figures
+/// arrive in page units (Mbit/s).
 #[test]
 fn progress_frames_map_to_the_page_phases() {
-    let frame = |percent, phase| probe::SpeedProgress { percent, phase };
+    let frame = |percent, phase| probe::SpeedProgress {
+        percent,
+        phase,
+        ..probe::SpeedProgress::default()
+    };
+    let live = probe::SpeedProgress {
+        path: probe::SpeedPath::Tunnel,
+        server: Some("Cloudflare".into()),
+        latency: Some(probe::Latency {
+            ms: 166,
+            jitter_ms: Some(4),
+            samples: 10,
+        }),
+        live: Some(probe::Live {
+            bps: 42_314_000,
+            bytes: 58_930_971,
+            streams: 8,
+            elapsed_ms: 6400,
+        }),
+        ..frame(30, probe::SpeedPhase::Download)
+    };
+    // a3: the wait for the next connection's slot reaches the page.
+    let waiting = probe::SpeedProgress {
+        slot_at: Some(61_000),
+        ..live.clone()
+    };
     assert_eq!(
-        speed_progress(frame(30, probe::SpeedPhase::Download)),
+        speed_progress(&waiting).and_then(|p| p.slot_at),
+        Some(61_000)
+    );
+    assert_eq!(
+        speed_progress(&live),
         Some(ui_speed::SpeedProgress {
             percent: 30,
             phase: ui_speed::SpeedPhase::Download,
+            path: ui_speed::SpeedPath::Tunnel,
+            server: Some("Cloudflare".into()),
+            latency: Some(ui_speed::LiveLatency {
+                ms: 166,
+                jitter_ms: Some(4),
+                samples: 10,
+            }),
+            live: Some(ui_speed::LiveTransfer {
+                mbps: 42.31,
+                bytes: 58_930_971,
+                streams: 8,
+                elapsed_ms: 6400,
+            }),
+            download_mbps: None,
+            slot_at: None,
         })
     );
     for (phase, shown) in [
@@ -320,13 +392,13 @@ fn progress_frames_map_to_the_page_phases() {
         (probe::SpeedPhase::Complete, ui_speed::SpeedPhase::Complete),
     ] {
         assert_eq!(
-            speed_progress(frame(100, phase)).map(|p| p.phase),
+            speed_progress(&frame(100, phase)).map(|p| p.phase),
             Some(shown)
         );
     }
-    assert_eq!(speed_progress(frame(0, probe::SpeedPhase::Error)), None);
+    assert_eq!(speed_progress(&frame(0, probe::SpeedPhase::Error)), None);
     assert_eq!(
-        speed_progress(frame(250, probe::SpeedPhase::Upload)).map(|p| p.percent),
+        speed_progress(&frame(250, probe::SpeedPhase::Upload)).map(|p| p.percent),
         Some(100)
     );
 }

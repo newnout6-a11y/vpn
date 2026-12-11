@@ -4,19 +4,22 @@
 //! Between sessions the home IP comes from [`home`] (owner decision 13).
 mod home;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+
+use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
 
 use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use vpnte_base::types::{Creds, Loopback};
+use vpnte_base::types::{Creds, Loopback, UnixMs, now_ms};
 use vpnte_core::settings::Settings;
 use vpnte_core::store::Store;
 use vpnte_probes::geo::Geo;
-use vpnte_probes::ip_monitor::{AdoptError, ConnId, IpMonitor};
-use vpnte_probes::public_ip::{Family, IpReader, IpRoute, WAVE_BUDGET};
+use vpnte_probes::ip_monitor::{AdoptError, ConnId, IpMonitor, IpVerdict, Sampler};
+use vpnte_probes::public_ip::{Family, IpReader, IpRoute, IpSample, WAVE_BUDGET};
 use vpnte_tunnel::api::{CaptureKind, TunStatus};
 use vpnte_tunnel::lifecycle::Monitor;
 use vpnte_tunnel::runtime::Confirmations;
@@ -30,6 +33,52 @@ const ADOPT_ATTEMPTS: u32 = 4;
 const ADOPT_PAUSE: Duration = Duration::from_secs(2);
 /// Debounce of the network-change watch behind the home-address reads.
 const NET_SETTLE: Duration = Duration::from_millis(1500);
+
+/// The latest read of the session's exit monitor (p-fix-connectlive): when it ended, how long
+/// it took and which provider answered (`None`: none within the wave's budget). The start page
+/// says it in numbers under the exit address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExitRead {
+    pub at: UnixMs,
+    pub ms: u64,
+    pub provider: Option<u8>,
+}
+
+/// Process-wide, like the system-proxy step: one exit monitor per app.
+static EXIT_READ: LazyLock<watch::Sender<Option<ExitRead>>> =
+    LazyLock::new(|| watch::Sender::new(None));
+
+/// Every read of the exit monitor as it ends ([`ExitRead`]).
+pub(crate) fn exit_reads() -> watch::Receiver<Option<ExitRead>> {
+    EXIT_READ.subscribe()
+}
+
+/// The exit monitor's sampler, timed: each read that was not cut short is published.
+pub(super) struct Timed(pub Arc<IpReader>);
+
+impl Sampler for Timed {
+    fn sample<'a>(
+        &'a self,
+        route: &'a IpRoute,
+        family: Family,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Option<IpSample>> {
+        async move {
+            let started = Instant::now();
+            let sample = self.0.sample(route, family, cancel).await;
+            if !cancel.is_cancelled() {
+                let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                EXIT_READ.send_replace(Some(ExitRead {
+                    at: now_ms(),
+                    ms,
+                    provider: sample.map(|s| s.provider),
+                }));
+            }
+            sample
+        }
+        .boxed()
+    }
+}
 
 /// The public-IP side of a session.
 pub(super) struct IpWatch {
@@ -161,6 +210,12 @@ impl Monitor for IpWatch {
         if let Some(old) = self.adopting.lock().replace(token.clone()) {
             old.cancel();
         }
+        tokio::spawn(follow(
+            self.ip.clone(),
+            self.status.clone(),
+            conn,
+            token.clone(),
+        ));
         tokio::spawn(adopt(
             self.ip.clone(),
             self.reader.clone(),
@@ -188,6 +243,41 @@ pub(super) struct Alive(pub IpMonitor);
 impl Confirmations for Alive {
     fn confirmed_within(&self, age: Duration) -> bool {
         self.0.last_alive().is_some_and(|at| at.elapsed() <= age)
+    }
+}
+
+/// Follows the session's exit reads (p-fix-connectlive, the owner's VERIFY report): a changed
+/// exit that the run's own proof through its server saw is adopted again, and so is that exit
+/// when the post-connect adoption gave up, so an exit the session proved does not leave the
+/// page on VERIFY. The monitor refuses the real IP and any address its latest read did not show.
+async fn follow(
+    ip: IpMonitor,
+    mut status: watch::Receiver<TunStatus>,
+    conn: ConnId,
+    cancel: CancellationToken,
+) {
+    let mut evidence = ip.subscribe();
+    loop {
+        let proven = {
+            let s = status.borrow_and_update();
+            s.proven_exit.filter(|_| s.running)
+        };
+        let shows = {
+            let e = evidence.borrow_and_update();
+            let open = e.verdict == IpVerdict::Indeterminate
+                || (e.verdict == IpVerdict::NotChecked && e.baseline.is_none() && e.fresh);
+            open && e.last.map(|s| s.ip) == proven
+        };
+        if let Some(proven) = proven.filter(|_| shows)
+            && ip.readopt(conn, proven)
+        {
+            tracing::info!("exit adopted again: the server's own proof saw it");
+        }
+        tokio::select! {
+            () = cancel.cancelled() => return,
+            changed = evidence.changed() => if changed.is_err() { return },
+            changed = status.changed() => if changed.is_err() { return },
+        }
     }
 }
 

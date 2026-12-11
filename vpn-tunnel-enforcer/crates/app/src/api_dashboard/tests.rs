@@ -232,7 +232,8 @@ fn switch_started_here_shows_the_target() {
 fn settled_off_shows_the_home_address() {
     let ev = evidence(IpVerdict::NotChecked, Some(EXIT), Some(EXIT));
     let geo = Some((EXIT, Iso2::new("NL").expect("NL")));
-    let (exit, country) = project::exit_ip(&snap(TunnelState::Disconnected), &ev, geo, Lang::En);
+    let (exit, country) =
+        project::exit_ip(&snap(TunnelState::Disconnected), &ev, geo, Lang::En, false);
     assert_eq!(exit.ip, Some(HOME));
     assert_eq!(exit.vpn_ip, None);
     assert_eq!(exit.verdict, Verdict::NotChecked);
@@ -254,14 +255,14 @@ fn before_the_first_session_the_start_read_shows_with_your_provider() {
         real_ip: Some(HOME),
         ..IpEvidence::default()
     };
-    let (exit, country) = project::exit_ip(&idle, &read, None, Lang::Ru);
-    let line = labels::exit_line(&conn, &exit);
+    let (exit, country) = project::exit_ip(&idle, &read, None, Lang::Ru, false);
+    let line = labels::exit_line(&conn, &exit, None, 0);
     assert_eq!(line.ip, Some(HOME));
     assert!(!line.unmeasured && !line.dim && country.is_none());
     assert_eq!(line.sub.text.key, "dashboard.swissIpYourIsp");
 
-    let (exit, _) = project::exit_ip(&idle, &IpEvidence::default(), None, Lang::Ru);
-    assert!(labels::exit_line(&conn, &exit).unmeasured);
+    let (exit, _) = project::exit_ip(&idle, &IpEvidence::default(), None, Lang::Ru, false);
+    assert!(labels::exit_line(&conn, &exit, None, 0).unmeasured);
 }
 
 #[test]
@@ -269,20 +270,20 @@ fn passed_exit_gets_the_country_looked_up_for_it() {
     let s = snap(TunnelState::Connected);
     let ev = evidence(IpVerdict::Passed, Some(EXIT), Some(EXIT));
     let nl = Iso2::new("nl").expect("NL");
-    let (exit, country) = project::exit_ip(&s, &ev, Some((EXIT, nl)), Lang::En);
+    let (exit, country) = project::exit_ip(&s, &ev, Some((EXIT, nl)), Lang::En, false);
     assert_eq!((exit.ip, exit.vpn_ip), (Some(EXIT), Some(EXIT)));
     assert_eq!(exit.verdict, Verdict::Ok);
     assert_eq!(country.as_deref(), Some("NL"));
     let geo = exit.current_geo().expect("geo of this address");
     assert_eq!(geo.country.as_deref(), Some("Netherlands"));
-    let (ru, _) = project::exit_ip(&s, &ev, Some((EXIT, nl)), Lang::Ru);
+    let (ru, _) = project::exit_ip(&s, &ev, Some((EXIT, nl)), Lang::Ru, false);
     assert_eq!(
         ru.current_geo().and_then(|g| g.country.as_deref()),
         Some("Нидерланды")
     );
 
     // a rotated exit never shows the previous country
-    let (exit, country) = project::exit_ip(&s, &ev, Some((OTHER, nl)), Lang::En);
+    let (exit, country) = project::exit_ip(&s, &ev, Some((OTHER, nl)), Lang::En, false);
     assert!(exit.geo.is_none() && country.is_none());
 }
 
@@ -292,11 +293,11 @@ fn monitor_verdicts_reach_the_exit_line() {
     let s = snap(TunnelState::Connected);
     let conn = project::conn_view(&s, &TunStatus::default(), &ConnLocal::default(), &clock());
     let leak = evidence(IpVerdict::Failed, Some(HOME), Some(EXIT));
-    let (exit, _) = project::exit_ip(&s, &leak, None, Lang::Ru);
+    let (exit, _) = project::exit_ip(&s, &leak, None, Lang::Ru, false);
     assert!(exit.leak);
     assert_eq!(exit.verdict, Verdict::Fail);
     assert_eq!(
-        labels::exit_line(&conn, &exit).sub.text.key,
+        labels::exit_line(&conn, &exit, None, 0).sub.text.key,
         "dashboard.swissIpLeak"
     );
 
@@ -309,9 +310,10 @@ fn monitor_verdicts_reach_the_exit_line() {
             &evidence(verdict, Some(OTHER), Some(EXIT)),
             None,
             Lang::Ru,
+            false,
         );
         assert!(!exit.leak);
-        assert_eq!(labels::exit_line(&conn, &exit).sub.text.key, key);
+        assert_eq!(labels::exit_line(&conn, &exit, None, 0).sub.text.key, key);
     }
 }
 
@@ -948,7 +950,7 @@ fn the_same_exit_under_another_vpn_is_no_leak() {
         ..connected.clone()
     };
     assert_eq!(why(&connecting, &same, true), SameExit::No);
-    let (exit, _) = project::exit_ip(&connected, &same, None, Lang::Ru);
+    let (exit, _) = project::exit_ip(&connected, &same, None, Lang::Ru, false);
     assert!(exit.leak, "the check itself still calls it a leak");
     let calm = project::calm_exit(exit);
     assert!(!calm.leak);
@@ -1023,7 +1025,42 @@ fn the_proven_exit_tells_the_same_exit_from_a_leak() {
         SameExit::No,
         "the read differs"
     );
-    let (exit, _) = project::exit_ip(&connected, &read_home, None, Lang::Ru);
+    let (exit, _) = project::exit_ip(&connected, &read_home, None, Lang::Ru, false);
     assert!(exit.leak, "the check itself still calls it a leak");
     assert!(!project::calm_exit(exit).leak);
+}
+
+/// The owner's VERIFY report (15.11, Tunnel mode): one public-IP read without an answer turned
+/// SECURE into VERIFY for a minute. The page keeps SECURE while the pass is recent and says when
+/// the exit was checked; past the hold the word is VERIFY with how long the reads failed.
+#[test]
+fn one_unanswered_read_keeps_secure() {
+    use vpnte_view::swiss::{SwissInput, SwissState, derive_swiss_state};
+    const T: i64 = 1_700_000_000_000;
+    let s = snap(TunnelState::Connected);
+    let conn = project::conn_view(&s, &TunStatus::default(), &ConnLocal::default(), &clock());
+    let mut failed = evidence(IpVerdict::NotChecked, Some(EXIT), Some(EXIT));
+    failed.fresh = false;
+    if let Some(last) = failed.last.as_mut() {
+        last.at = T;
+    }
+    let grace = super::exit_check::grace(std::time::Duration::from_secs(30));
+    let word = |now: i64| {
+        let held = super::exit_check::held(&failed, now, grace);
+        let (exit, _) = project::exit_ip(&s, &failed, None, Lang::Ru, held);
+        let check = super::exit_check::check(&failed, None);
+        let line = labels::exit_line(&conn, &exit, Some(&check), now);
+        (
+            derive_swiss_state(&SwissInput::new(&conn, &exit)),
+            line.sub.text.key,
+        )
+    };
+    assert_eq!(
+        word(T + 31_000),
+        (SwissState::Secure, "view.exit.checked.s".into())
+    );
+    assert_eq!(
+        word(T + 121_000),
+        (SwissState::Verify, "view.exit.noAnswer.m".into())
+    );
 }

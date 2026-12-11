@@ -35,6 +35,7 @@ use crate::svc_core::docs::ProtectionDoc;
 mod fresh;
 mod handover;
 mod hints;
+mod lost;
 mod outdated;
 mod takeover;
 

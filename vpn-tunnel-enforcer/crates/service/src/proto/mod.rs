@@ -9,7 +9,9 @@
 //! `min(client, service)`, accepted while the two differ by at most one ([`negotiate`]).
 //! Evolution rule: a version may only add requests, replies, events and optional fields
 //! (`#[serde(default)]`); the newer side never sends what the negotiated version lacks. Structs
-//! refuse unknown fields, so a field the service does not know is an error, never ignored.
+//! refuse unknown fields, so a field the service does not know is an error, never ignored; the
+//! status the app reads is the one exception (`StatusWire`), and the steps ride in it only for a
+//! client that asked (`Request::Steps`, no new protocol number).
 //!
 //! The client is untrusted: requests carry typed inputs only — no file path, command line or
 //! engine JSON (the service builds every engine config itself, see `crate::validate`).
@@ -109,6 +111,11 @@ pub enum Request {
     /// SYSTEM and Administrators only). A first frame like `ServiceLog`; an older service
     /// answers `badRequest`.
     EngineLog(EngineLog),
+    /// After `Hello`: this client reads the operation steps in the status from now on
+    /// (`StatusWire::steps`, p-connect-live), answered `Done`. Without the protocol number: an
+    /// app before it refuses the field at protocol 5 too, and an older service answers
+    /// `badRequest` (the app then shows no steps).
+    Steps,
 }
 
 /// The engine logs a client may ask for: the service's own names, never a path.
@@ -355,6 +362,17 @@ impl Reply {
         match self {
             Reply::Status(mut status) => {
                 status.tunnel = status.tunnel.speak(protocol);
+                Reply::Status(status)
+            }
+            other => other,
+        }
+    }
+
+    /// The reply for a client that did not ask for the steps (`Request::Steps`).
+    pub fn without_steps(self) -> Self {
+        match self {
+            Reply::Status(mut status) => {
+                status.tunnel = status.tunnel.without_steps();
                 Reply::Status(status)
             }
             other => other,

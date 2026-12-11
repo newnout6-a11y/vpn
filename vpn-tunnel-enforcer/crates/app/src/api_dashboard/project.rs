@@ -7,7 +7,7 @@ use vpnte_base::Msg;
 use vpnte_base::i18n::Lang;
 use vpnte_base::types::{KillSwitchLevel, ProxyKind, UnixMs, Verdict};
 use vpnte_core::net::{HostPort, Route};
-use vpnte_core::ops::OpStatus;
+use vpnte_core::ops::{OpKind as LaneKind, OpStatus};
 use vpnte_core::settings::Settings;
 use vpnte_forensics::traffic::TrafficStats;
 use vpnte_probes::geo::geo_routes;
@@ -15,7 +15,7 @@ use vpnte_probes::ip_monitor::{IpEvidence, IpVerdict};
 use vpnte_probes::leak::{CheckReport, CheckStatus};
 use vpnte_profiles::countries::{self, Iso2};
 use vpnte_servers::model::ServerSummary;
-use vpnte_tunnel::api::TunStatus;
+use vpnte_tunnel::api::{CaptureKind, OpKind, OpOutcome, Step, TunStatus};
 use vpnte_tunnel::fsm::{self, Health, ProcessState, TunnelMode, TunnelSnapshot};
 use vpnte_tunnel::lifecycle::KillSwitchView;
 use vpnte_tunnel::runtime::MAX_RESTARTS;
@@ -24,9 +24,14 @@ use vpnte_ui::panels::ServerRowView;
 use vpnte_ui::tray;
 use vpnte_view::identity::{ExitIp, Geo, ServerHealth};
 use vpnte_view::labels::{FirewallStatus, FwState};
+use vpnte_view::swiss::steps::{
+    EndView, OpView, Outcome, StepKind, StepNote, StepState, StepView, StepsView,
+};
 use vpnte_view::swiss::{self, ConnView, OpWindow};
 use vpnte_view::traffic::TrafficSample;
 use vpnte_winnet::wfp::KillSwitchState;
+
+use crate::svc_tunnel::ProxyStep;
 
 use crate::services::KillSwitchStatus;
 
@@ -190,12 +195,14 @@ pub(super) fn engine_line(status: &TunStatus) -> Option<EngineLine> {
 
 /// The exit address from the IP monitor, plus the country of `geo` when it was looked up for
 /// this very address. Settled off, the monitor's last sample is the previous session's exit:
-/// the public address is then the home address it measured before that connect.
+/// the public address is then the home address it measured before that connect. `held`: an
+/// unanswered read keeps the recent pass ([`super::exit_check::held`]).
 pub(super) fn exit_ip(
     snap: &TunnelSnapshot,
     ev: &IpEvidence,
     geo: Option<(IpAddr, Iso2)>,
     lang: Lang,
+    held: bool,
 ) -> (ExitIp, Option<String>) {
     if settled_off(snap) {
         let exit = ExitIp {
@@ -209,7 +216,11 @@ pub(super) fn exit_ip(
     let exit = ExitIp {
         ip,
         vpn_ip: ev.baseline,
-        verdict: ev.verdict.verdict(),
+        verdict: if held {
+            Verdict::Ok
+        } else {
+            ev.verdict.verdict()
+        },
         leak: ev.verdict == IpVerdict::Failed,
         geo: geo.map(|(at, code)| {
             let country = Some(countries::name(code, lang).to_owned());
@@ -536,4 +547,150 @@ pub(super) fn pick_line(
         title: status.headline()?,
         body: status.exposure_line(exposure),
     })
+}
+
+/// The steps the start page shows (p-connect-live): the operation in flight, or the last one
+/// while what it left stands (a failed or cancelled one until the next operation, a done one
+/// while its session runs: a stop ends the session it brought up). An operation older than the
+/// lane's last connect or switch (running or ended) belongs to an earlier attempt: none until the
+/// runtime begins one for the new attempt. The headline waits for
+/// the lane's «Подключено», and a Proxy-mode connect ends with its system-proxy step; the proof
+/// step carries the exit's country when the geo was looked up for the proven address.
+pub(super) fn steps_view(
+    snap: &TunnelSnapshot,
+    status: &TunStatus,
+    geo: Option<(IpAddr, Iso2)>,
+    proxy: Option<ProxyStep>,
+) -> Option<StepsView> {
+    let op = status.steps.as_ref()?;
+    // The lane's last connect or switch whatever its status: one that ended before the runtime
+    // began an op (no server, the service stopped or refused) is still the newer attempt, and the
+    // older op's failure is not its result. A stop is no attempt: what it ended stands.
+    let attempt = (snap.operation.as_ref()).filter(|o| o.kind != LaneKind::Disconnect);
+    if attempt.is_some_and(|o| o.started_at > op.started_at) {
+        return None;
+    }
+    let lane_runs = (snap.operation.as_ref()).is_some_and(|o| o.status == OpStatus::Running);
+    let settled_on = snap.state == fsm::TunnelState::Connected && snap.transition.is_none();
+    let ok = op.end.as_ref().is_some_and(|e| e.outcome == OpOutcome::Ok);
+    if ok && !lane_runs && snap.state != fsm::TunnelState::Connected {
+        return None;
+    }
+    let country = geo
+        .filter(|(at, _)| Some(*at) == status.proven_exit)
+        .map(|(_, code)| code.as_str().to_owned());
+    let mut steps: Vec<StepView> = (op.steps.iter())
+        .map(|s| step_view(s, country.as_ref()))
+        .collect();
+    // An outcome this build does not know (a newer service) gets no line: no verdict claimed.
+    let mut end = op.end.as_ref().and_then(|e| {
+        let outcome = match e.outcome {
+            OpOutcome::Ok => Outcome::Ok,
+            OpOutcome::Failed => Outcome::Failed,
+            OpOutcome::Cancelled => Outcome::Cancelled,
+            OpOutcome::Other => return None,
+        };
+        Some(EndView {
+            outcome,
+            ms: e.ms,
+            reason: e.reason.clone(),
+        })
+    });
+    let sys_proxy = proxy.filter(|p| {
+        op.kind == OpKind::Connect
+            && status.capture == Some(CaptureKind::Proxy)
+            && p.started_at >= op.started_at
+    });
+    if let Some(p) = sys_proxy {
+        steps.push(proxy_step(p));
+        if let (Some(end), Some(ms)) = (end.as_mut(), p.ms) {
+            let done_at = p.started_at.saturating_add(i64::try_from(ms).unwrap_or(0));
+            end.ms = end
+                .ms
+                .max(u64::try_from(done_at - op.started_at).unwrap_or(0));
+        }
+    }
+    let open = steps.iter().any(|s| s.state.is_open());
+    if end.as_ref().is_some_and(|e| e.outcome == Outcome::Ok) && (open || !settled_on) {
+        end = None;
+    }
+    Some(StepsView {
+        op: match op.kind {
+            OpKind::Switch => OpView::Switch,
+            OpKind::Recovery => OpView::Recovery,
+            OpKind::Connect | OpKind::Other => OpView::Connect,
+        },
+        steps,
+        end,
+    })
+}
+
+/// One runtime step as the page shows it.
+fn step_view(s: &Step, country: Option<&String>) -> StepView {
+    use vpnte_tunnel::api::{StepKind as K, StepNote as N, StepState as S};
+    let kind = match s.kind {
+        K::Address => StepKind::Address,
+        K::Xray => StepKind::Xray,
+        K::HandshakeSlot => StepKind::HandshakeSlot,
+        K::Routing => StepKind::Routing,
+        K::SingBox => StepKind::SingBox,
+        K::Tun => StepKind::Tun,
+        K::Inbound => StepKind::Inbound,
+        K::Proof => StepKind::Proof,
+        K::Candidate => StepKind::Candidate,
+        K::HandOver => StepKind::HandOver,
+        K::Restore => StepKind::Restore,
+        K::Backoff => StepKind::Backoff,
+        K::TunGone => StepKind::TunGone,
+        K::SystemProxy => StepKind::SystemProxy,
+        K::Other => StepKind::Other,
+    };
+    let state = match s.state {
+        S::Running => StepState::Running,
+        S::Waiting => StepState::Waiting,
+        S::Done => StepState::Done,
+        S::Failed => StepState::Failed,
+        // A state this build does not know (a newer service) reads as cut short: no claim.
+        S::Stopped | S::Other => StepState::Stopped,
+    };
+    let note = s.note.and_then(|n| match n {
+        N::Ahead => Some(StepNote::Ahead),
+        N::LookedUp => Some(StepNote::LookedUp),
+        N::EngineLookup => Some(StepNote::EngineLookup),
+        N::SlotA => Some(StepNote::SlotA),
+        N::SlotB => Some(StepNote::SlotB),
+        N::Echo => Some(StepNote::Echo),
+        N::Traffic => Some(StepNote::Traffic),
+        N::Other => None,
+    });
+    let proven = kind == StepKind::Proof && state == StepState::Done;
+    StepView {
+        kind,
+        state,
+        started_at: s.started_at,
+        ms: s.ms,
+        until: s.until,
+        note,
+        reason: s.reason.clone(),
+        country: country.filter(|_| proven).cloned(),
+    }
+}
+
+/// The app's own step of a Proxy-mode connect: the system proxy written.
+fn proxy_step(p: ProxyStep) -> StepView {
+    let state = match (p.ms, p.ok) {
+        (None, _) => StepState::Running,
+        (Some(_), true) => StepState::Done,
+        (Some(_), false) => StepState::Failed,
+    };
+    StepView {
+        kind: StepKind::SystemProxy,
+        state,
+        started_at: p.started_at,
+        ms: p.ms,
+        until: None,
+        note: None,
+        reason: (state == StepState::Failed).then(|| Msg::new("tunnel.lifecycle.soft.applyFailed")),
+        country: None,
+    }
 }

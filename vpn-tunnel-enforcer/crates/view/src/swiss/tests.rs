@@ -421,3 +421,29 @@ fn ruler_fills_by_time() {
     };
     assert_eq!(ruler(Some(&empty), true, t0), stripes);
 }
+
+/// p-fix-connectlive: every change of the big word is logged with the rule that decided it;
+/// the two VERIFY causes (a changed exit, an unchecked one) are told apart, and the cause's
+/// state is always the state itself.
+#[test]
+fn the_word_comes_with_its_cause() {
+    let changed = SwissInput {
+        verdict: Verdict::Warn,
+        ..live()
+    };
+    let unchecked = SwissInput {
+        verdict: Verdict::NotChecked,
+        ..live()
+    };
+    assert_eq!(
+        derive_swiss_cause(&changed),
+        (SwissState::Verify, "the exit changed")
+    );
+    assert_eq!(
+        derive_swiss_cause(&unchecked),
+        (SwissState::Verify, "the exit is not checked")
+    );
+    for input in [live(), changed, unchecked, SwissInput::default()] {
+        assert_eq!(derive_swiss_cause(&input).0, derive_swiss_state(&input));
+    }
+}

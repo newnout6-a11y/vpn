@@ -14,7 +14,10 @@ use tokio::sync::{Notify, watch};
 use vpnte_base::types::{Verdict, now_ms};
 use vpnte_base::{AppError, AppResult, Msg};
 use vpnte_view::identity::{ExitIp, Geo};
-use vpnte_view::labels::{FirewallStatus, FwState};
+use vpnte_view::labels::{ExitCheck, FirewallStatus, FwState};
+use vpnte_view::swiss::steps::{
+    EndView, OpView, Outcome, StepKind, StepNote, StepState, StepView, StepsView,
+};
 use vpnte_view::swiss::{ConnView, Mode, OpWindow, Transition, TunnelState};
 
 use super::{DashboardApi, DashboardView};
@@ -139,6 +142,48 @@ fn base() -> DashboardView {
     }
 }
 
+/// A demo connect's steps (p-connect-live): `done` steps behind it, then the running one, or the
+/// whole connect ended in 2.4 s with its exit in the Netherlands.
+fn demo_steps(done: usize, ended: bool) -> StepsView {
+    let at = now_ms();
+    let all = [
+        (StepKind::Address, 120, Some(StepNote::LookedUp)),
+        (StepKind::Xray, 340, Some(StepNote::SlotA)),
+        (StepKind::Proof, 960, Some(StepNote::Echo)),
+        (StepKind::SingBox, 150, None),
+        (StepKind::Tun, 820, None),
+    ];
+    let count = if ended { all.len() } else { done + 1 };
+    let steps = (all.iter().take(count).enumerate())
+        .map(|(i, (kind, ms, note))| {
+            let running = !ended && i == done;
+            StepView {
+                kind: *kind,
+                state: if running {
+                    StepState::Running
+                } else {
+                    StepState::Done
+                },
+                started_at: at - 400,
+                ms: (!running).then_some(*ms),
+                until: None,
+                note: *note,
+                reason: None,
+                country: (*kind == StepKind::Proof && ended).then(|| "NL".to_owned()),
+            }
+        })
+        .collect();
+    StepsView {
+        op: OpView::Connect,
+        steps,
+        end: ended.then_some(EndView {
+            outcome: Outcome::Ok,
+            ms: 2_400,
+            reason: None,
+        }),
+    }
+}
+
 /// A transition makes the kill-switch read-back unknown until it settles.
 const CHECKING: FirewallStatus = FirewallStatus {
     state: FwState::Unknown,
@@ -182,6 +227,12 @@ fn connected(session: Duration) -> DashboardView {
             )),
         },
         exit_country: Some("NL".into()),
+        // The exit read a moment ago: ipify answered in 420 ms.
+        exit_check: Some(ExitCheck {
+            answered: Some(("ipify".into(), 420)),
+            passed_at: Some(now_ms()),
+            failed: false,
+        }),
         firewall: FirewallStatus {
             state: FwState::Verified,
             checking: false,
@@ -443,6 +494,7 @@ impl DashboardApi for DemoDashboard {
         if let Some(op) = frame.conn.operation.as_mut() {
             op.deadline = Some(op.started + Duration::from_secs(8));
         }
+        frame.steps = Some(demo_steps(0, false));
         self.publish(frame.clone());
         pause(2_500).await;
         if self.attempt.get() != attempt {
@@ -451,13 +503,17 @@ impl DashboardApi for DemoDashboard {
         // The engine runs; the exit is proven before anything reads «Подключено».
         self.publish(DashboardView {
             proving_exit: true,
+            steps: Some(demo_steps(2, false)),
             ..frame
         });
         pause(1_500).await;
         if self.attempt.get() != attempt {
             return Err(AppError::cancelled());
         }
-        self.publish(connected(Duration::ZERO));
+        self.publish(DashboardView {
+            steps: Some(demo_steps(0, true)),
+            ..connected(Duration::ZERO)
+        });
         Ok(())
     }
 

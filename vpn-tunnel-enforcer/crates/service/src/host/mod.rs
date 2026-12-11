@@ -13,9 +13,9 @@ use parking_lot::Mutex;
 use tokio::sync::{Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 use vpnte_base::Msg;
-use vpnte_base::types::KillSwitchLevel;
+use vpnte_base::types::{KillSwitchLevel, UnixMs};
 use vpnte_probes::leak::SelfTestResult;
-use vpnte_tunnel::api::{CaptureKind, Runtime, StopOptions, TunnelEvent};
+use vpnte_tunnel::api::{CaptureKind, OpSteps, Runtime, StopOptions, TunnelEvent};
 
 use crate::pipe::{ClientCheck, Listener};
 use crate::proto::{ErrorCode, Reply, StatusWire, UpdateAsk, WireError};
@@ -74,6 +74,9 @@ pub struct Host {
     session_user: Arc<Mutex<Option<String>>>,
     /// The upstream of the last start: `(server id, local proxy)`, for a take-over.
     upstream: Mutex<Option<(Option<String>, Option<SocketAddr>)>>,
+    /// The last operation of another user's session that [`Host::admit`] ended, as `(seq,
+    /// started at)`: its steps stay in the runtime's status until the next operation begins.
+    ended_op: Mutex<Option<(u64, UnixMs)>>,
     /// The runtime's current native generation (its last `StartBegan`), for a take-over.
     generation: Arc<AtomicU64>,
     /// Where the last started session is kept for a resume ([`Host::keep_sessions_in`]).
@@ -94,6 +97,7 @@ impl Host {
             unidentified: Arc::new(Semaphore::new(MAX_UNIDENTIFIED)),
             session_user: Arc::default(),
             upstream: Mutex::new(None),
+            ended_op: Mutex::new(None),
             generation: Arc::default(),
             memory: OnceLock::new(),
             self_tests: OnceLock::new(),
@@ -127,6 +131,18 @@ impl Host {
     /// The status carries the latest of these self-test results (set once, at start-up).
     pub fn report_self_tests(&self, results: watch::Receiver<Option<SelfTestResult>>) {
         let _ = self.self_tests.set(results);
+    }
+
+    /// The operation steps as `user` reads them (review connectlive-b3): only his own session's,
+    /// like its proven exit, and never the last operation of another user's session that
+    /// [`Host::admit`] ended, which a start of his refused before its first step would inherit.
+    fn steps_for(&self, user: &str, steps: &mut Option<OpSteps>) {
+        let own = self.session_user.lock().as_deref() == Some(user);
+        let ended = *self.ended_op.lock();
+        let theirs = (steps.as_ref()).is_some_and(|op| Some((op.seq, op.started_at)) == ended);
+        if !own || theirs {
+            *steps = None;
+        }
     }
 
     /// The latest self-test for `user`'s running TUN session; nobody else's (it names the
@@ -219,6 +235,9 @@ impl Host {
         );
         *self.session_user.lock() = None;
         *self.upstream.lock() = None;
+        let last =
+            (self.deps.runtime.status().borrow().steps.as_ref()).map(|op| (op.seq, op.started_at));
+        *self.ended_op.lock() = last;
         self.forget_session(None);
     }
 

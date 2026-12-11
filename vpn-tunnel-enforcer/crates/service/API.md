@@ -131,7 +131,10 @@ pub enum Request { Hello(Hello), Start(Box<TunnelStart>), Stop(StopTunnel), Rest
     ServiceLog /* p-logs: a first frame like Update, or after Hello; no PROTOCOL bump (never on a
                   negotiated connection from the app; an older service answers badRequest) */,
     EngineLog(EngineLog) /* p-owner-logs O-4: one engine log of the caller's own session, like
-                  ServiceLog (first frame or after Hello; an older service answers badRequest) */ }
+                  ServiceLog (first frame or after Hello; an older service answers badRequest) */,
+    Steps /* p-connect-live: after Hello, this connection's status carries the operation steps
+                  from now on (answered Done; the current steps pushed at once); no PROTOCOL bump:
+                  an older service answers badRequest and the app shows no steps */ }
 pub enum EngineLog { SingBox, XrayA, XrayB }   // kebab-case on the wire; stem() = sing-box / xray-a / xray-b
 pub enum UpdateAsk { State, Take { version: String } }
 pub struct Hello { pub protocol: u32, pub app_version: String }
@@ -179,6 +182,16 @@ the "sing-box only" shape reads as none), `KillSwitchState`, `ProtectionWire::to
 self-test, to the session's own user while his TUN session runs; a new result is pushed at once.
 The app passes each new run (`at`) to its leak forwarder: a leak marks the session and is a toast,
 and the leak check card shows the run, as for runs of its own.
+`steps: Option<vpnte_tunnel::api::OpSteps>` (p-connect-live): the runtime's last operation steps
+(`TunStatus::steps`, tolerant serde), only to a connection that sent `Request::Steps`
+(`StatusWire::without_steps` / `Reply::without_steps` strip them otherwise): every app before
+it refuses unknown fields at protocol 5 too. `StatusWire` itself no longer refuses unknown fields
+(only the app reads it), so a newer service's status never breaks this app; every other struct
+still refuses them. The app (`svc_tunnel::remote`) sends `Steps` right after `Hello`, before its
+first `Status`. The steps (failure reasons, timings) go only to the session's own user, like the
+proven exit (review connectlive-b3, `Host::steps_for` in the push and the `Status` reply), and
+never the last operation of another user's session that `admit` ended (`ended_op`), which a start
+of his refused before its first step would otherwise inherit.
 `rule_sets: Option<RuleSetsWire { source: Handed | Kept | Pinned, digest, refused: Option<Msg> }>`
 (protocol 4, psmart-b2): which Smart RU lists the service's last engine start ran
 (`SharedInputs::rule_sets`; `None` while Smart RU is off); the app shows a line in Settings when

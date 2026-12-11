@@ -9,11 +9,14 @@ use vpnte_base::Msg;
 use vpnte_engine::singbox_process::ExitInfo as EngineExit;
 use vpnte_engine::xray_process::XrayEvent;
 
-use super::MAX_RESTARTS;
 use super::actor::{Actor, Crashed, Phase, Retained, Session};
 use super::crash::{CrashAction, CrashFacts, decide, frozen_server};
 use super::engines::{EchoFailure, echo_failure};
-use crate::api::{FailoverCause, Mode, Origin, StartRequest, TunStatusKind, TunnelEvent};
+use super::{MAX_RESTARTS, steps};
+use crate::api::{
+    CaptureKind, FailoverCause, Mode, OpKind, OpOutcome, Origin, StartRequest, StepKind,
+    TunStatusKind, TunnelEvent,
+};
 
 /// Xray slot restarts: backoff per attempt, at most three in this window (xray-engine §3). The
 /// first at once (speed3 S3-01): the slot's restart needs no proof, so traffic is back as soon
@@ -119,6 +122,7 @@ impl Actor {
                 });
                 self.emit(TunnelEvent::RestartScheduled { delay });
                 self.restart_due = Some(Instant::now() + delay);
+                self.recovery_waits(delay);
             }
             CrashAction::Failover => {
                 self.failover_tried = true;
@@ -141,11 +145,20 @@ impl Actor {
                     tracing::info!(?delay, "kill switch holds the pause: slow retry scheduled");
                     self.emit(TunnelEvent::RestartScheduled { delay });
                     self.restart_due = Some(Instant::now() + delay);
+                    self.recovery_waits(delay);
                 }
             }
             CrashAction::Block => self.terminal(false).await,
             CrashAction::Release => self.terminal(true).await,
         }
+    }
+
+    /// A crash recovery begins (p-connect-live): its first step waits `delay` for the restart.
+    fn recovery_waits(&mut self, delay: Duration) {
+        self.begin_op(OpKind::Recovery);
+        let ms = vpnte_base::types::UnixMs::try_from(delay.as_millis()).unwrap_or(0);
+        let until = vpnte_base::types::now_ms().saturating_add(ms);
+        let _ = steps::wait(&self.status, StepKind::Backoff, until);
     }
 
     /// The session's upstream carried traffic within [`RECENT_TRAFFIC`]: downloads grew or an
@@ -192,6 +205,7 @@ impl Actor {
         if self.restart_due.is_none_or(|due| due > at) {
             self.restart_due = Some(at);
             self.emit(TunnelEvent::RestartScheduled { delay: wait });
+            self.recovery_waits(wait);
         }
     }
 
@@ -218,8 +232,10 @@ impl Actor {
                 .is_ok_and(|u| u.auto_restart_on_crash);
         if !auto_restart {
             // Turned off during the backoff (re-read at fire time): the terminal table decides.
+            self.end_op_as(OpOutcome::Cancelled, None);
             return self.after_crash().await;
         }
+        steps::done_open(&self.status, StepKind::Backoff);
         if let Mode::DirectVpn { profile } = &last.mode {
             self.tried = Some((profile.id.clone(), Instant::now()));
         }
@@ -236,12 +252,20 @@ impl Actor {
         if let Phase::Crashed(c) = &self.phase {
             // The block stays armed through this wait; the start below continues it as before.
             let step = std::time::Instant::now();
+            let tun = req.capture == CaptureKind::Tun;
+            let mark = tun.then(|| steps::begin(&self.status, StepKind::TunGone));
             let gone = self.capture.wait_gone(&c.plan, DEAD_ADAPTER, &op).await;
+            match mark {
+                Some(mark) if gone => steps::done(&self.status, mark, None),
+                // connectlive-b4: the wait is best effort; an adapter not seen to go is no done.
+                Some(mark) => steps::stopped(&self.status, mark),
+                None => {}
+            }
             let ms = step.elapsed().as_millis();
             tracing::info!(gone, ms, "restart: the dead capture interface waited for");
         }
         self.recovering = true;
-        let result = self.start_run(req, &op, &[]).await;
+        let result = self.start_run(req, &op, &[], false).await;
         self.recovering = false;
         self.clear_op();
         if let Err(e) = result
@@ -338,7 +362,7 @@ impl Actor {
                 ..last.clone()
             };
             self.failing_over = Some((id.clone(), cause));
-            match self.start_run(req, &op, &[]).await {
+            match self.start_run(req, &op, &[], false).await {
                 Ok(_) => {
                     policy.commit(&id);
                     self.announce(TunStatusKind::PostTrialFailover { name });

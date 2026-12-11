@@ -7,13 +7,15 @@ use dioxus::prelude::*;
 use vpnte_base::Msg;
 use vpnte_base::types::{UnixMs, now_ms};
 use vpnte_view::fmt::{elapsed, format_uptime};
+use vpnte_view::identity::ExitIp;
 use vpnte_view::labels::{
-    ExitLine, PowerLook, RealLine, cancel_label, exit_line, power_button, real_line, status_label,
+    ExitCheck, PowerLook, RealLine, cancel_label, exit_line, power_button, real_line, status_label,
 };
 use vpnte_view::mascot::MascotEvent;
 use vpnte_view::swiss::{self, ConnView, OpWindow, RULER_CELLS, SwissInput};
 
 use super::model::{NodeLine, engine_caption, node_line};
+use super::steps::StepStrip;
 use super::{Dash, EngineLine};
 use crate::lang::tr;
 use crate::mascot::MascotHost;
@@ -67,7 +69,11 @@ pub(super) fn Slab(servers: Signal<ServersView>, local_pings: Signal<LocalPings>
                         aria_live: "polite",
                         {tr(&caption(conn, view.proving_exit))}
                     }
-                    if let Some(until) = view.proof_waits_until.filter(|_| !conn.cancelling) {
+                    // with steps the handshake step counts down itself
+                    if let Some(until) = view
+                        .proof_waits_until
+                        .filter(|_| !conn.cancelling && view.steps.is_none())
+                    {
                         SlotWait { key: "{until}", until }
                     }
                     if let Some(since) = conn.uptime_since() {
@@ -76,7 +82,11 @@ pub(super) fn Slab(servers: Signal<ServersView>, local_pings: Signal<LocalPings>
                 }
             }
             Side { servers, local_pings }
-            Progress { op: conn.operation, busy }
+            if let Some(steps) = view.steps.clone() {
+                StepStrip { steps }
+            } else {
+                Progress { op: conn.operation, busy }
+            }
             MascotHost {}
         }
     }
@@ -128,8 +138,8 @@ fn SlotWait(until: UnixMs) -> Element {
     }
 }
 
-/// «…сервер примет новое соединение через N с»: whole seconds left, rounded up; `None` once
-/// the slot came.
+/// «…следующее соединение с сервером через N с» (the app's own pacing, as the Servers page says
+/// it): whole seconds left, rounded up; `None` once the slot came.
 fn slot_wait_line(until: UnixMs, now: UnixMs) -> Option<Msg> {
     let left = until - now;
     let seconds = (left + 999) / 1_000;
@@ -206,14 +216,18 @@ fn Side(servers: Signal<ServersView>, local_pings: Signal<LocalPings>) -> Elemen
     let dash = use_context::<Dash>();
     let view = dash.snapshot();
     let conn = &view.conn;
-    let exit = exit_line(conn, &view.exit);
     let real = real_line(conn, &view.exit, *dash.home.read());
     let node = node_line(&servers.read(), &local_pings.read());
     let cancel = cancel_label(conn);
     rsx! {
         div { class: "swiss-slab-side",
             div { class: "swiss-identity",
-                ExitBlock { line: exit, country: view.exit_country.clone() }
+                ExitBlock {
+                    conn: conn.clone(),
+                    exit: view.exit.clone(),
+                    check: view.exit_check.clone(),
+                    country: view.exit_country.clone(),
+                }
                 RealBlock { line: real }
                 NodeBlock { node, engine: view.engine.clone() }
             }
@@ -227,16 +241,42 @@ fn Side(servers: Signal<ServersView>, local_pings: Signal<LocalPings>) -> Elemen
     }
 }
 
-/// «Выходной IP»: the address (click copies it) and its sub-line.
+/// «Выходной IP»: the address (click copies it) and its sub-line. While a read gets no answer
+/// the sub-line counts the age of the last pass, so it ticks each second (p-fix-connectlive).
 #[component]
-fn ExitBlock(line: ExitLine, country: Option<String>) -> Element {
+fn ExitBlock(
+    conn: ConnView,
+    exit: ExitIp,
+    check: Option<ExitCheck>,
+    country: Option<String>,
+) -> Element {
     let dash = use_context::<Dash>();
+    let active = use_page_active();
+    let mut now = use_signal(now_ms);
+    let aged = check.as_ref().is_some_and(|c| c.failed);
+    use_resource(use_reactive!(|aged| {
+        let shown = active();
+        async move {
+            if !(shown && aged) {
+                return;
+            }
+            loop {
+                now.set(now_ms());
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }));
+    let line = exit_line(&conn, &exit, check.as_ref(), now());
     let copied = dash.copied.read().is_some();
     let sub = &line.sub;
     let text = if sub.dash {
         format!("— {}", tr(&sub.text))
     } else {
         tr(&sub.text)
+    };
+    let text = match &sub.extra {
+        Some(extra) => format!("{text} · {}", tr(extra)),
+        None => text,
     };
     // the coin needs the code; the line's own country is the geo name
     let flag = sub.flag.as_ref().and(country);
@@ -283,7 +323,8 @@ fn ExitBlock(line: ExitLine, country: Option<String>) -> Element {
                 if let Some(code) = flag {
                     Flag { country: code, size: 14 }
                 }
-                span { "{text}" }
+                // one line whatever the reads say: the slab never grows, the title has it all
+                span { class: "truncate", title: "{text}", "{text}" }
             }
         }
     }
@@ -437,7 +478,8 @@ fn PowerButton() -> Element {
     }
 }
 
-/// The ten-cell ruler: filled by elapsed time against the operation's deadline while busy.
+/// The ten-cell ruler: filled by elapsed time against the operation's deadline while busy (no
+/// steps to show: a helper service that sends none, or nothing ran yet).
 #[component]
 fn Progress(op: Option<OpWindow>, busy: bool) -> Element {
     if busy {
@@ -531,11 +573,11 @@ mod tests {
         use vpnte_base::i18n::Lang;
         assert_eq!(
             line.render(Lang::Ru),
-            "сервер примет новое соединение через 20 с"
+            "следующее соединение с сервером через 20 с"
         );
         assert_eq!(
             line.render(Lang::En),
-            "the server takes a new connection in 20 s"
+            "next connection to this server in 20 s"
         );
     }
 

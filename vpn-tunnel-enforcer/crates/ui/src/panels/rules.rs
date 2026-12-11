@@ -8,7 +8,6 @@ use vpnte_base::Msg;
 use vpnte_base::types::UnixMs;
 use vpnte_view::fmt::minutes_ago;
 use vpnte_view::identity::{LocalPing, ServerHealth, best_index, ping_of};
-use vpnte_view::labels::health_label;
 
 use super::model::{ProxiesView, ProxyChoice, ProxyHealth, ProxyRowView, ServersView};
 
@@ -248,9 +247,89 @@ pub struct ServerLine {
     pub pinging: bool,
     /// Ping to show, ms.
     pub ping: Option<u32>,
+    /// What the ping cell measured (its hover text).
+    pub ping_title: Msg,
     pub health: ServerHealth,
-    /// Health cell text: offline, not checked, or the age of the last check.
-    pub health_text: Msg,
+    /// What the last key check said: «работает», «не отвечает», «не проверялся».
+    pub state: Msg,
+    /// When that check ran: «9 мин назад»; `None` before the first check.
+    pub age: Option<Msg>,
+    /// What was checked and what answered (the status hover text).
+    pub health_title: Msg,
+}
+
+/// «только что», «9 мин назад», «2 ч назад», «3 дн назад».
+pub fn age(minutes: u64) -> Msg {
+    match minutes {
+        0 => Msg::new("ui.panels.server.age.now"),
+        1..60 => Msg::new("ui.panels.server.age.minutes").arg("n", minutes),
+        60..1440 => Msg::new("ui.panels.server.age.hours").arg("n", minutes / 60),
+        _ => Msg::new("ui.panels.server.age.days").arg("n", minutes / 1440),
+    }
+}
+
+/// The status word and its hover text from the last key check (a request through the server;
+/// `rtt_ms` is how long its answer took).
+pub fn health_texts(health: ServerHealth, rtt_ms: Option<u32>) -> (Msg, Msg) {
+    match (health, rtt_ms) {
+        (ServerHealth::Online, Some(ms)) => (
+            Msg::new("ui.panels.server.state.up"),
+            Msg::new("ui.panels.server.title.up").arg("ms", ms),
+        ),
+        (ServerHealth::Online, None) => (
+            Msg::new("ui.panels.server.state.up"),
+            Msg::new("ui.panels.server.title.upNoTime"),
+        ),
+        (ServerHealth::Offline, _) => (
+            Msg::new("ui.panels.server.state.down"),
+            Msg::new("ui.panels.server.title.down"),
+        ),
+        (ServerHealth::Unknown, _) => (
+            Msg::new("ui.panels.server.state.unchecked"),
+            Msg::new("ui.panels.server.title.unchecked"),
+        ),
+    }
+}
+
+/// What the ping cell shows was measured: a ping of the server's address (from the panel or
+/// stored), the key check's latency when no ping exists, a ping without an answer, or nothing.
+pub fn ping_title(local: Option<LocalPing>, ping: Option<u32>, check_ms: Option<u32>) -> Msg {
+    let measured = |ms| Msg::new("ui.panels.server.ping.measured").arg("ms", ms);
+    match (local, ping, check_ms) {
+        (Some(LocalPing::Done(Some(ms))), ..) | (None, Some(ms), _) => measured(ms),
+        (Some(LocalPing::Done(None)), ..) => Msg::new("ui.panels.server.ping.noAnswer"),
+        (Some(LocalPing::Pinging), ..) => Msg::new("ui.panels.server.ping.running"),
+        (None, None, Some(ms)) => Msg::new("ui.panels.server.ping.check").arg("ms", ms),
+        (None, None, None) => Msg::new("ui.panels.server.ping.none"),
+    }
+}
+
+impl ServerLine {
+    /// The status line under the name: «работает · 9 мин назад», «не проверялся».
+    pub fn status(&self, render: impl Fn(&Msg) -> String) -> String {
+        match &self.age {
+            Some(age) => format!("{}{DOT}{}", render(&self.state), render(age)),
+            None => render(&self.state),
+        }
+    }
+
+    /// The ping cell: «166 мс», or «—» without a figure.
+    pub fn ping_text(&self, render: impl Fn(&Msg) -> String) -> String {
+        self.ping.map_or_else(
+            || DASH.to_owned(),
+            |ms| render(&Msg::new("ui.panels.server.ping.ms").arg("ms", ms)),
+        )
+    }
+
+    /// The ping cell's hover text, led by «Лучший пинг в списке.» on the best row.
+    pub fn ping_hover(&self, render: impl Fn(&Msg) -> String) -> String {
+        let what = render(&self.ping_title);
+        if self.best {
+            format!("{} {what}", render(&Msg::new("ui.panels.server.best")))
+        } else {
+            what
+        }
+    }
 }
 
 /// The servers panel's rows at `now`.
@@ -272,6 +351,9 @@ pub fn server_lines(view: &ServersView, local: &LocalPings, now: UnixMs) -> Vec<
         .enumerate()
         .map(|(i, (row, ping))| {
             let selected = view.active_id.as_deref() == Some(row.id.as_str());
+            let (state, health_title) = health_texts(row.health, row.health_latency);
+            let checked =
+                minutes_ago(row.checked_at, now).filter(|_| row.health != ServerHealth::Unknown);
             ServerLine {
                 id: row.id.clone(),
                 name: row.name.clone(),
@@ -281,8 +363,11 @@ pub fn server_lines(view: &ServersView, local: &LocalPings, now: UnixMs) -> Vec<
                 best: best == Some(i),
                 pinging: local.get(&row.id) == Some(LocalPing::Pinging),
                 ping,
+                ping_title: ping_title(local.get(&row.id), row.ping, row.health_latency),
                 health: row.health,
-                health_text: health_label(row.health, minutes_ago(row.checked_at, now)),
+                state,
+                age: checked.map(age),
+                health_title,
             }
         })
         .collect()

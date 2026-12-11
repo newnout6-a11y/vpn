@@ -207,10 +207,6 @@ const APP: &[(&str, &str)] = &[
         include_str!("../../locales/app-maintenance.en.json"),
     ),
     (
-        include_str!("../../locales/app-tools.ru.json"),
-        include_str!("../../locales/app-tools.en.json"),
-    ),
-    (
         include_str!("../../locales/app-lists.ru.json"),
         include_str!("../../locales/app-lists.en.json"),
     ),

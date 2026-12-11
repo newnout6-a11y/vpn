@@ -17,6 +17,7 @@ mod facts;
 mod model;
 mod netmode;
 mod slab;
+mod steps;
 #[cfg(test)]
 mod tests;
 
@@ -51,6 +52,8 @@ pub struct DashboardView {
     pub exit: ExitIp,
     /// ISO 3166-1 alpha-2 code of `exit.geo`'s country (the flag coin of the geo line).
     pub exit_country: Option<String>,
+    /// The exit monitor's reads in numbers (p-fix-connectlive): the sub-line under the address.
+    pub exit_check: Option<vpnte_view::labels::ExitCheck>,
     /// Kill-switch read-back.
     pub firewall: FirewallStatus,
     /// Summary of the last leak check; `NotChecked` = none (every transition clears it).
@@ -83,6 +86,10 @@ pub struct DashboardView {
     /// The exit equals the address without our VPN and that is explained, not a leak: one calm
     /// line instead of the leak banner (the address check proves nothing then).
     pub same_exit: SameExit,
+    /// The steps of the operation in flight, or of the last one while what it left stands
+    /// (p-connect-live): shown in place of the ruler. `None`: none to show (a helper service
+    /// that sends no steps: the ruler as before).
+    pub steps: Option<vpnte_view::swiss::steps::StepsView>,
 }
 
 /// Why a settled session's exit equals the address measured without our VPN, when the evidence

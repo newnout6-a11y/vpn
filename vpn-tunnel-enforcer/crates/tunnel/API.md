@@ -61,7 +61,29 @@ pub struct TunStatus { pub running: bool, pub mode: Option<ModeKind>, pub proxy_
         committed switch); None: no address proven (local proxy, proof by traffic) */,
     pub proof_waits_until: Option<UnixMs> /* lab L13-2: a start's slot-A proof waits for the server
         name's handshake slot until then (wall clock); set before the gated echo, cleared when the
-        slot comes or the proof ends or is dropped; the service's wire leaves it out (no gate) */ }
+        slot comes or the proof ends or is dropped; the service's wire leaves it out (no gate) */,
+    pub steps: Option<OpSteps> /* p-connect-live: the last operation's steps, kept through every
+        status after it until the next operation begins; None: none ran, or a helper service that
+        sends no steps */ }
+// p-connect-live: what a connect / switch / crash recovery really does, as it happens. Serde
+// camelCase, tolerant (no deny_unknown_fields, `#[serde(other)] Other` on every enum, states and
+// outcomes included since p-fix-connectlive): a newer service never breaks this app's decoding.
+pub struct OpSteps { pub kind: OpKind, pub seq: u64 /* new number = new operation */,
+    pub started_at: UnixMs, pub steps: Vec<Step>, pub end: Option<OpEnd> /* None while it runs */ }
+impl OpSteps { pub fn current(&self) -> Option<&Step> }               // the running / waiting one
+pub enum OpKind { Connect, Switch, Recovery, Other }
+pub struct OpEnd { pub outcome: OpOutcome, pub ms: u64, pub reason: Option<Msg> /* a failure no
+    step owns (a refusal before the first step); on an Ok op what it left (a switch's old slot) */ }
+pub enum OpOutcome { Ok, Failed, Cancelled, Other /* newer service: no verdict shown */ }
+pub struct Step { pub kind: StepKind, pub state: StepState, pub started_at: UnixMs /* wall: the
+    app ticks it */, pub ms: Option<u64> /* monotonic, once ended */, pub until: Option<UnixMs>
+    /* waiting */, pub note: Option<StepNote>, pub reason: Option<Msg> /* failed */ }
+pub enum StepKind { Address, Xray, HandshakeSlot, Routing, SingBox, Tun, Inbound, Proof, Candidate,
+    HandOver, Restore, Backoff, TunGone, SystemProxy /* the app's own step */, Other }
+pub enum StepState { Running, Waiting, Done, Failed, Stopped, Other /* newer service: as Stopped */ }
+impl StepState { pub fn is_open(self) -> bool }
+pub enum StepNote { Ahead, LookedUp, EngineLookup /* lookup found nothing: sing-box looks it up */,
+    SlotA, SlotB, Echo, Traffic, Other }
 pub struct SessionEndpoints { pub clash_port: u16, pub clash_secret: String, pub direct: ProxyEndpoint,
     pub probe: Option<ProxyEndpoint>, pub tun_luid: Option<u64>, pub tun_alias: Option<String>,
     pub proxy_port: Option<u16> /* mixed inbound of a proxy capture */, pub logs: Vec<PathBuf> }
@@ -658,6 +680,30 @@ unelevated they are dropped and `StartReceipt::warnings` gets `tunnel.runtime.sp
 `TunStatus::session` carries the Clash secret and the loopback proxy passwords: serde skips it and
 `Debug` hides them; never format its fields into a log.
 
+Operation steps (p-connect-live; `runtime/steps.rs`): `TunStatus::steps` is written only by the
+recorder (`Actor::publish` keeps it through every whole-status replacement). A start
+(`start_run`) begins a `Connect` operation, or continues the `Recovery` its crash began; its steps:
+`Address` (a server name: looked up / known ahead from the app's hints), `Xray` (slot A),
+`Routing` (only when the inputs snapshot still holds the start up), `SingBox`, `Tun` (Tunnel
+mode: up and passing a probe) or `Inbound` (Proxy mode: the mixed port accepts), `Proof` (echo,
+or the session's own traffic), with `HandshakeSlot` waiting (`until`) while the proof waits for
+the name's handshake slot (`slot_wait::shown`). A switch (`cmd_switch`, admitted) records
+`Address`, `Xray` (slot B), `Candidate` (its probe), `HandOver` (the select), `Proof` (after
+the select: echo / traffic) and on a failure `Restore`. A crash recovery begins with `Backoff`
+(waiting until the restart; a «Подключить» deferred by the freeze window too), `TunGone`
+(Tunnel mode; done only when the adapter was seen to go, else stopped), then its start's steps;
+a start of origin `Recovery` from outside (the app's failover while the helper service waits)
+continues it, its `Backoff` done. A native start whose pre-resolve found nothing ends `Address`
+with `EngineLookup`. How a switch ends (p-fix-connectlive `switch_end`): committed = Ok (an old
+slot not confirmed stopped is the receipt's Success plus the note `tunnel.runtime.switch.
+previousLeft`, and the next switch takes a protected restart, as after a candidate slot left
+running); a failure no step owns names it
+(`switch.slotBusy` before the stage, `switch.slotStopped` after); a cancel caused by the core's
+crash is Failed with `switch.coreExited`, never «Отменено». A stop ends an open operation as cancelled. Each
+operation logs one INFO line `operation steps` (op, outcome, ms, `steps = "address 12 ms
+looked-up, xray 340 ms slot-a, proof 1210 ms echo"`): kinds, times and notes only, never
+names, addresses or keys.
+
 ## `switch` — protected upstream switch (used by the runtime)
 ```rust
 pub trait SwitchOps {    // stage / probe(slot, &CancellationToken), select / confirm / stop(slot): async;
@@ -803,6 +849,9 @@ secrets), so the wire types of that split are still to be written. The split its
 is not done here.
 
 ## Not implemented / not run
+- Operation steps (p-connect-live) were run with the fake engines only (virtual time): the real
+  engines' step times on a real connect, switch and recovery are for the lead's sandbox lab. A
+  failover's sibling search and a local upstream proxy's check have no step of their own.
 - Local-proxy full-tunnel validation (public IP via the proxy vs direct): a probe before
   `connect`, not in the runtime (it only checks the listener and its owner).
 - Routing-plan decision table and bootstrap routes; engine log size rotation; the window focus of

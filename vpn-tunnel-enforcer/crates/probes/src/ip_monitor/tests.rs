@@ -424,3 +424,56 @@ async fn interval_changes_and_background_reads() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!m.inner.timer_armed());
 }
+
+/// p-fix-connectlive (the owner's VERIFY report): a changed exit is adopted again when the run's
+/// own proof through its server saw exactly it, and only then: never another address, never
+/// the user's real IP, never after a failed read, never for another connection.
+#[tokio::test]
+async fn a_changed_exit_the_server_proved_is_adopted_again() {
+    let script = Script::new(&[
+        Some("198.51.100.1"),
+        Some("198.51.100.9"),
+        None,
+        Some("198.51.100.9"),
+        Some("203.0.113.7"),
+    ]);
+    let m = monitor(&script);
+    m.start(3, TUN, DEFAULT_INTERVAL);
+    let cancel = CancellationToken::new();
+    m.adopt_baseline(3, None, &cancel).await.expect("adopted");
+    m.set_real_ip(Some(ip("203.0.113.7")));
+    assert_eq!(m.refresh(3).await.verdict, IpVerdict::Indeterminate);
+    let proven = ip("198.51.100.9");
+    assert!(!m.readopt(3, ip("198.51.100.5")), "another address");
+    assert!(!m.readopt(4, proven), "another connection");
+    assert_eq!(m.refresh(3).await.verdict, IpVerdict::NotChecked);
+    assert!(!m.readopt(3, proven), "the latest read failed");
+    assert_eq!(m.refresh(3).await.verdict, IpVerdict::Indeterminate);
+    assert!(m.readopt(3, proven));
+    let e = m.evidence();
+    assert_eq!((e.baseline, e.verdict), (Some(proven), IpVerdict::Passed));
+    assert_eq!(m.refresh(3).await.verdict, IpVerdict::Failed);
+    assert!(!m.readopt(3, ip("203.0.113.7")), "never the real IP");
+    m.stop();
+}
+
+/// p-fix-connectlive: when the post-connect adoption gave up (no baseline), a later read that
+/// shows the run's proven exit is adopted by the same rule.
+#[tokio::test]
+async fn an_exit_never_adopted_is_taken_from_the_servers_proof() {
+    let script = Script::new(&[None, Some("198.51.100.9")]);
+    let m = monitor(&script);
+    m.start(5, TUN, DEFAULT_INTERVAL);
+    let cancel = CancellationToken::new();
+    assert_eq!(
+        m.adopt_baseline(5, None, &cancel).await,
+        Err(AdoptError::NoSample)
+    );
+    let proven = ip("198.51.100.9");
+    assert!(!m.readopt(5, proven), "no read showed it yet");
+    let e = m.refresh(5).await;
+    assert_eq!((e.baseline, e.verdict), (None, IpVerdict::NotChecked));
+    assert!(m.readopt(5, proven));
+    assert_eq!(m.evidence().verdict, IpVerdict::Passed);
+    m.stop();
+}

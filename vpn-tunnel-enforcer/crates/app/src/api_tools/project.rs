@@ -1,6 +1,7 @@
 //! The pushed snapshots of both pages and the pure mapping of the probes' records into the
 //! UI's view models (display data only; every sentence stays a `Msg` of the probes).
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -11,41 +12,51 @@ use vpnte_probes::availability::{
 };
 use vpnte_probes::diagnostics::{RoutingResult, RoutingVerdict as ProbeRouting};
 use vpnte_probes::speedtest::{
-    self as speed, Egress as ProbeEgress, SpeedPhase as ProbePhase, SpeedTests, TransportWarning,
+    self as speed, Egress as ProbeEgress, SpeedPath as ProbePath, SpeedPhase as ProbePhase,
+    SpeedTests, TransportWarning,
 };
 use vpnte_tunnel::api::TunStatus;
+use vpnte_tunnel::fsm::TunnelSnapshot;
 use vpnte_ui::availability::{
     AvailabilityState, DnsStage, GeoInfo, HttpStage, PathReport, PathSource as UiSource,
     RoutingReport, RoutingVerdict, TcpStage, TlsStage, UrlCheck, UrlVerdict,
 };
-use vpnte_ui::speedtest::{Egress, SpeedPhase, SpeedProgress, SpeedResult, SpeedTestState};
+use vpnte_ui::speedtest::{
+    Egress, LiveLatency, LiveTransfer, SpeedPath, SpeedPhase, SpeedProgress, SpeedResult,
+    SpeedTestState,
+};
+use vpnte_winnet::adapters;
 
 use super::Shared;
 use crate::api_dashboard::pace::Pace;
 
-/// Starts the task that re-projects both pages on every tunnel status and history change
-/// (stopped by `backend.shutdown`). Without a tunnel the first snapshots stay. The channels are
-/// subscribed here, before the caller's first publish: a change in between must not be lost
-/// until the next one (a receiver made inside the task would count it as already seen).
+/// Starts the task that re-projects both pages on every tunnel status, connection state and
+/// history change (stopped by `backend.shutdown`). Without a tunnel the first snapshots stay.
+/// The channels are subscribed here, before the caller's first publish: a change in between
+/// must not be lost until the next one (a receiver made inside the task would count it as
+/// already seen).
 pub(super) fn spawn(shared: &Arc<Shared>) {
     let Ok(tunnel) = shared.backend.tunnel() else {
         return;
     };
     let status = tunnel.runtime_status();
+    let snapshot = tunnel.snapshot();
     let checks = shared.url_checks.subscribe();
     let tests = shared.speed_tests.subscribe();
     let stop = shared.backend.shutdown.child_token();
     let shared = shared.clone();
-    tokio::spawn(follow(status, checks, tests, stop, move || {
+    tokio::spawn(follow(status, snapshot, checks, tests, stop, move || {
         shared.publish()
     }));
 }
 
-/// The loop of [`spawn`]: `publish` after every status or history change. A «check all» lands
-/// one result per site in a quick run: the pages get at most two pushes a second, each with
+/// The loop of [`spawn`]: `publish` after every status, connection state or history change
+/// (the state says whether a run would wait: a connect, a pause). A «check all» lands one
+/// result per site in a quick run: the pages get at most two pushes a second, each with
 /// everything so far.
 pub(super) async fn follow(
     mut status: watch::Receiver<TunStatus>,
+    mut snapshot: watch::Receiver<TunnelSnapshot>,
     mut checks: watch::Receiver<u64>,
     mut tests: watch::Receiver<u64>,
     stop: CancellationToken,
@@ -56,6 +67,7 @@ pub(super) async fn follow(
         let changed = tokio::select! {
             () = stop.cancelled() => return,
             changed = status.changed() => changed,
+            changed = snapshot.changed() => changed,
             changed = checks.changed() => changed,
             changed = tests.changed() => changed,
         };
@@ -67,11 +79,38 @@ pub(super) async fn follow(
             () = pace.ready() => {}
         }
         status.mark_unchanged();
+        snapshot.mark_unchanged();
         checks.mark_unchanged();
         tests.mark_unchanged();
         publish();
     }
 }
+
+/// Keeps [`Shared::other_vpn`] current: a scan at start and after every network change (the
+/// start page's own scan lives in the dashboard; this page needs it before a run, b6). Stopped
+/// by `backend.shutdown`; without a network watch, one scan.
+pub(super) fn watch_foreign(shared: &Arc<Shared>) {
+    let stop = shared.backend.shutdown.child_token();
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        let mut changes = adapters::watch_network(NET_SETTLE, stop.clone())
+            .inspect_err(|err| tracing::warn!(%err, "no network watch: other VPN scanned once"))
+            .ok();
+        loop {
+            shared.refresh_foreign().await;
+            let Some(rx) = changes.as_mut() else {
+                return;
+            };
+            tokio::select! {
+                () = stop.cancelled() => return,
+                change = rx.recv() => if change.is_none() { return },
+            }
+        }
+    });
+}
+
+/// Quiet time after a burst of interface notifications before the adapter table is read again.
+const NET_SETTLE: Duration = Duration::from_millis(1500);
 
 /// Replaces `slot` when `next` differs (the `send_if_modified` body: equal facts never push).
 pub(super) fn replace<T: PartialEq>(slot: &mut T, next: T) -> bool {
@@ -92,12 +131,20 @@ pub(super) fn availability_state(running: bool, store: &Store<UrlChecks>) -> Ava
     }
 }
 
-/// The Speed test page: session flag and the saved results, newest first.
-pub(super) fn speed_state(running: bool, store: &Store<SpeedTests>) -> SpeedTestState {
+/// The Speed test page: the path of the next run, its VPN server, why it would not start now,
+/// and the saved results, newest first.
+pub(super) fn speed_state(
+    path: SpeedPath,
+    profile: Option<String>,
+    hold: Option<Msg>,
+    store: &Store<SpeedTests>,
+) -> SpeedTestState {
     let history: Vec<SpeedResult> =
         store.read(|doc| doc.history.iter().map(speed_result).collect());
     SpeedTestState {
-        tunnel_running: running,
+        path,
+        profile,
+        hold,
         history_error: history_error(store, history.is_empty()),
         history,
     }
@@ -210,8 +257,18 @@ pub(super) fn speed_result(r: &speed::SpeedResult) -> SpeedResult {
         download_mbps: r.download_mbps,
         upload_mbps: r.upload_mbps,
         latency_ms: r.latency_ms,
+        jitter_ms: r.jitter_ms,
+        latency_samples: r.latency_samples,
         server_name: r.server_name.clone(),
-        profile_used: r.profile_used.clone().unwrap_or_else(|| DASH.to_owned()),
+        upload_server: r.upload_server.clone(),
+        profile_used: r.profile_used.clone(),
+        path: speed_path(r.path),
+        download_streams: r.download_streams,
+        upload_streams: r.upload_streams,
+        download_estimate: r.download_estimate,
+        upload_estimate: r.upload_estimate,
+        data_bytes: r.data_bytes,
+        connections: r.connections,
         egress: match r.egress {
             ProbeEgress::Match => Egress::Match,
             ProbeEgress::Changed { seen } => Egress::Changed { seen },
@@ -222,9 +279,18 @@ pub(super) fn speed_result(r: &speed::SpeedResult) -> SpeedResult {
     }
 }
 
-/// A progress frame for the page; the probes' `Error` frame has no place there (the failed
-/// run's error is the answer).
-pub(super) fn speed_progress(p: speed::SpeedProgress) -> Option<SpeedProgress> {
+pub(super) fn speed_path(path: ProbePath) -> SpeedPath {
+    match path {
+        ProbePath::Tunnel => SpeedPath::Tunnel,
+        ProbePath::Proxy => SpeedPath::Proxy,
+        ProbePath::Direct => SpeedPath::Direct,
+        ProbePath::OtherVpn => SpeedPath::OtherVpn,
+    }
+}
+
+/// A progress frame for the page, with its live figures; the probes' `Error` frame has no
+/// place there (the failed run's error is the answer).
+pub(super) fn speed_progress(p: &speed::SpeedProgress) -> Option<SpeedProgress> {
     let phase = match p.phase {
         ProbePhase::Latency => SpeedPhase::Latency,
         ProbePhase::Download => SpeedPhase::Download,
@@ -235,5 +301,20 @@ pub(super) fn speed_progress(p: speed::SpeedProgress) -> Option<SpeedProgress> {
     Some(SpeedProgress {
         percent: p.percent.min(100),
         phase,
+        path: speed_path(p.path),
+        server: p.server.clone(),
+        latency: p.latency.map(|l| LiveLatency {
+            ms: l.ms,
+            jitter_ms: l.jitter_ms,
+            samples: l.samples,
+        }),
+        live: p.live.map(|l| LiveTransfer {
+            mbps: speed::mbps(l.bps),
+            bytes: l.bytes,
+            streams: l.streams,
+            elapsed_ms: l.elapsed_ms,
+        }),
+        download_mbps: p.download_bps.map(speed::mbps),
+        slot_at: p.slot_at,
     })
 }

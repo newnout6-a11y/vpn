@@ -127,7 +127,10 @@ pub(super) struct Actor {
     pub last_stop: Option<DoneStop>,
     /// A release failed: the next stop retries it even with nothing running.
     pub protection_dirty: bool,
-    status: watch::Sender<TunStatus>,
+    /// The status watch (the switch records its steps into it beside its borrow of the phase).
+    pub status: watch::Sender<TunStatus>,
+    /// When the operation whose steps the status carries began (its total, `steps::end_op`).
+    pub op_at: Instant,
     events: broadcast::Sender<TunnelEvent>,
     pub shared: Arc<Shared>,
     pub phase: Phase,
@@ -209,6 +212,7 @@ impl Actor {
             last_stop: None,
             protection_dirty: false,
             status,
+            op_at: Instant::now(),
             events,
             shared,
             phase: Phase::Idle,
@@ -325,6 +329,8 @@ impl Actor {
     /// after a preserved one runs (escalation); a preserved stop after a full one is refused
     /// (protection cannot be considered preserved any more).
     async fn cmd_stop(&mut self, opts: StopOptions, seq: u64) -> StopReceipt {
+        // A recovery still waiting for its restart ends here: the user stopped it.
+        self.end_op(Err(&vpnte_base::AppError::cancelled()));
         if let Some(done) = &self.last_stop
             && seq <= done.upto
         {
@@ -363,8 +369,14 @@ impl Actor {
         paused && self.last.is_some() && self.shared.op.lock().is_none()
     }
 
+    /// Updates the status. The last operation's steps outlive every status replacement (idle,
+    /// running, compensated, stopped): only the next operation replaces them (`steps`).
     pub(super) fn publish(&self, f: impl FnOnce(&mut TunStatus)) {
-        self.status.send_modify(f);
+        self.status.send_modify(|s| {
+            let steps = s.steps.take();
+            f(s);
+            s.steps = steps;
+        });
     }
 
     /// The status watch, for a field set and cleared across awaits (`slot_wait::shown`).

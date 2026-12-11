@@ -555,21 +555,24 @@
 /* Servers panel */
 .swiss-server-row {
   display: grid;
-  grid-template-columns: 20px minmax(0, 1fr) auto 64px;
+  grid-template-columns: 20px minmax(0, 1fr) auto;
   align-items: center;
   gap: 8px;
   border-bottom: 1px solid var(--rule);
-  padding: 7px 20px;
+  padding: 8px 20px;
   font-size: 12px;
 }
 .swiss-server-row:hover:not(.is-selected) { background: var(--rule); }
 .swiss-server-row.is-selected { background: var(--ink); color: var(--paper); }
 .swiss-server-row.is-offline { color: var(--mute); }
-.swiss-server-flag { display: flex; align-items: center; }
+.swiss-server-flag { display: flex; height: 16px; align-self: start; align-items: center; }
+/* Name over the last key check: the at-a-glance status needs the row's width, not a 64 px cell. */
+.swiss-server-main { display: flex; min-width: 0; flex-direction: column; }
+.c-swiss .swiss-server-main .swiss-server-name { line-height: 16px; }
 .c-swiss .swiss-server-name { display: flex; min-width: 0; align-items: center; gap: 8px; font-size: 13px; font-weight: 500; text-align: left; }
 .swiss-server-ping { text-align: right; font-variant-numeric: tabular-nums; }
-.swiss-server-health { display: flex; align-items: center; justify-content: flex-end; gap: 6px; font-size: 10px; opacity: 0.8; }
-.swiss-server-health.is-offline { color: var(--signal); opacity: 1; text-transform: uppercase; }
+.swiss-server-health { display: flex; min-width: 0; align-items: center; gap: 8px; font-size: 11px; line-height: 16px; opacity: 0.8; }
+.swiss-server-health.is-offline { color: var(--signal); opacity: 1; }
 .swiss-health-dot { width: 8px; height: 8px; background: currentColor; }
 .swiss-health-dot.is-offline { background: var(--signal); }
 .swiss-health-dot.is-unknown { background: transparent; border: 1px solid currentColor; }
@@ -607,7 +610,7 @@
 .c-swiss .swiss-toast-close:focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
 /* Server ping cell: click to re-ping; the best server is the orange chip */
 .c-swiss .swiss-server-ping { display: flex; justify-content: flex-end; text-align: right; font-variant-numeric: tabular-nums; }
-.c-swiss .swiss-server-ping > span { padding: 0 4px; }
+.c-swiss .swiss-server-ping > span { padding: 0 4px; white-space: nowrap; }
 .c-swiss .swiss-server-ping.is-best > span { background: var(--signal); color: var(--on-signal); }
 .swiss-server-row:hover .swiss-server-ping:not(.is-best) > span { text-decoration: underline; text-decoration-color: var(--signal); text-underline-offset: 3px; }
 .c-swiss .swiss-server-ping:disabled { cursor: default; }

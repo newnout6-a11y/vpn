@@ -7,6 +7,7 @@
 //! view is a pure projection (`project`) of the latest facts, so equal facts never re-render.
 //! Nothing here needs elevation: privileged answers (`Permission`) come from the tunnel as they are.
 mod actions;
+mod exit_check;
 #[cfg(test)]
 mod exit_tests;
 mod feeds;
@@ -15,6 +16,8 @@ mod flows;
 pub(crate) mod pace;
 mod project;
 mod proxies;
+#[cfg(test)]
+mod steps_tests;
 #[cfg(test)]
 mod tests;
 mod traits;
@@ -30,7 +33,7 @@ use tokio_util::sync::CancellationToken;
 use vpnte_automation::autopick::PickStatus;
 use vpnte_base::Msg;
 use vpnte_base::i18n::Lang;
-use vpnte_base::types::{KillSwitchLevel, Verdict};
+use vpnte_base::types::{KillSwitchLevel, Verdict, now_ms};
 use vpnte_core::ops::OpId;
 use vpnte_core::settings::RoutingMode;
 use vpnte_forensics::traffic::TrafficStats;
@@ -43,6 +46,7 @@ use vpnte_ui::dashboard::{DashboardApi, DashboardView, SameExit};
 use vpnte_ui::panels::{PanelsApi, ProxiesView, ServersView};
 use vpnte_ui::tray::{TrayApi, TrayState};
 use vpnte_view::labels::FirewallStatus;
+use vpnte_view::swiss::{SwissInput, SwissState, derive_swiss_cause};
 use vpnte_view::traffic::TrafficSample;
 
 use crate::services::{Backend, TunnelOps};
@@ -97,6 +101,10 @@ struct Watches {
     kill_switch: watch::Receiver<KillSwitchView>,
     /// Another program holds the system proxy our proxy-mode session set (ks-b).
     proxy_taken: watch::Receiver<bool>,
+    /// The system-proxy step of the last Proxy-mode connect (p-connect-live).
+    proxy_step: watch::Receiver<Option<crate::svc_tunnel::ProxyStep>>,
+    /// The exit monitor's latest read (p-fix-connectlive): every read re-projects the page.
+    exit_read: watch::Receiver<Option<crate::svc_tunnel::ExitRead>>,
 }
 
 /// App-side facts the backend does not publish itself.
@@ -128,6 +136,8 @@ struct Local {
     cancel_warnings: Vec<Msg>,
     /// Clock anchor of the snapshot's lane operation, taken when it was first seen.
     op_clock: Option<(OpId, Clock)>,
+    /// The big word last published (p-fix-connectlive: every change is logged with its cause).
+    word: Option<SwissState>,
 }
 
 impl Local {
@@ -156,6 +166,8 @@ struct Prefs {
     minimize_to_tray: bool,
     lang: Lang,
     kill_switch: KillSwitchLevel,
+    /// The exit monitor's read interval (its pass outlives an unanswered read by two of them).
+    exit_every: std::time::Duration,
 }
 
 impl Hub {
@@ -169,6 +181,8 @@ impl Hub {
                 traffic: tunnel.traffic(),
                 kill_switch: tunnel.kill_switch_view(),
                 proxy_taken: tunnel.proxy_taken(),
+                proxy_step: crate::svc_tunnel::proxy_steps(),
+                exit_read: crate::svc_tunnel::exit_reads(),
             }),
             Err(err) => {
                 tracing::error!(%err, "start page built without a tunnel");
@@ -209,6 +223,7 @@ impl Hub {
             minimize_to_tray: s.minimize_to_tray,
             lang: s.locale.unwrap_or_else(vpnte_ui::lang::os_lang),
             kill_switch: s.kill_switch,
+            exit_every: std::time::Duration::from_millis(u64::from(s.check_interval_ms)),
         })
     }
 
@@ -235,8 +250,11 @@ impl Hub {
                     (self.pick.as_ref()).and_then(|p| project::pick_line(&p.borrow(), exposure));
                 let conn = project::conn_view(&snap, &status, &local.conn, &clock);
                 let evidence = w.evidence.borrow();
+                let grace = exit_check::grace(prefs.exit_every);
+                let held = exit_check::held(&evidence, now_ms(), grace);
                 let (exit, exit_country) =
-                    project::exit_ip(&snap, &evidence, local.geo, prefs.lang);
+                    project::exit_ip(&snap, &evidence, local.geo, prefs.lang, held);
+                let check = exit_check::check(&evidence, *w.exit_read.borrow());
                 let kill_switch = w.kill_switch.borrow();
                 let other_vpn =
                     project::other_vpn(local.foreign.as_ref(), kill_switch.foreign_vpn.is_some());
@@ -255,6 +273,7 @@ impl Hub {
                     conn,
                     exit,
                     exit_country,
+                    exit_check: Some(check),
                     firewall: local.firewall,
                     leak,
                     soft_mode: prefs.soft_mode,
@@ -266,6 +285,7 @@ impl Hub {
                     proving_exit: project::proving_exit(&snap, &status),
                     proof_waits_until: project::proof_waits_until(&snap, &status),
                     same_exit,
+                    steps: project::steps_view(&snap, &status, local.geo, *w.proxy_step.borrow()),
                 }
             }
             None => DashboardView {
@@ -276,6 +296,7 @@ impl Hub {
                 ..DashboardView::default()
             },
         };
+        log_word(&mut local.word, &view);
         drop(local);
         set(&self.dash, view);
     }
@@ -364,6 +385,15 @@ impl LeakFact {
     /// What the start page says: `explained` by [`project::ipv4_explained`] (lab L12-4).
     fn shown(self, explained: bool) -> Verdict {
         if explained { self.explained } else { self.raw }
+    }
+}
+
+/// Logs one INFO line when the start page's big word changes, with the rule that decided it
+/// (p-fix-connectlive, the owner's VERIFY report): never an address.
+fn log_word(last: &mut Option<SwissState>, view: &DashboardView) {
+    let (word, cause) = derive_swiss_cause(&SwissInput::new(&view.conn, &view.exit));
+    if last.replace(word) != Some(word) {
+        tracing::info!(?word, cause, "start page word");
     }
 }
 

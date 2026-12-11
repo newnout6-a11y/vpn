@@ -79,16 +79,59 @@
       "time": "Time",
       "server": "Server · profile",
       "noResult": "No results yet: run a test.",
-      "uploadMissing": "Upload not measured: the upload server did not answer.",
+      "uploadMissing": "The upload could not be measured.",
+      "estimate": "A short estimate: the test's data limit ran out before the rate settled.",
       "plainHttp": "The download was measured over plain HTTP: the HTTPS test servers did not answer.",
       "egressDirect": "The test reached the internet from your real address, bypassing the tunnel, so these figures do not describe the VPN.",
       "egressNotChecked": "The exit IP was not checked during the test: it is unknown whether the measurement went through the tunnel.",
       "egressSeen": "(test IP: {{ip}})",
-      "markChanged": "IP ≠",
-      "markDirect": "No VPN",
-      "markNotChecked": "IP ?",
+      "markChanged": "other IP",
+      "markDirect": "bypassed VPN",
+      "markNotChecked": "IP not checked",
       "months": "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec",
-      "dateTime": "{{month}} {{day}}, {{time}}"
+      "dateTime": "{{month}} {{day}}, {{time}}",
+      "about": "Latency, download and upload. The result is the steady rate once the streams are up to speed; latency is the median of repeated requests on an open connection.",
+      "path": {
+        "tunnel": "through the tunnel",
+        "proxy": "through the app's proxy",
+        "direct": "direct, without the VPN",
+        "otherVpn": "through another VPN"
+      },
+      "pathShort": {
+        "tunnel": "tunnel",
+        "proxy": "proxy",
+        "direct": "direct",
+        "otherVpn": "other VPN"
+      },
+      "pathColumn": "Path",
+      "next": {
+        "tunnel": "The test will go through the tunnel, server {{profile}}.",
+        "tunnelAnon": "The test will go through the tunnel.",
+        "proxy": "The test will go through the app's proxy, server {{profile}}.",
+        "proxyAnon": "The test will go through the app's proxy.",
+        "direct": "The VPN is not connected: the test will measure your line directly.",
+        "otherVpn": "The VPN is not connected and traffic goes through another VPN: the test will measure that VPN."
+      },
+      "live": {
+        "connecting": "Connecting to {{server}}…",
+        "latency": "Latency to {{server}}: {{ms}} ms, jitter {{jitter}} ms · samples: {{n}}",
+        "latencyFirst": "Latency to {{server}}: {{ms}} ms · samples: {{n}}",
+        "slot": "Next connection to the server in {{seconds}} s",
+        "download": "Download from {{server}} · {{mbps}} Mbit/s · streams: {{streams}} · {{data}} · {{seconds}} s",
+        "upload": "Upload to {{server}} · {{mbps}} Mbit/s · streams: {{streams}} · {{data}} · {{seconds}} s"
+      },
+      "method": {
+        "jitter": "latency jitter {{ms}} ms",
+        "streams": "streams: {{down}} down, {{up}} up",
+        "streamsDown": "download streams: {{down}}",
+        "connections": "connections: {{n}}",
+        "estimateDown": "download is a short estimate",
+        "estimateUp": "upload is a short estimate",
+        "estimateBoth": "download and upload are short estimates",
+        "data": "{{data}} used"
+      },
+      "jitter": "± {{ms}} ms",
+      "markPlainHttp": "over HTTP"
     },
     "tools": {
       "demo": {
@@ -119,7 +162,8 @@
           "directOnly": "Your provider does not block the site (the network works). If the site still fails or says «Not supported in your country», it refuses access by IP itself; turn the VPN on.",
           "directFailed": "The direct path fails, but the VPN path is not measured yet. Turn the VPN on and check again."
         },
-        "historyError": "The history file is damaged and was not read."
+        "historyError": "The history file is damaged and was not read.",
+        "hold": "The VPN is reconnecting: you can run the test once it is connected."
       }
     }
   }

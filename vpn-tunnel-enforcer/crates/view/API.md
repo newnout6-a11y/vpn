@@ -77,6 +77,8 @@ impl SwissInput { pub fn new(conn: &ConnView, exit: &ExitIp) -> Self }
 pub enum SwissState { Cancel, Switch, Linking, Closing, Restart, Leak, Alert, Blocked, Degraded,
     Verify, Secure, Exposed }
 pub fn derive_swiss_state(i: &SwissInput) -> SwissState;
+pub fn derive_swiss_cause(i: &SwissInput) -> (SwissState, &'static str); // + the deciding rule, for
+    // the app's one INFO line per change of the big word (never an address)
 impl SwissState {
     pub fn word(self) -> Msg;         // big word
     pub fn is_alert(self) -> bool;    // .is-alert (Leak, Alert, Blocked, Degraded)
@@ -90,6 +92,25 @@ pub fn fit_word(probe_px: f64, box_px: f64, window_h: f64, current: Option<f64>)
 pub const RULER_CELLS: u8 = 10;
 pub struct Ruler { pub lit: u8, pub indeterminate: bool }            // Default = empty
 pub fn ruler(op: Option<&OpWindow>, busy: bool, now: Instant) -> Ruler;
+```
+
+### `swiss::steps` — the operation's steps on the start page (p-connect-live)
+```rust
+pub struct StepsView { pub op: OpView, pub steps: Vec<StepView>, pub end: Option<EndView> }
+pub enum OpView { Connect, Switch, Recovery }
+pub struct EndView { pub outcome: Outcome, pub ms: u64, pub reason: Option<Msg> }
+pub enum Outcome { Ok, Failed, Cancelled }
+pub struct StepView { pub kind: StepKind, pub state: StepState, pub started_at: UnixMs,
+    pub ms: Option<u64>, pub until: Option<UnixMs>, pub note: Option<StepNote>,
+    pub reason: Option<Msg>, pub country: Option<String> /* ISO2 of the proven exit */ }
+pub enum StepKind { Address, Xray, HandshakeSlot, Routing, SingBox, Tun, Inbound, Proof, Candidate,
+    HandOver, Restore, Backoff, TunGone, SystemProxy, Other }   // label(self) -> Msg (view.steps.*)
+pub enum StepState { Running, Waiting, Done, Failed, Stopped }  // is_open(self)
+pub enum StepNote { Ahead, LookedUp, SlotA, SlotB, Echo, Traffic } // text(self) -> Msg (view.steps.note.*)
+pub fn duration(ms: u64) -> Msg;     // «340 мс» < 1 s, «2,1 с» < 10 s (separator in the template), «14 с»
+pub fn step_time(step: &StepView, now: UnixMs) -> Option<Msg>;  // own time / so far / «через N с» / none
+pub fn headline(view: &StepsView) -> Option<Msg>;  // ended: «Подключено за» (+ duration), «Не подключено», «Отменено»…
+pub fn failure(view: &StepsView) -> Option<&Msg>;  // the failed step's reason, else the operation's
 ```
 
 ## `MascotPhase` (root; also `mascot::MascotPhase`)
@@ -148,17 +169,24 @@ pub fn leak_fact(summary: Verdict, checking: bool) -> FactValue;       // NotChe
 pub fn proxy_leak_fact(summary: Verdict, checking: bool, exit_leak: bool) -> FactValue; // Proxy session (p-follow3):
                                  // Fail -> «Вне прокси» + hint; «Найдены» only when the exit is the real address
 pub struct SubLine { pub text: Msg, pub dash: bool /*«— » prefix*/, pub alert: bool,
-    pub flag: Option<String> /*country for the flag coin*/ }
+    pub flag: Option<String> /*country for the flag coin*/,
+    pub extra: Option<Msg> /*after « · »: «ответ ipify за 420 мс»*/ }
 pub struct ExitLine { pub ip: Option<IpAddr> /*None -> dim «—»*/, pub dim: bool,
     pub unmeasured: bool /*settled off, no address yet: «ещё не определён»*/, pub sub: SubLine }
-pub fn exit_line(conn: &ConnView, exit: &ExitIp) -> ExitLine;
+// p-fix-connectlive (the owner's VERIFY report): the exit monitor's reads in numbers.
+pub struct ExitCheck { pub answered: Option<(String /*reader «ipify»*/, u64 /*ms*/)>,
+    pub passed_at: Option<UnixMs> /*last read that showed the exit*/, pub failed: bool /*latest: no answer*/ }
+impl ExitCheck { pub fn answer(&self) -> Option<Msg>; pub fn checked_ago(&self, now: UnixMs) -> Option<Msg>;
+    pub fn no_answer(&self, now: UnixMs) -> Option<Msg>; }   // view.exit.{answer.ms|seconds, checked.s|m|h, noAnswer.s|m|h}
+pub fn exit_line(conn: &ConnView, exit: &ExitIp, check: Option<&ExitCheck>, now: UnixMs) -> ExitLine;
+    // connected: Ok -> place + `extra` answer, or «проверено 40 с назад» while held (a failed read);
+    // NotChecked after a pass -> «— нет ответа 3 мин»; ages at `now` (the UI ticks while `failed`)
 pub enum RealLook { Hidden /*struck*/, Exposed /*«открыт всем»*/, Neutral /*dim: busy or faulted*/ }
 pub struct RealLine { pub ip: Option<IpAddr>, pub look: RealLook }
 impl RealLine { pub fn struck(&self) -> bool /*.is-hidden*/; pub fn sub(&self) -> Option<SubLine>;
     pub fn unmeasured(&self) -> bool /*Exposed without an address*/ }
 pub fn real_line(conn: &ConnView, exit: &ExitIp, home: Option<IpAddr>) -> RealLine;
 pub fn node_meta(protocol: Option<&str>, ping: Option<u32>, health: ServerHealth) -> Msg;
-pub fn health_label(health: ServerHealth, minutes_ago: Option<u64>) -> Msg;
 pub struct KillSwitchBanner { pub title: Msg, pub body: Msg }
 pub fn kill_switch_banner(conn: &ConnView, fw: &FirewallStatus) -> Option<KillSwitchBanner>;
     // Verified / Unknown only, settled, no TUN running (ProxyHold / NeedsAdmin install no filters)
@@ -275,7 +303,7 @@ let caption = labels::status_label(&conn);
 let uptime = conn.uptime_since().map(|t| fmt::format_uptime(fmt::elapsed(t, now_ms())));
 let ruler = swiss::ruler(conn.operation.as_ref(), busy, Instant::now());
 let power = labels::power_button(&conn);
-let exit_line = labels::exit_line(&conn, &exit);
+let exit_line = labels::exit_line(&conn, &exit, check.as_ref(), now_ms());
 let real = labels::real_line(&conn, &exit, home.observe(&conn, &exit));
 let banner = labels::kill_switch_banner(&conn, &firewall);
 let ks_fact = labels::kill_switch_fact(&firewall.in_mode(soft));   // soft = routing setting is Soft
@@ -287,7 +315,8 @@ mascot_bus.send(MascotEvent::Phase(swiss::swiss_phase(state, busy)));
 mascot_bus.send(MascotEvent::SpeedBand(traffic::speed_band(sample.down_bps())));
 ```
 Servers panel: `ping_of(local, row.ping, row.health_latency)` per row, `best_index(rows)`,
-`node_meta(protocol, ping, health)`, `health_label(health, fmt::minutes_ago(checked_at, now_ms()))`.
+`node_meta(protocol, ping, health)`; the row's status and age texts are `vpnte_ui`'s panel rules
+(p-speed-live) over `fmt::minutes_ago(checked_at, now_ms())`.
 
 Mascot host (one task owns the brain and the RNG; seed the RNG in tests):
 ```rust

@@ -407,3 +407,41 @@ fn the_mascot_reacts_to_what_the_leak_fact_says() {
         Some(MascotEvent::LeakFail)
     );
 }
+
+/// p-speed-live's leftover (p-fix-connectlive): the slab's node line says a silent or unchecked
+/// server in sentence case, «VLESS · не отвечает» / «VLESS · не проверялся»: only the
+/// protocol's own name is capitals, and no rule of the slab's sub-line transforms the text.
+#[test]
+fn the_node_line_says_its_state_in_sentence_case() {
+    let cats = crate::test_locales::catalogs(vpnte_view::LOCALES);
+    let quiet = |health| ServersView {
+        rows: vec![ServerRowView {
+            health_latency: None,
+            ..row("q", None, health)
+        }],
+        active_id: Some("q".into()),
+        ..ServersView::default()
+    };
+    let text = |health| {
+        let node = node_line(&quiet(health), &LocalPings::default()).expect("active");
+        cats.clone().map(|cat| {
+            let mut text = cat[node.meta.key.as_ref()].clone();
+            for (name, value) in &node.meta.args {
+                text = text.replace(&format!("{{{{{name}}}}}"), value);
+            }
+            text
+        })
+    };
+    assert_eq!(
+        text(ServerHealth::Offline),
+        ["VLESS · не отвечает", "VLESS · not answering"]
+    );
+    assert_eq!(text(ServerHealth::Unknown)[0], "VLESS · не проверялся");
+    const SWISS: &str = include_str!("../../../assets/css/swiss.css");
+    let sub = SWISS
+        .split('}')
+        .filter(|rule| rule.contains(".swiss-sub") || rule.contains(".swiss-identity"));
+    for rule in sub {
+        assert!(!rule.contains("uppercase"), "{rule}");
+    }
+}

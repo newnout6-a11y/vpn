@@ -10,7 +10,7 @@ use vpnte_base::Msg;
 use vpnte_base::types::{Engine, KillSwitchLevel, ProxyKind, UnixMs};
 use vpnte_probes::leak::SelfTestResult;
 use vpnte_tunnel::api::{
-    CaptureKind, ExitInfo, FailoverCause, ModeKind, ProxyEndpoint, SessionEndpoints, Slot,
+    CaptureKind, ExitInfo, FailoverCause, ModeKind, OpSteps, ProxyEndpoint, SessionEndpoints, Slot,
     StartReceipt, StopReceipt, SwitchFailure, SwitchOutcome, SwitchPhase, SwitchReceipt, TunStatus,
     TunStatusKind, TunWarning, TunnelEvent,
 };
@@ -18,8 +18,13 @@ use vpnte_winnet::wfp::{KillSwitchState, ProtectionStatus};
 
 /// `TunStatus` with the session endpoints (Clash secret, loopback proxy credentials): they go to
 /// the controlling client only, which needs them for statistics and probes.
+///
+/// The one wire struct that tolerates fields it does not know (p-connect-live): only the app
+/// reads it, so a newer service's status never breaks this app. Apps before it refuse them: the
+/// service sends a field newer than the negotiated protocol only to a client that asked
+/// ([`StatusWire::speak`], [`StatusWire::without_steps`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct StatusWire {
     pub running: bool,
     pub mode: Option<ModeKind>,
@@ -59,6 +64,10 @@ pub struct StatusWire {
     /// to the session's own user only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proven_exit: Option<std::net::IpAddr>,
+    /// The last operation's steps (p-connect-live, `TunStatus::steps`), to a client that asked
+    /// for them (`Request::Steps`; the protocol stays 5, and an app before it refuses the field).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<OpSteps>,
 }
 
 /// The first protocol whose service reports its Smart RU lists ([`StatusWire::rule_sets`]).
@@ -78,6 +87,12 @@ impl StatusWire {
             self.listed_only = None;
             self.proven_exit = None;
         }
+        self
+    }
+
+    /// The status for a client that did not ask for the steps (`Request::Steps`).
+    pub fn without_steps(mut self) -> Self {
+        self.steps = None;
         self
     }
 }
@@ -182,6 +197,7 @@ impl From<&TunStatus> for StatusWire {
             rule_sets: None,
             listed_only: s.listed_only,
             proven_exit: s.proven_exit,
+            steps: s.steps.clone(),
         }
     }
 }
@@ -807,5 +823,96 @@ mod tests {
             (back.listed_only, back.proven_exit),
             (status.listed_only, status.proven_exit)
         );
+    }
+
+    fn stepped() -> TunStatus {
+        use vpnte_tunnel::api::{OpEnd, OpKind, OpOutcome, OpSteps, Step, StepKind, StepState};
+        let step = Step {
+            kind: StepKind::Proof,
+            state: StepState::Failed,
+            started_at: 1_700_000_000_100,
+            ms: Some(15_000),
+            until: None,
+            note: None,
+            reason: Some(Msg::new("tunnel.runtime.exitSilent")),
+        };
+        let end = OpEnd {
+            outcome: OpOutcome::Failed,
+            ms: 15_400,
+            reason: None,
+        };
+        TunStatus {
+            steps: Some(OpSteps {
+                kind: OpKind::Connect,
+                seq: 7,
+                started_at: 1_700_000_000_000,
+                steps: vec![step],
+                end: Some(end),
+            }),
+            ..TunStatus::default()
+        }
+    }
+
+    /// p-connect-live: a status with steps crosses the wire and back to the runtime's type
+    /// unchanged; an older service's status (no field) reads as "no steps"; a client that did
+    /// not ask gets the status without the key, which an older app's refusing struct reads.
+    #[test]
+    fn the_steps_round_trip_and_old_statuses_read_both_ways() {
+        let status = stepped();
+        let wire = StatusWire::from(&status);
+        let json = serde_json::to_string(&wire).expect("json");
+        assert!(json.contains(r#""steps""#), "{json}");
+        let back: StatusWire = serde_json::from_str(&json).expect("reads");
+        assert_eq!(back, wire);
+        assert_eq!(TunStatus::from(back).steps, status.steps);
+        let old: StatusWire =
+            serde_json::from_str(r#"{"running":true,"startedAt":1000}"#).expect("an old status");
+        assert_eq!(old.steps, None);
+        assert_eq!(TunStatus::from(old).steps, None);
+        let unasked = serde_json::to_string(&wire.without_steps()).expect("json");
+        assert!(!unasked.contains("steps"), "{unasked}");
+    }
+
+    /// A newer service's status and steps never break this app: unknown fields and unknown
+    /// kinds read as what this build knows.
+    #[test]
+    fn a_newer_services_status_still_reads() {
+        use vpnte_tunnel::api::{StepKind, StepNote};
+        let json = r#"{"running":false,"fromTheFuture":1,"steps":{"kind":"connect","seq":1,
+            "startedAt":5,"newField":true,"steps":[{"kind":"teleport","state":"done",
+            "startedAt":5,"ms":3,"note":"quantum","extra":[1]}]}}"#;
+        let wire: StatusWire = serde_json::from_str(json).expect("reads");
+        let steps = wire.steps.expect("steps");
+        assert_eq!(steps.steps[0].kind, StepKind::Other);
+        assert_eq!(steps.steps[0].note, Some(StepNote::Other));
+    }
+
+    /// connectlive-a5/b2: a newer service's step state and outcome this build does not know
+    /// still decode (to the neutral fallback), so the status push never drops this app's link.
+    #[test]
+    fn a_newer_services_state_and_outcome_still_read() {
+        use vpnte_tunnel::api::{OpOutcome, StepState};
+        let json = r#"{"running":false,"steps":{"kind":"switch","seq":2,"startedAt":5,
+            "steps":[{"kind":"proof","state":"skipped","startedAt":5}],
+            "end":{"outcome":"superseded","ms":9}}}"#;
+        let wire: StatusWire = serde_json::from_str(json).expect("reads");
+        let steps = wire.steps.expect("steps");
+        assert_eq!(steps.steps[0].state, StepState::Other);
+        assert_eq!(steps.end.map(|e| e.outcome), Some(OpOutcome::Other));
+    }
+
+    /// The opt-in is a request of its own: `{"type":"steps"}` (an older service's decoder
+    /// refuses the type, still reads the id and answers `badRequest`).
+    #[test]
+    fn the_steps_request_reads() {
+        let frame = crate::proto::ClientFrame {
+            id: 5,
+            request: crate::proto::Request::Steps,
+        };
+        let json = serde_json::to_string(&frame).expect("json");
+        assert_eq!(json, r#"{"id":5,"request":{"type":"steps"}}"#);
+        let back: crate::proto::ClientFrame = serde_json::from_str(&json).expect("reads");
+        assert_eq!(back, frame);
+        assert_eq!(crate::proto::frame::request_id(json.as_bytes()), Some(5));
     }
 }

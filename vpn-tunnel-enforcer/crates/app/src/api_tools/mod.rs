@@ -31,6 +31,7 @@ use vpnte_probes::availability::UrlChecks;
 use vpnte_probes::public_ip::IpReader;
 use vpnte_probes::speedtest::SpeedTests;
 use vpnte_tunnel::api::{CaptureKind, TunStatus};
+use vpnte_tunnel::lifecycle::{ForeignVpn, SystemForeignVpn};
 use vpnte_ui::availability::{AvailabilityApi, AvailabilityState, RoutingReport, UrlCheck};
 use vpnte_ui::speedtest::{SpeedProgress, SpeedResult, SpeedTestApi, SpeedTestState};
 
@@ -40,7 +41,8 @@ use crate::services::Backend;
 /// `Rc<dyn SpeedTestApi>`. Call it inside the tokio runtime after `backend.tunnel` was set (the
 /// projection task starts here and stops with `backend.shutdown`).
 pub fn contexts(backend: &Arc<Backend>) -> Vec<Box<dyn Any>> {
-    let shared = Shared::start(backend.clone());
+    let shared = Shared::start(backend.clone(), Arc::new(SystemForeignVpn));
+    project::watch_foreign(&shared);
     vec![
         Box::new(Rc::new(Availability(shared.clone())) as Rc<dyn AvailabilityApi>),
         Box::new(Rc::new(SpeedTest(shared)) as Rc<dyn SpeedTestApi>),
@@ -59,18 +61,24 @@ pub(crate) struct Shared {
     pub reader: Arc<IpReader>,
     pub availability: watch::Sender<AvailabilityState>,
     pub speed: watch::Sender<SpeedTestState>,
+    /// Another VPN's tunnel on this PC (the adapter table; a fake in tests).
+    pub foreign: Arc<dyn ForeignVpn>,
+    /// That tunnel carries the default route, as last scanned: a direct run measures it (b6).
+    pub other_vpn: watch::Sender<bool>,
 }
 
 impl Shared {
     /// Opens the histories, starts the projection task and publishes the first snapshots (in
     /// this order: the task subscribes before the first projection).
-    pub fn start(backend: Arc<Backend>) -> Arc<Self> {
+    pub fn start(backend: Arc<Backend>, foreign: Arc<dyn ForeignVpn>) -> Arc<Self> {
         let shared = Arc::new(Self {
             url_checks: Arc::new(Store::open(&backend.dirs.root)),
             speed_tests: Arc::new(Store::open(&backend.dirs.root)),
             reader: Arc::new(IpReader::new()),
             availability: watch::Sender::new(AvailabilityState::default()),
             speed: watch::Sender::new(SpeedTestState::default()),
+            foreign,
+            other_vpn: watch::Sender::new(false),
             backend,
         });
         project::spawn(&shared);
@@ -85,13 +93,29 @@ impl Shared {
         ))
     }
 
+    /// Scans whether another VPN carries the default route now (an adapter-table walk, off the
+    /// runtime) and re-projects the pages when that changed.
+    pub async fn refresh_foreign(&self) {
+        let foreign = self.foreign.clone();
+        let seen = tokio::task::spawn_blocking(move || foreign.full_tunnel().is_some())
+            .await
+            .unwrap_or(false);
+        if self
+            .other_vpn
+            .send_if_modified(|was| std::mem::replace(was, seen) != seen)
+        {
+            self.publish();
+        }
+    }
+
     /// Re-projects both snapshots and sends the ones that changed.
     pub fn publish(&self) {
         let running = self.session().is_ok_and(|s| s.running());
         let availability = project::availability_state(running, &self.url_checks);
         self.availability
             .send_if_modified(|now| project::replace(now, availability));
-        let speed = project::speed_state(running, &self.speed_tests);
+        let (path, profile, hold) = speed::next_path(self);
+        let speed = project::speed_state(path, profile, hold, &self.speed_tests);
         self.speed
             .send_if_modified(|now| project::replace(now, speed));
     }
