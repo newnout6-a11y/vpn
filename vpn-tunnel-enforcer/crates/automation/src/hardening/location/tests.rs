@@ -217,6 +217,7 @@ fn old_policy_records_are_still_rolled_back() {
         target: policy(name),
         baseline: Val::Absent,
         applied: Val::Dword(1),
+        previous_owned: None,
         created: false,
     });
     assert_eq!(s.journal.adopt_legacy(records.to_vec()).unwrap(), 2);
@@ -252,6 +253,7 @@ fn unelevated_old_policies_wait_without_blocking_the_consent() {
         target: policy(name),
         baseline: Val::Absent,
         applied: Val::Dword(1),
+        previous_owned: None,
         created: false,
     });
     assert_eq!(s.journal.adopt_legacy(records.to_vec()).unwrap(), 2);

@@ -163,6 +163,7 @@ fn housekeeping_at_open_keeps_the_writer() {
         },
         baseline: Val::Absent,
         applied: Val::Dword(1),
+        previous_owned: None,
         created: false,
     };
     Store::<TweakDoc>::open(dir.path())

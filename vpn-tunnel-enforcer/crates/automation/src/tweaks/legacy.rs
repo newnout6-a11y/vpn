@@ -296,6 +296,7 @@ fn record(feature: Feature, target: Target, baseline: Val, applied: Val, created
         target,
         baseline,
         applied,
+        previous_owned: None,
         created,
     }
 }

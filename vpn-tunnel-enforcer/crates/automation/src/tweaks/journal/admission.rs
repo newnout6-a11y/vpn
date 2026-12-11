@@ -85,3 +85,14 @@ fn safe_path(path: &Path, names: &[&str]) -> bool {
         .is_some_and(|n| names.iter().any(|want| n.eq_ignore_ascii_case(want)));
     disk && name_ok && path.is_absolute() && !path.components().any(|c| c == Component::ParentDir)
 }
+
+/// Extra rollback proof is restricted to the two session proxy features. It
+/// cannot grant authority over a registry policy, a file, or Git. A structurally
+/// valid value is still not proof: callers must also match the journal exactly.
+pub(super) fn session_value(r: &Record, value: &Val) -> bool {
+    match (r.feature, &r.target) {
+        (Feature::SoftEnv, Target::Env { .. }) => matches!(value, Val::Sz(_) | Val::ExpandSz(_)),
+        (Feature::SoftProxy, Target::SystemProxy) => sysproxy::decode(value).is_some(),
+        _ => false,
+    }
+}

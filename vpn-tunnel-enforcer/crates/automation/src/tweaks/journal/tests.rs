@@ -292,6 +292,7 @@ fn obligations_survive_a_restart() {
                 target: t,
                 baseline: base,
                 applied: v,
+                previous_owned: None,
                 created: false,
             })
             .collect(),
@@ -381,6 +382,7 @@ fn records_outside_the_allow_list_are_dropped() {
         },
         baseline: Val::Absent,
         applied: v,
+        previous_owned: None,
         created: false,
     };
     let location = r"SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors";
@@ -393,6 +395,7 @@ fn records_outside_the_allow_list_are_dropped() {
         },
         baseline: Val::Absent,
         applied: Val::Text(text.into()),
+        previous_owned: None,
         created: false,
     };
     let ours = "# >>> VPN Tunnel Enforcer (managed) >>>\nsystemProp.socksProxyHost=127.0.0.1\n# <<< VPN Tunnel Enforcer <<<\n";
@@ -418,6 +421,7 @@ fn records_outside_the_allow_list_are_dropped() {
             target: env(EnvVar::HttpProxy),
             baseline: Val::Dword(7),
             applied: sz("socks5h://127.0.0.1:1"),
+            previous_owned: None,
             created: false,
         },
         Record {
@@ -425,6 +429,7 @@ fn records_outside_the_allow_list_are_dropped() {
             target: env(EnvVar::NoProxy),
             baseline: Val::Absent,
             applied: sz("x"),
+            previous_owned: None,
             created: false,
         },
         good_block.clone(),

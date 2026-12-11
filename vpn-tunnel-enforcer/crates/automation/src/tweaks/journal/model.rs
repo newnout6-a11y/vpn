@@ -234,9 +234,25 @@ pub struct Record {
     pub target: Target,
     /// The value before our first change (kept across refreshes).
     pub baseline: Val,
-    /// The value we wrote last.
+    /// The value we wrote last, or the intended one during an apply.
     pub applied: Val,
+    /// Exact prior Soft proxy / environment value still in force when a refresh
+    /// started. Only considered on rollback; temporarily present in the intent
+    /// saved before the first OS write, never proof that a new endpoint is live.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "prior_proof"
+    )]
+    pub previous_owned: Option<Val>,
     /// Our first write created the container (registry key or file): remove it on rollback if empty.
     #[serde(default)]
     pub created: bool,
+}
+
+// A malformed optional field must not discard an otherwise recoverable row in
+// the lenient collection. Old documents omit it and remain valid.
+fn prior_proof<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Val>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).ok())
 }

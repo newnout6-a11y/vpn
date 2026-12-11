@@ -259,6 +259,7 @@ fn old_values_are_cleaned_on_the_next_apply() {
         target: target.clone(),
         baseline,
         applied: ours(),
+        previous_owned: None,
         created: false,
     };
     let legacy = vec![

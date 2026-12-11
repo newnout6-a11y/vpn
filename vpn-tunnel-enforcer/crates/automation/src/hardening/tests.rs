@@ -159,6 +159,7 @@ fn doctored_journal_records_are_dropped_at_load() {
         target,
         baseline,
         applied,
+        previous_owned: None,
         created: false,
     };
     let ifeo =

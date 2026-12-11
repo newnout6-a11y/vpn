@@ -477,7 +477,8 @@ pub enum Target {                                      // serde tag "t"
 impl Target { pub fn label(&self) -> String; }         // log-safe: file name only, never a value
 pub enum Val { Absent, Sz(String), ExpandSz(String), Dword(u32), Text(String) }  // serde tag "t", content "v"
     // Text: file / Git text, or the system proxy as canonical JSON (sysproxy::encode)
-pub struct Record { pub feature: Feature, pub target: Target, pub baseline: Val, pub applied: Val, pub created: bool }
+pub struct Record { pub feature: Feature, pub target: Target, pub baseline: Val, pub applied: Val,
+                    pub previous_owned: Option<Val>, pub created: bool }
 pub type RegAdmit = fn(RegHive, &str, &str, &Val) -> bool;      // load-time allow-list for Reg records
 pub fn no_registry(_: RegHive, _: &str, _: &str, _: &Val) -> bool;  // admits none
 pub struct TweakDoc { pub records: Vec<Record>, pub legacy_imported: bool,   // Document "tweaks.json" v1
@@ -577,6 +578,10 @@ legacy::{LegacySources { receipts_dir, gradle_props, studio_root } + current_use
 - Every original value is read before anything is written (unreadable → nothing written); a refresh
   keeps the first baselines; rollback restores a value only while it still holds ours (a later user
   change is kept: `kept_user_value`); failed records stay journalled for the next rollback.
+  When refreshing a previously applied system proxy or environment variable, the v1 intent
+  may also contain `previousOwned`: the exact still-owned value read before this apply.
+  It is temporary rollback evidence only, not a second live endpoint. A completed refresh
+  clears it. Older rows without this field still load, and unrelated targets ignore it.
 - `Soft::apply` points the per-user system proxy at `addr` (WinINet default connection: `addr` as
   an HTTP proxy for every protocol, so it must be the engine's mixed inbound; loopback and local
   names direct; setup script and auto-detection off), writes `HTTP(S)_PROXY` / `ALL_PROXY` = the

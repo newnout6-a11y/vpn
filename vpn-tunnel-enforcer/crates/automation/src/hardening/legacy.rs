@@ -248,6 +248,7 @@ fn adopt(
             target,
             baseline,
             applied: ours,
+            previous_owned: None,
             created,
         })),
         _ => Err(()),

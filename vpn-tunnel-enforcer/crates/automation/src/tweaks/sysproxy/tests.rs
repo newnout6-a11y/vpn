@@ -119,6 +119,7 @@ fn the_baseline_is_journalled_before_the_write_and_restored_exactly() {
             target: Target::SystemProxy,
             baseline: encode(&corporate()),
             applied: encode(&applied(&addr("127.0.0.1:10808"))),
+            previous_owned: None,
             created: false,
         }]
     );
@@ -143,6 +144,7 @@ fn foreign_records_are_not_admitted() {
         target: Target::SystemProxy,
         baseline: encode(&corporate()),
         applied: encode(&applied(&addr("127.0.0.1:1"))),
+        previous_owned: None,
         created: false,
     };
     let wrong_feature = Record {

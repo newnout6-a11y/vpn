@@ -25,6 +25,8 @@ mod model;
 #[cfg(test)]
 mod multi;
 #[cfg(test)]
+mod refresh;
+#[cfg(test)]
 mod tests;
 mod writer;
 
@@ -254,12 +256,24 @@ impl Journal {
         let mut records = before.clone();
         for ((feature, target, value), cur) in plan.iter().zip(&current) {
             match find(&mut records, *feature, target) {
-                Some(r) => r.applied = value.clone(),
+                Some(r) => {
+                    // After an interrupted refresh the OS may still hold the previous
+                    // value, or the new one. Carry only the one we actually read and
+                    // could already restore; do not adopt a third party's setting.
+                    let owned = cur != value
+                        && cur != &r.baseline
+                        && admitted(r, self.admit_reg)
+                        && admission::session_value(r, cur)
+                        && (cur == &r.applied || r.previous_owned.as_ref() == Some(cur));
+                    r.previous_owned = owned.then(|| cur.clone());
+                    r.applied = value.clone();
+                }
                 None => records.push(Record {
                     feature: *feature,
                     target: target.clone(),
                     baseline: target.fresh_baseline(cur.clone()),
                     applied: value.clone(),
+                    previous_owned: None,
                     created: false,
                 }),
             }
@@ -292,10 +306,11 @@ impl Journal {
             for ((feature, target, _), made) in plan.iter().zip(&created) {
                 if let Some(r) = find(&mut records, *feature, target) {
                     r.created |= *made;
+                    r.previous_owned = None;
                 }
             }
             if let Err(e) = self.save(records) {
-                tracing::warn!(error = %e, "tweak journal: created-container flags not saved");
+                tracing::warn!(error = %e, "tweak journal: final applied state not saved");
             }
             if !touched.is_empty() {
                 backend.changed(&touched);
@@ -330,6 +345,7 @@ impl Journal {
                         match find(&mut kept, *feature, target) {
                             Some(r) => {
                                 r.applied = value.clone();
+                                r.previous_owned = new.previous_owned;
                                 r.created |= created_now;
                             }
                             None => kept.push(Record {
@@ -499,7 +515,9 @@ fn restore(backend: &dyn Backend, r: &Record) -> Result<Restored, TweakError> {
         .map_err(|e| TweakError::Unreadable(r.target.label(), e))?;
     let outcome = if current == r.baseline {
         Restored::Already
-    } else if current == r.applied {
+    } else if current == r.applied
+        || (r.previous_owned.as_ref() == Some(&current) && admission::session_value(r, &current))
+    {
         write_verified(backend, &r.target, &r.baseline).1?;
         Restored::Written
     } else {
