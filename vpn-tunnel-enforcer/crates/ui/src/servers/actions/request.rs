@@ -76,7 +76,7 @@ impl Actions {
     /// Saves the dialog's header draft (`clear`: removes every header instead); the dialog stays
     /// open with the names now set, or shows the field error.
     pub fn save_headers(&self, clear: bool) {
-        let (api, mut request) = (self.api.clone(), self.store.request);
+        let (api, store, mut request) = (self.api.clone(), self.store, self.store.request);
         let Some((id, lines)) = request.peek().as_ref().filter(|f| !f.busy).map(|f| {
             let lines = if clear {
                 String::new()
@@ -87,13 +87,20 @@ impl Actions {
         }) else {
             return;
         };
+        if store.busy.peek().get(&id).is_some_and(|b| b.headers) {
+            return;
+        }
+        store.group_busy(&id, |b| b.headers = true);
         if let Some(f) = request.write().as_mut() {
             f.busy = true;
             f.error = None;
         }
         self.spawn(async move {
             let result = api.set_request_headers(&id, lines).await;
-            if let Some(f) = request.write().as_mut().filter(|f| f.group == id) {
+            store.group_busy(&id, |b| b.headers = false);
+            // The same group may have been reopened since submission. Only
+            // the form that submitted this write can still have busy set.
+            if let Some(f) = request.write().as_mut().filter(|f| f.group == id && f.busy) {
                 f.busy = false;
                 match result {
                     Ok(_) => f.headers.clear(),

@@ -25,7 +25,13 @@ pub(crate) fn RequestDialog() -> Element {
                 close_label: t!("common.close") }
         };
     };
-    let switching = store.busy.read().get(&group.id).is_some_and(|b| b.policy);
+    let busy = store
+        .busy
+        .read()
+        .get(&group.id)
+        .copied()
+        .unwrap_or_default();
+    let switching = busy.policy;
     let names = if group.header_names.is_empty() {
         t!("ui.servers.request.headersNone")
     } else {
@@ -41,11 +47,11 @@ pub(crate) fn RequestDialog() -> Element {
     let footer = rsx! {
         Button {
             kind: ButtonKind::Ghost,
-            disabled: form.busy || group.header_names.is_empty(),
+            disabled: busy.headers || group.header_names.is_empty(),
             onclick: move |_| a_clear.save_headers(true),
             {t!("ui.servers.request.clear")}
         }
-        Button { busy: form.busy, disabled: blank, onclick: move |_| a_save.save_headers(false),
+        Button { busy: form.busy, disabled: busy.headers || blank, onclick: move |_| a_save.save_headers(false),
             {t!("ui.servers.request.save")}
         }
     };

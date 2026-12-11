@@ -271,3 +271,66 @@ async fn stopping_bulk_ping_keeps_an_independent_ping_and_restores_the_prior_mea
         )
     });
 }
+
+#[tokio::test(start_paused = true)]
+async fn late_header_save_does_not_clear_a_reopened_draft_for_the_same_group() {
+    let api = fake();
+    let (mut dom, actions) = mount_page(&api);
+    let initial = hold(&api.headers);
+    let fresh = hold(&api.headers);
+    let mut request = actions.store.request;
+    dom.in_runtime(|| {
+        actions.open_request("g", "G");
+        request.write().as_mut().unwrap().headers = "X-Panel: first".into();
+        actions.save_headers(false);
+    });
+    settle(&mut dom, 4, 20).await;
+    dom.in_runtime(|| {
+        request.set(None);
+        actions.open_request("g", "G");
+        request.write().as_mut().unwrap().headers = "X-Panel: second".into();
+    });
+    initial.send(Ok(vec!["X-Panel".into()])).unwrap();
+    settle(&mut dom, 4, 20).await;
+    dom.in_runtime(|| {
+        assert_eq!(request.peek().as_ref().unwrap().headers, "X-Panel: second");
+        actions.save_headers(false);
+    });
+    settle(&mut dom, 4, 20).await;
+    fresh.send(Ok(vec!["X-Panel".into()])).unwrap();
+    settle(&mut dom, 4, 20).await;
+    dom.in_runtime(|| assert!(request.peek().as_ref().unwrap().headers.is_empty()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn reopening_does_not_race_two_header_writes_for_one_group() {
+    let api = fake();
+    let (mut dom, actions) = mount_page(&api);
+    let initial = hold(&api.headers);
+    let _next = hold(&api.headers);
+    let mut request = actions.store.request;
+    dom.in_runtime(|| {
+        actions.open_request("g", "G");
+        actions.save_headers(true);
+        request.set(None);
+        actions.open_request("g", "G");
+        request.write().as_mut().unwrap().headers = "X-Panel: second".into();
+        actions.save_headers(false);
+    });
+    settle(&mut dom, 4, 20).await;
+    assert_eq!(
+        api.headers.borrow().len(),
+        1,
+        "only the first save was started"
+    );
+    initial
+        .send(Err(AppError::new(ErrorKind::Network)))
+        .unwrap();
+    settle(&mut dom, 4, 20).await;
+    dom.in_runtime(|| {
+        let f = request.peek();
+        let f = f.as_ref().unwrap();
+        assert_eq!(f.headers, "X-Panel: second");
+        assert!(!f.busy && f.error.is_none());
+    });
+}

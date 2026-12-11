@@ -52,6 +52,7 @@ pub(super) struct FakeApi {
     state: watch::Sender<ServersView>,
     live: RefCell<VecDeque<Reply<LiveCheck>>>,
     pings: RefCell<VecDeque<Reply<Option<u32>>>>,
+    headers: RefCell<VecDeque<Reply<Vec<String>>>>,
     publish_on_mount: Cell<bool>,
     probes: RefCell<VecDeque<Reply<ProbeReport>>>,
     locations: RefCell<VecDeque<Reply<Option<GeoInfo>>>>,
@@ -228,7 +229,8 @@ impl ServersApi for FakeApi {
         unused()
     }
     async fn set_request_headers(&self, _: &str, _: String) -> AppResult<Vec<String>> {
-        unused()
+        let reply = self.headers.borrow_mut().pop_front();
+        held(reply, self.dropped.clone()).await
     }
     async fn delete_group(&self, _: &str, _: bool) -> AppResult<()> {
         unused()
@@ -339,6 +341,7 @@ pub(super) fn fake() -> Rc<FakeApi> {
         state: watch::Sender::new(ServersView::default()),
         live: RefCell::default(),
         pings: RefCell::default(),
+        headers: RefCell::default(),
         publish_on_mount: Cell::new(false),
         probes: RefCell::default(),
         locations: RefCell::default(),

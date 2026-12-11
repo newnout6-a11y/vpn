@@ -148,6 +148,8 @@ pub(crate) struct GroupBusy {
     pub refresh: bool,
     pub proxies: bool,
     pub policy: bool,
+    /// A headers write may outlive the dialog that submitted it.
+    pub headers: bool,
 }
 
 /// A destructive action waiting for confirmation.

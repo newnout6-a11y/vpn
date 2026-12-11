@@ -168,19 +168,80 @@ fn fill(actions: &Actions, #[cfg(windows)] desktop: DesktopContext, source: Sour
                 scan.map(Some)
             }
         };
-        let mut f = form.write();
-        f.reading = false;
-        match result {
-            Ok(Some(text)) => {
-                f.input = text;
-                f.error = None;
-                f.from_link = false;
-                // A QR code came from outside; the clipboard and a file are like typing.
-                f.request.from_outside = matches!(source, Source::QrFile | Source::QrScreen);
-            }
-            Ok(None) => {}
-            Err(err) if err.kind == ErrorKind::Cancelled => {}
-            Err(err) => f.error = Some(UiError::from(&err)),
-        }
+        finish_read(&mut form.write(), source, result);
     });
+}
+
+fn finish_read(
+    f: &mut super::state::AddForm,
+    source: Source,
+    result: vpnte_base::AppResult<Option<String>>,
+) {
+    f.reading = false;
+    match result {
+        Ok(Some(text)) => {
+            f.input = text;
+            f.error = None;
+            f.from_link = false;
+            // A QR code can name a different provider. Never send that provider
+            // an earlier draft's headers or HWID; the chosen local group stays.
+            if matches!(source, Source::QrFile | Source::QrScreen) {
+                f.request = super::model::SubscriptionRequest {
+                    from_outside: true,
+                    ..Default::default()
+                };
+            } else {
+                // A clipboard paste or a key file is like typing.
+                f.request.from_outside = false;
+            }
+        }
+        Ok(None) => {}
+        Err(err) if err.kind == ErrorKind::Cancelled => {}
+        Err(err) => f.error = Some(UiError::from(&err)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::servers::state::AddForm;
+    use crate::servers::{AddTarget, SubscriptionRequest};
+
+    fn draft() -> AddForm {
+        AddForm {
+            reading: true,
+            input: "https://a.example/sub".into(),
+            target: AddTarget::Group("chosen".into()),
+            request: SubscriptionRequest {
+                send_hwid: true,
+                headers: "X-Panel-Token: fixture".into(),
+                from_outside: false,
+            },
+            ..AddForm::default()
+        }
+    }
+
+    #[test]
+    fn both_qr_inputs_start_without_the_previous_providers_request_data() {
+        for source in [Source::QrFile, Source::QrScreen] {
+            let mut f = draft();
+            let scanned = "https://b.example/sub";
+            finish_read(&mut f, source, Ok(Some(scanned.into())));
+            assert!(!f.reading && !f.from_link);
+            assert_eq!(f.input, scanned);
+            assert_eq!(f.target, AddTarget::Group("chosen".into()));
+            assert!(f.request.from_outside);
+            assert!(f.request.headers.is_empty());
+            assert!(!f.request.send_hwid);
+        }
+    }
+
+    #[test]
+    fn cancelled_qr_read_keeps_the_request_with_its_original_input() {
+        let mut f = draft();
+        finish_read(&mut f, Source::QrFile, Ok(None));
+        assert!(!f.reading);
+        assert_eq!(f.input, draft().input);
+        assert_eq!(f.request, draft().request);
+    }
 }
