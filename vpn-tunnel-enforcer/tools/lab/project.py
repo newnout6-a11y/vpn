@@ -95,7 +95,15 @@ def project(root, dest):
     # Win32 atomic document store and its history/run wrapper.
     probes = crate("probes", None,
                    "pub mod discipline;\npub mod ping;\npub mod speedtest;\n"
-                   "mod ip_echo;\npub mod public_ip;\npub mod ip_monitor;\npub mod diagnostics;\n")
+                   "mod ip_echo;\nmod probe_body;\npub mod public_ip;\npub mod ip_monitor;\npub mod diagnostics;\n"
+                   "mod geo { pub mod providers; }\npub mod live_stages;\n"
+                   "pub mod local_proxy { pub mod candidates; pub mod handshake; }\n")
+    # Standalone ASN response handling only; not Windows networking or live checks.
+    stages = probes / "live_stages/mod.rs"
+    stages.write_text(between(stages, "use std::time::Duration;", "pub mod dns;")
+                      + "pub mod geo;\n"
+                      + between(stages, "/// Timeouts of the stages", "/// Common head of a stage")
+                      + between(stages, "/// Error text of a cancelled stage", "/// Milliseconds since"))
     # Routing verdicts and the injected EchoFn, not the Windows report collector.
     (probes / "diagnostics/mod.rs").write_text("pub mod routing;\n#[cfg(test)] mod tests;\n")
     routing = probes / "diagnostics/tests.rs"

@@ -76,7 +76,9 @@ def tests(workspace, target, out):
         "tunnel": ("held_protection_denies_", "held_protection_invalidates_"),
         "probes": ("oversized_latency_replies_", "bounded_latency_replies_", "oversized_upload_replies_",
                    "mismatch_is_indeterminate_until_adopted", "exit_completed_before_session_change_",
-                   "tunnel_liveness_belongs_to_one_connection", "routing_compares_canonical_ips"),
+                   "tunnel_liveness_belongs_to_one_connection", "routing_compares_canonical_ips",
+                   "a_broken_body_is_not_a_geo_answer", "routing_requires_a_complete_small_echo",
+                   "changing_proxy_identity_cannot_reuse_a_cached_client"),
         "core": ("socks_route_end_to_end", "http_route_sends_proxy_authorization"),
         "lab": ("loopback_confirms_", "only_a_single_synthetic_"),
     }
