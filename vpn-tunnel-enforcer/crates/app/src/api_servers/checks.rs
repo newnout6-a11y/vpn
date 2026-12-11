@@ -219,7 +219,6 @@ pub(super) async fn verify_country(
     let result = backend
         .ops
         .run(FeatureKind::ServerProbe, opts, move |lease| async move {
-            let generation = servers.geo_generation();
             match geo.verify_entry(&row.server, routes, lease.token()).await {
                 Ok((iso2, ip)) => lease.commit(|| {
                     let found = VerifiedCountry {
@@ -228,11 +227,10 @@ pub(super) async fn verify_country(
                         ip: Some(ip),
                         source: CountrySource::EntryIp,
                     };
-                    servers.record_country(&id, found, generation)?;
-                    let shown = servers.get(&id).and_then(|r| r.display_country());
-                    Ok(CountryCheck::Verified(
-                        shown.unwrap_or(iso2).as_str().to_owned(),
-                    ))
+                    let shown = servers
+                        .record_entry_country(&id, &row.server, found)?
+                        .ok_or_else(AppError::cancelled)?;
+                    Ok(CountryCheck::Verified(shown.as_str().to_owned()))
                 }),
                 Err(VerifyReject::GeoDisabled) => Ok(CountryCheck::GeoDisabled),
                 Err(VerifyReject::Superseded) => Err(AppError::cancelled()),

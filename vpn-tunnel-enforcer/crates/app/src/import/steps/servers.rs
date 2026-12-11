@@ -9,7 +9,7 @@ use vpnte_profiles::model::{Profile, SubscriptionMeta};
 use vpnte_servers::legacy::{self, LegacyDirect};
 use vpnte_servers::model::{FetchState, GroupId, GroupKind, ServerGroup, ServersDoc};
 use vpnte_servers::parse::parse_text;
-use vpnte_servers::store::{AddTarget, SelectBy, Servers, subscription_name};
+use vpnte_servers::store::{Servers, subscription_name};
 use vpnte_servers::subscription::canonical_source;
 
 use super::super::run::Ctx;
@@ -29,6 +29,11 @@ pub(super) fn import(cx: &mut Ctx<'_>, settings: Option<&Value>) {
         cx.note(Msg::new("app.import.serversSkipped").arg("count", count));
     }
     let keys = report.direct.as_ref().and_then(|d| direct(cx, &mut doc, d));
+    if let Some((profiles, selected)) = keys
+        && let Err(err) = doc.add_legacy_keys(profiles, selected)
+    {
+        return cx.write_failed(ServersDoc::FILE, &err);
+    }
     let servers = Servers::open(cx.root);
     match servers.import_legacy(doc) {
         Ok(true) => {}
@@ -37,9 +42,6 @@ pub(super) fn import(cx: &mut Ctx<'_>, settings: Option<&Value>) {
             return;
         }
         Err(err) => return cx.write_failed(ServersDoc::FILE, &err),
-    }
-    if let Some((profiles, selected)) = keys {
-        add_keys(cx, &servers, profiles, selected);
     }
     let (rows, groups) = servers.read(|doc| (doc.profiles.len(), doc.groups.len()));
     if rows > 0 || groups > 0 {
@@ -68,8 +70,13 @@ fn direct(
         return None;
     };
     let info = SubscriptionMeta::default();
+    let id = GroupId::random();
+    // A deferred refresh must retain the origin policy of the original link.
+    if let Ok(Some(_)) = vpnte_profiles::deeplink::unwrap_deeplink(input) {
+        doc.linked.insert(id.clone());
+    }
     doc.groups.push(ServerGroup {
-        id: GroupId::random(),
+        id,
         name: subscription_name(&url, &info),
         kind: GroupKind::Subscription {
             url: Secret::new(url.as_str()),
@@ -88,23 +95,4 @@ fn direct(
     });
     cx.note(Msg::new("app.import.subscriptionPending"));
     None
-}
-
-/// Adds the old direct keys and selects the one the old app had in use (index clamped).
-fn add_keys(cx: &mut Ctx<'_>, servers: &Servers, profiles: Vec<Profile>, selected: usize) {
-    let target = AddTarget::Keys {
-        group: None,
-        device: ClientDevice::Pc,
-    };
-    let added = match servers.add(profiles, target) {
-        Ok(added) => added,
-        Err(err) => return cx.write_failed(ServersDoc::FILE, &err),
-    };
-    let index = selected.min(added.added.len().saturating_sub(1));
-    if let Some(id) = added.added.get(index)
-        && added.selected.as_ref() != Some(id)
-        && let Err(err) = servers.select(id, SelectBy::User)
-    {
-        tracing::warn!(%err, "old selection not restored");
-    }
 }
