@@ -35,7 +35,7 @@ struct Shared {
     run: Mutex<u64>,
     dirty: Notify,
     /// Serialises persists so an older document never overwrites a newer one.
-    write: tokio::sync::Mutex<()>,
+    write: Arc<tokio::sync::Mutex<()>>,
     on_new: Option<NewConnectionHook>,
 }
 
@@ -107,18 +107,31 @@ impl Shared {
 
     /// Writes the pending changes, if any; on failure they stay pending.
     async fn persist(self: &Arc<Self>) -> AppResult<()> {
-        let _order = self.write.lock().await;
+        let order = Arc::clone(&self.write).lock_owned().await;
         let Some(doc) = self.history.lock().take_doc() else {
             return Ok(());
         };
         let shared = Arc::clone(self);
-        let written = tokio::task::spawn_blocking(move || shared.store.replace(doc))
-            .await
-            .unwrap_or_else(|err| Err(AppError::internal(err)));
-        if written.is_err() {
-            self.history.lock().dirty = true;
-        }
-        written
+        tokio::task::spawn_blocking(move || {
+            // An aborted async caller cannot stop this worker. It keeps the order
+            // until the actual write ends, including failure/retry bookkeeping.
+            let _order = order;
+            let written = shared.store.replace(doc);
+            if written.is_err() {
+                shared.retry();
+            }
+            written
+        })
+        .await
+        .unwrap_or_else(|err| {
+            self.retry();
+            Err(AppError::internal(err))
+        })
+    }
+
+    fn retry(&self) {
+        self.history.lock().dirty = true;
+        self.dirty.notify_one();
     }
 }
 
@@ -164,7 +177,7 @@ impl HistoryService {
             revision: watch::Sender::new(0),
             run: Mutex::new(0),
             dirty: Notify::new(),
-            write: tokio::sync::Mutex::new(()),
+            write: Arc::new(tokio::sync::Mutex::new(())),
             on_new,
         });
         let writer = CancellationToken::new();
@@ -272,6 +285,69 @@ impl Drop for HistoryService {
 mod tests {
     use super::*;
     use crate::{connections::parse_snapshot, test_support::TempDir};
+
+    #[tokio::test]
+    async fn cancelling_a_flush_does_not_release_the_order_of_an_inflight_write() {
+        let root = TempDir::new("history-order");
+        let store = Arc::new(Store::open(root.path()));
+        let service = Arc::new(HistoryService::open(Arc::clone(&store), None));
+        let (held, ready) = tokio::sync::oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let busy = {
+            let store = Arc::clone(&store);
+            tokio::task::spawn_blocking(move || {
+                store.update(|_| {
+                    let _ = held.send(());
+                    let _ = wait.recv_timeout(std::time::Duration::from_secs(8));
+                })
+            })
+        };
+        ready.await.unwrap();
+        service.observe_log_line("INFO [1 1ms] dns: exchanged A flow.example. 10 IN A 192.0.2.1");
+        let flush = {
+            let service = Arc::clone(&service);
+            tokio::spawn(async move { service.flush().await })
+        };
+        crate::test_support::eventually(|| !service.shared.history.lock().dirty).await;
+        flush.abort();
+        assert!(flush.await.unwrap_err().is_cancelled());
+        let still_ordered = service.shared.write.try_lock().is_err();
+        resume.send(()).unwrap();
+        busy.await.unwrap().unwrap();
+        service.clear().await.unwrap();
+        assert!(still_ordered);
+        assert!(store.snapshot().domains.is_empty());
+        assert!(
+            Store::<DomainsDoc>::open(root.path())
+                .snapshot()
+                .domains
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_flush_reschedules_a_retry_even_without_further_traffic() {
+        let root = TempDir::new("history-retry");
+        let store = Arc::new(Store::open(root.path()));
+        let service = HistoryService::open(Arc::clone(&store), None);
+        // Consume notifications manually here, without waiting for a production 10s timer.
+        service.writer.cancel();
+        tokio::task::yield_now().await;
+        let occupied = root.path().join("history");
+        std::fs::write(&occupied, b"temporarily unavailable").unwrap();
+        let shared = &service.shared;
+        assert!(shared.history.lock().observe_log_line(
+            "INFO [2 1ms] dns: exchanged A retry.example. 10 IN A 192.0.2.1",
+            1
+        ));
+        assert!(service.flush().await.is_err());
+        std::fs::remove_file(occupied).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), shared.dirty.notified())
+            .await
+            .expect("a new delayed write was queued");
+        service.flush().await.unwrap();
+        assert_eq!(store.snapshot().domains["retry.example"].lookups, 1);
+    }
 
     #[tokio::test]
     async fn stale_completion_cannot_merge_deliver_or_change_the_new_runs_health() {

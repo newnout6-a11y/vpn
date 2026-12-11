@@ -185,7 +185,7 @@ impl History {
         let mut changed = false;
         let mut live: HashSet<&str> = HashSet::new();
         for c in &snapshot.connections {
-            if c.id.is_empty() {
+            if c.id.trim().is_empty() || live.contains(c.id.as_str()) {
                 continue;
             }
             let known = self.seen.get(&c.id).map(|s| s.host.clone());
@@ -207,7 +207,10 @@ impl History {
                         rec.bytes_up = rec.bytes_up.saturating_add(up);
                         rec.bytes_down = rec.bytes_down.saturating_add(down);
                         rec.last_seen = now;
-                        (prev.up, prev.down) = (c.upload, c.download);
+                        // The API may temporarily omit either counter (decoded as 0).
+                        // Do not recount its old bytes when that counter returns.
+                        prev.up = prev.up.max(c.upload);
+                        prev.down = prev.down.max(c.download);
                         changed = true;
                     }
                 }

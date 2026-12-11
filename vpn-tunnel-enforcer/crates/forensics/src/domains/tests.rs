@@ -136,6 +136,33 @@ fn merge_counts_a_visit_then_byte_deltas() {
     ));
 }
 
+#[test]
+fn duplicate_rows_and_blank_ids_do_not_count_as_flows() {
+    let mut h = empty();
+    merge(
+        &mut h,
+        vec![
+            conn("a", "one.example", 10, 20),
+            conn("a", "another.example", 100, 200),
+            conn("  ", "bad.example", 1, 1),
+        ],
+        1,
+    );
+    let r = record(&h, "one.example");
+    assert_eq!((r.connections, r.bytes_up, r.bytes_down), (1, 10, 20));
+    assert_eq!(h.list().len(), 1);
+}
+
+#[test]
+fn each_direction_keeps_its_own_high_water_mark() {
+    let mut h = empty();
+    for (time, up, down) in [(1, 100, 50), (2, 0, 60), (3, 110, 0), (4, 111, 70)] {
+        merge(&mut h, vec![conn("a", "one.example", up, down)], time);
+    }
+    let r = record(&h, "one.example");
+    assert_eq!((r.connections, r.bytes_up, r.bytes_down), (1, 111, 70));
+}
+
 /// 'counts a brand-new connection id as another visit'.
 #[test]
 fn new_connection_id_is_another_visit() {
