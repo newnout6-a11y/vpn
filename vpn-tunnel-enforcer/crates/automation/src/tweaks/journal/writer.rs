@@ -3,7 +3,9 @@
 //! obligations are that process's to handle, and a late watcher must not undo a session it
 //! did not see start.
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{FILETIME, HANDLE, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{
+    ERROR_INVALID_PARAMETER, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcess,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
@@ -38,22 +40,37 @@ impl Writer {
         })
     }
 
-    /// Whether this process still runs: its PID opens, started at the same time (a PID reused
-    /// by a later process is not it, the usual case after a reboot) and not exited. A PID
-    /// Windows will not open for us belongs to another account (our app runs as this user): gone.
+    /// Legacy status helper. A maintenance rollback uses the checked form: it
+    /// must not mistake an unreadable process or a failed wait for an exit.
     pub fn is_running(self) -> bool {
+        self.try_is_running().unwrap_or(false)
+    }
+
+    /// Check PID, start time and exit state. A PID reused after reboot is not the
+    /// writer. An inaccessible or indeterminate process cannot authorize rollback.
+    pub fn try_is_running(self) -> std::io::Result<bool> {
+        use std::io::{Error, ErrorKind};
+        if self.pid == 0 || self.started == 0 {
+            return Err(ErrorKind::InvalidData.into());
+        }
         let access = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
-        // SAFETY: plain call; the handle is owned at once.
-        let Ok(handle) = (unsafe { OpenProcess(access, false, self.pid) }) else {
-            return false;
+        // SAFETY: plain call with a nonzero PID; the handle is owned at once.
+        let handle = match unsafe { OpenProcess(access, false, self.pid) } {
+            Ok(handle) => handle,
+            Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Ok(false),
+            Err(e) => return Err(Error::other(e)),
         };
         // SAFETY: a fresh handle of ours.
         let handle = unsafe { Owned::new(handle) };
-        let same = started(*handle).is_ok_and(|s| s == self.started);
-        // An exited process stays openable while anyone holds a handle to it (its crash
-        // watcher does): the wait tells it apart.
+        if started(*handle).map_err(Error::other)? != self.started {
+            return Ok(false);
+        }
         // SAFETY: a valid handle with SYNCHRONIZE; a zero timeout only polls.
-        same && unsafe { WaitForSingleObject(*handle, 0) } == WAIT_TIMEOUT
+        match unsafe { WaitForSingleObject(*handle, 0) } {
+            WAIT_TIMEOUT => Ok(true),
+            WAIT_OBJECT_0 => Ok(false),
+            _ => Err(Error::last_os_error()),
+        }
     }
 }
 
@@ -85,6 +102,9 @@ mod tests {
     fn only_the_live_process_itself_is_running() {
         let me = Writer::current();
         assert!(me.is_running());
+        assert!(me.try_is_running().unwrap());
+        assert!(Writer { pid: 0, ..me }.try_is_running().is_err());
+        assert!(Writer { started: 0, ..me }.try_is_running().is_err());
         assert!(
             !Writer {
                 started: me.started + 1,

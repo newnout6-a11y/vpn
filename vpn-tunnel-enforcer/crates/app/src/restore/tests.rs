@@ -9,11 +9,12 @@ use std::sync::mpsc as std_mpsc;
 
 use parking_lot::Mutex;
 use vpnte_automation::tweaks::{
-    DevTargets, Journal, RollbackReport, SoftSystem, SystemProxy, Target, Writer,
+    DevTargets, Journal, RollbackReport, Soft, SoftSystem, SystemProxy, Target, Writer,
+    journal::TweakDoc,
 };
 use vpnte_base::types::ProxyKind;
 use vpnte_core::net::HostPort;
-use vpnte_core::store::Store;
+use vpnte_core::store::{Document, Store};
 use vpnte_winnet::env::UserEnv;
 use vpnte_winnet::registry::{self, Access, Hive, Key, View};
 use vpnte_winnet::sysproxy::ProxyConfig;
@@ -168,16 +169,19 @@ fn the_value_follows_the_rollback() {
 #[test]
 fn the_logon_restore_undoes_only_a_session_whose_app_is_gone() {
     let place = Place::new();
-    assert_eq!(roll_back_orphaned(&place.dir, place.system()), None);
+    assert_eq!(
+        roll_back_orphaned(&place.dir, place.system()).unwrap(),
+        None
+    );
     assert!(!place.dir.exists(), "nothing created without a journal");
 
     place.session();
-    let live = roll_back_orphaned(&place.dir, place.system());
+    let live = roll_back_orphaned(&place.dir, place.system()).unwrap();
     assert_eq!(live, None, "this process wrote it and still runs");
     assert_ne!(place.proxy.read().unwrap(), users_proxy());
 
     place.writer_gone();
-    let report = roll_back_orphaned(&place.dir, place.system());
+    let report = roll_back_orphaned(&place.dir, place.system()).unwrap();
     assert!(report.is_some_and(|r| r.is_complete()));
     assert_eq!(place.proxy.read().unwrap(), users_proxy());
     assert_eq!(place.http_proxy(), None);
@@ -191,14 +195,14 @@ fn the_session_end_rolls_back_every_soft_value() {
     place.session();
     place.logon.set().unwrap();
 
-    let report = roll_back_at_end(&place.dir, place.system(), Some(&place.logon));
+    let report = roll_back_at_end(&place.dir, place.system(), Some(&place.logon)).unwrap();
     assert!(report.is_complete() && !report.restored.is_empty());
     assert_eq!(place.proxy.read().unwrap(), users_proxy());
     assert_eq!(place.http_proxy(), None);
     assert_eq!(place.logon_command(), None);
 
     place.logon.set().unwrap();
-    let again = roll_back_at_end(&place.dir, place.system(), Some(&place.logon));
+    let again = roll_back_at_end(&place.dir, place.system(), Some(&place.logon)).unwrap();
     assert_eq!(again, RollbackReport::default());
     assert_eq!(place.logon_command(), Some(expected_command()));
 }
@@ -225,4 +229,54 @@ fn the_window_rolls_back_only_when_the_session_really_ends() {
     send(WM_CLOSE, 0);
     // SAFETY: a plain query on a window handle.
     assert!(unsafe { IsWindow(Some(hwnd)) }.as_bool());
+}
+
+#[test]
+fn unreadable_or_held_journal_keeps_a_logon_retry_without_mutating_the_proxy() {
+    let place = Place::new();
+    place.session();
+    place.writer_gone();
+    place.logon.set().unwrap();
+    let path = place.dir.join(TweakDoc::FILE);
+    let bytes = std::fs::read(&path).unwrap();
+    let proxy = place.proxy.read().unwrap();
+    let check = || {
+        assert!(roll_back_orphaned(&place.dir, place.system()).is_err());
+        assert!(roll_back_at_end(&place.dir, place.system(), Some(&place.logon)).is_err());
+        assert_eq!(place.proxy.read().unwrap(), proxy);
+        assert_eq!(place.logon_command(), Some(expected_command()));
+    };
+    let other = CheckedJournal::open(&place.dir, hardening::admit)
+        .unwrap()
+        .unwrap();
+    check();
+    drop(other);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    for broken in [
+        "{",
+        r#"{"records":[{}]}"#,
+        r#"{"records":[],"schemaVersion":99}"#,
+    ] {
+        std::fs::write(&path, broken).unwrap();
+        check();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+    }
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    check();
+    assert!(path.is_dir());
+}
+
+#[test]
+fn unverified_writer_is_not_treated_as_an_exit() {
+    let place = Place::new();
+    place.session();
+    let proxy = place.proxy.read().unwrap();
+    for writer in [None, Some(Writer { pid: 0, started: 0 })] {
+        Store::<TweakDoc>::open(&place.dir)
+            .update(|d| d.writer = writer)
+            .unwrap();
+        assert!(roll_back_orphaned(&place.dir, place.system()).is_err());
+        assert_eq!(place.proxy.read().unwrap(), proxy);
+    }
 }

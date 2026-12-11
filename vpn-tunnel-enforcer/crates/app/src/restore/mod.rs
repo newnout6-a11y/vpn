@@ -12,15 +12,15 @@
 //! The value goes on every complete rollback (Windows deletes it itself before it starts the
 //! restore) and at a normal start ([`at_start`]); every process on an overridden data dir leaves
 //! it alone ([`LogonValue::current`]).
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use vpnte_automation::hardening;
-use vpnte_automation::tweaks::journal::TweakDoc;
-use vpnte_automation::tweaks::{Journal, RollbackReport, Soft, SoftSystem};
+use vpnte_automation::tweaks::journal::CheckedJournal;
+use vpnte_automation::tweaks::soft::SOFT_FEATURES;
+use vpnte_automation::tweaks::{RollbackReport, SoftSystem};
 use vpnte_core::paths::DataDirs;
-use vpnte_core::store::Document;
 
 use crate::crash_watch::EXIT_INCOMPLETE;
 
@@ -44,8 +44,9 @@ pub fn run() -> ExitCode {
         return ExitCode::from(EXIT_INCOMPLETE);
     };
     match roll_back_orphaned(&dirs.root, SoftSystem::current_user()) {
-        Some(report) if !report.is_complete() => ExitCode::from(EXIT_INCOMPLETE),
-        _ => ExitCode::SUCCESS,
+        Ok(None) => ExitCode::SUCCESS,
+        Ok(Some(report)) if report.is_complete() => ExitCode::SUCCESS,
+        _ => ExitCode::from(EXIT_INCOMPLETE),
     }
 }
 
@@ -61,12 +62,16 @@ pub fn at_start(root: PathBuf) {
             broadcast: false,
             ..SoftSystem::current_user()
         };
-        let report = roll_back_at_end(&root, sys, LogonValue::current().as_ref());
-        tracing::info!(
-            restored = report.restored.len(),
-            failed = report.failed.len(),
-            "session end: soft rollback"
-        );
+        match roll_back_at_end(&root, sys, LogonValue::current().as_ref()) {
+            Ok(report) => tracing::info!(
+                restored = report.restored.len(),
+                failed = report.failed.len(),
+                "session end: soft rollback"
+            ),
+            Err(error) => {
+                tracing::warn!(%error, "session end: rollback unverified, keeping logon restore")
+            }
+        }
     });
     if let Err(e) = started {
         tracing::warn!(error = %e, "session-end rollback not armed");
@@ -92,32 +97,42 @@ pub fn disarm() {
     }
 }
 
-/// Rolls back the Soft session the journal under `root` holds for a writer that is gone.
-/// `None`: no journal (nothing is created then), or its last writer still runs.
-pub(super) fn roll_back_orphaned(root: &Path, sys: SoftSystem) -> Option<RollbackReport> {
-    if !root.join(TweakDoc::FILE).is_file() {
-        return None;
+/// Nothing to do only when a live process owns the session or no Soft
+/// obligations exist. Unknown ownership, invalid data and lock failures are
+/// incomplete. The maintenance path never silently quarantines the evidence.
+pub(super) fn roll_back_orphaned(
+    root: &Path,
+    sys: SoftSystem,
+) -> io::Result<Option<RollbackReport>> {
+    let Some(journal) = CheckedJournal::open(root, hardening::admit)? else {
+        return Ok(None);
+    };
+    if !journal.holds(&SOFT_FEATURES) {
+        return Ok(None);
     }
-    // The hardening allow-list, as the app opens it: a narrower one would drop the browser
-    // records from the file.
-    let journal = Arc::new(Journal::open(root, hardening::admit));
-    Soft::new(journal, sys).rollback_orphaned()
+    let writer = journal.writer().ok_or(io::ErrorKind::InvalidData)?;
+    if writer.try_is_running()? {
+        return Ok(None);
+    }
+    journal.rollback(&sys, &SOFT_FEATURES).map(Some)
 }
 
-/// The end-session rollback of every Soft value under `root`, as the app's own exit does
-/// (empty when nothing is journalled).
+/// At session end, leave an existing logon retry intact on an uncertain
+/// read/commit. Follow a verified rollback under the very same journal lock.
 pub(super) fn roll_back_at_end(
     root: &Path,
     sys: SoftSystem,
     logon: Option<&LogonValue>,
-) -> RollbackReport {
-    let soft = Soft::new(Arc::new(Journal::open(root, hardening::admit)), sys);
-    if !soft.is_applied() {
-        return RollbackReport::default();
+) -> io::Result<RollbackReport> {
+    let Some(journal) = CheckedJournal::open(root, hardening::admit)? else {
+        return Ok(RollbackReport::default());
+    };
+    if !journal.holds(&SOFT_FEATURES) {
+        return Ok(RollbackReport::default());
     }
-    let report = soft.rollback_blocking();
+    let report = journal.rollback(&sys, &SOFT_FEATURES)?;
     if let Some(value) = logon {
         value.follow(&report);
     }
-    report
+    Ok(report)
 }
