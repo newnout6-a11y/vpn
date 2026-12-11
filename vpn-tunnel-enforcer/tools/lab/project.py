@@ -96,8 +96,24 @@ def project(root, dest):
     probes = crate("probes", None,
                    "pub mod discipline;\npub mod ping;\npub mod speedtest;\n"
                    "mod ip_echo;\nmod probe_body;\npub mod public_ip;\npub mod ip_monitor;\npub mod diagnostics;\n"
-                   "mod geo { pub mod providers; }\npub mod live_stages;\n"
+                   "pub mod geo;\npub mod live_stages;\n"
                    "pub mod local_proxy { pub mod candidates; pub mod handshake; }\n")
+    # Keep the actual country/ASN request logic and its injected transport
+    # tests. Exclude the Windows settings-bound route builder and system DNS.
+    geo = probes / "geo/mod.rs"
+    src = geo.read_text()
+    for start, end in (("/// Request routes of geo lookups", "/// One shared read of an IP"),
+                       ("    /// Entry-IP country of a server name", "    /// ASN, organisation, network"),
+                       ("/// Owner of a one-off lookup:", "/// Why a country was not verified.")):
+        src = src.replace(between(geo, start, end), "")
+    omit = ("use vpnte_core::settings::", "use vpnte_core::resolve::", "use vpnte_base::types::ProxyKind;")
+    src = src.replace("{HostPort, Route, is_public_ip}", "{Route, is_public_ip}")
+    src = src.replace("{Instant, interval, sleep_until, timeout}", "{Instant, interval, sleep_until}")
+    geo.write_text("\n".join(line for line in src.splitlines() if not line.startswith(omit)))
+    geo_tests = probes / "geo/tests.rs"
+    src = geo_tests.read_text().replace(between(
+        geo_tests, "/// Routes: TUN running", "/// ASN answers:"), "")
+    geo_tests.write_text("\n".join(line for line in src.splitlines() if not line.startswith(omit)))
     # Standalone ASN response handling only; not Windows networking or live checks.
     stages = probes / "live_stages/mod.rs"
     stages.write_text(between(stages, "use std::time::Duration;", "pub mod dns;")
