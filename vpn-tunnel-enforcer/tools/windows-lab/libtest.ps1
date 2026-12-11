@@ -60,7 +60,8 @@ function Build-LabTests([string[]] $Packages, [string] $Test = '') {
     if ($Test) { $build += @('--test',$Test) } else { $build += '--lib' }
     foreach ($package in $Packages) { $build += @('-p',$package) }
     $artifacts = @{}
-    $base = [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR).TrimEnd('\') + '\'
+    $sep = [IO.Path]::DirectorySeparatorChar
+    $base = [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR).TrimEnd($sep) + $sep
     $wanted = if ($Test) { @($Test) } else { $Packages.Replace('-', '_') }
     & cargo @build | ForEach-Object {
         if (-not $_.StartsWith('{')) { return }
