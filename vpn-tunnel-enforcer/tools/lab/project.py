@@ -44,6 +44,45 @@ def project_history(tunnel):
         manifest.write("uuid.workspace = true\n")
 
 
+def project_report(core, probes):
+    """Pure report rows with synthetic in-memory problems and system settings."""
+    log = core / "logging/mod.rs"
+    log.write_text("use vpnte_base::types::UnixMs;\n" +
+                   between(log, "/// A recent warning or error", "/// Keeps the app log running"))
+    with (core / "lib.rs").open("a") as mod:
+        mod.write("pub mod logging;\n")
+    proxy = probes / "local_proxy"
+    system = proxy / "system.rs"
+    system.write_text("use serde::Serialize;\n" +
+                      between(system, "/// WinINet (per-user", "impl SystemProxy {"))
+    with (proxy / "mod.rs").open("a") as mod:
+        mod.write("#[cfg(test)] mod system;\n#[cfg(test)] pub use system::{SystemProxy, WinInet};\n")
+    d = probes / "diagnostics"
+    diag = d / "mod.rs"
+    diag.write_text("pub mod routing;\n#[cfg(test)] mod tests;\n#[cfg(test)] mod checks;\n"
+                    "use serde::Serialize;\nuse vpnte_base::{Msg, types::Verdict};\n"
+                    + between(diag, "/// Group of a report item.", "/// A leak-check item")
+                    + between(diag, "/// At most `max", "#[cfg(test)]\nmod tests;"))
+    checks = d / "checks"
+    net = checks / "network.rs"
+    run = checks / "runtime.rs"
+    src = run.read_text()
+    start = "/// Window in which an app warning counts as current."
+    if src.count(start) != 1:
+        raise ValueError(f"{run}: report window changed")
+    (checks / "mod.rs").write_text(
+        "mod proxy;\nuse super::*;\nuse crate::local_proxy::SystemProxy;\n"
+        "pub use proxy::strip_userinfo;\n"
+        + between(net, "/// System proxy settings as report rows", "/// `proxy-current")
+        + src[src.index(start):])
+    items = d / "tests/report_items.rs"
+    items.write_text("use crate::diagnostics::checks;\nuse vpnte_base::types::Verdict;\n"
+                     + between(items, "#[test]\nfn app_log_counts_only_fresh", "fn bulk(n:")
+                     + between(items, "#[test]\nfn proxy_rows_never", "/// Direct VPN idle"))
+    with (d / "tests.rs").open("a") as mod:
+        mod.write("\nmod report_items;\n")
+
+
 def project_netmode(core, probes):
     """Scripted network diagnostics + local responders, no Windows or live checks."""
     # The scripted gatherer takes the real resolver enum, never a resolver.
@@ -267,7 +306,6 @@ def project(root, dest):
                       + between(stages, "/// Timeouts of the stages", "/// Common head of a stage")
                       + between(stages, "/// Error text of a cancelled stage", "/// Milliseconds since"))
     # Routing verdicts and the injected EchoFn, not the Windows report collector.
-    (probes / "diagnostics/mod.rs").write_text("pub mod routing;\n#[cfg(test)] mod tests;\n")
     routing = probes / "diagnostics/tests.rs"
     imports = between(routing, "use std::net::IpAddr;", "fn item(category:")
     imports = imports.replace("use vpnte_base::types::{Loopback, Verdict};",
@@ -275,6 +313,7 @@ def project(root, dest):
     imports = imports.replace("use vpnte_base::{ErrorKind, Msg};", "use vpnte_base::ErrorKind;")
     imports = imports.replace("use super::*;\n", "")
     routing.write_text(imports + between(routing, "/// AT-00-003/004/005", "/// Client listeners for"))
+    project_report(core, probes)
     ping = probes / "ping/mod.rs"
     # TCP sample, fallback policy and scripted SOCKS tests; no adapter lookup,
     # Win32 ICMP call, system DNS or unbound connection to an external server.

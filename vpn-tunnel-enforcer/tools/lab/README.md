@@ -59,7 +59,8 @@ status changes, shutdown and fake resolver answers. No Win32 echo, system
 DNS or adapter lookup runs here. Own-listener exclusions are checked on
 synthetic rows and proxy hints only, never on a host process table or real
 configuration files. Availability scoring uses synthetic page contents,
-not live sites.
+not live sites. Proxy report and snapshot fields, plus app log freshness,
+are checked against in-memory fixtures (no registry reads or real logs).
 The tunnel projection includes API, outcome, state machine, switch
 coordinator, bounded switch proof, crash policy, pause policy, capture plan, ProxyCapture,
 wait_passing, and the original egress proof with its loopback echo tests.
