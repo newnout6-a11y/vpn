@@ -394,3 +394,34 @@ fn elevated_the_staging_folder_is_recreated_admin_only() {
         Some((files.staged(NEW), NEW))
     );
 }
+
+#[test]
+fn matching_json_alone_does_not_prevent_signature_repair() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (_dir, files) = install("repair");
+    let key = TestKey::new();
+    stage_signed(&files, &key, |path, bytes| std::fs::write(path, bytes));
+    let entry = service_entry(NEW, b"new exe");
+    let (bytes, sig) = read_local(&files.staging).unwrap();
+    let sig = std::str::from_utf8(&sig).unwrap();
+    let path = files.staging.join(SIG_FILE);
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    keep_listed(&files, OLD, Some(&entry), &bytes, sig);
+    assert!(files.staged(NEW).exists());
+    assert!(ready(&files, key.keys(), OLD, 5).is_none());
+    drop(held);
+    for broken in [None, Some(b"stale".as_slice()), Some(&[0x41; 4097])] {
+        match broken {
+            Some(data) => std::fs::write(&path, data).unwrap(),
+            None => std::fs::remove_file(&path).unwrap(),
+        }
+        assert!(ready(&files, key.keys(), OLD, 5).is_none());
+        keep_listed(&files, OLD, Some(&entry), &bytes, sig);
+        assert!(ready(&files, key.keys(), OLD, 5).is_some());
+        assert!(ready(&files, key.keys(), OLD, 6).is_none());
+    }
+}

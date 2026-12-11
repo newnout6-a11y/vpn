@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use vpnte_update::download::{open_held, parse_sha, sha256_of};
-use vpnte_update::feed::{FEED_FILE, PublicKey, SIG_FILE, ServiceEntry, verify};
+use vpnte_update::feed::{FEED_FILE, PublicKey, SIG_FILE, ServiceEntry, read_local, verify};
 use vpnte_update::version::Version;
 use windows::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
@@ -328,9 +328,8 @@ fn probed(files: &SwapFiles) -> Option<Probed> {
 /// trial here, the file has that entry's size and SHA-256 and passed its start probe here
 /// ([`Probed`]), and neither it nor the folder admits writes by users (it will run as SYSTEM).
 pub fn ready(files: &SwapFiles, keys: &[PublicKey], own: Version, max_seq: u64) -> Option<Staged> {
-    let bytes = std::fs::read(files.staging.join(FEED_FILE)).ok()?;
-    let sig = std::fs::read_to_string(files.staging.join(SIG_FILE)).ok()?;
-    let feed = verify(&bytes, &sig, keys).ok()?;
+    let (bytes, sig) = read_local(&files.staging).ok()?;
+    let feed = verify(&bytes, std::str::from_utf8(&sig).ok()?, keys).ok()?;
     let entry = feed.service.as_ref().filter(|_| feed.seq >= max_seq)?;
     if entry.version <= own || failed_before(files, entry.version) {
         return None;
@@ -394,8 +393,22 @@ pub fn keep_listed(
             remove(&item.path());
         }
     }
-    if std::fs::read(files.staging.join(FEED_FILE)).is_ok_and(|kept| kept == bytes) {
-        return;
+    // A previous interruption may have left matching JSON but a missing or
+    // stale signature. Only skip the rewrite if both files are identical.
+    match read_local(&files.staging) {
+        Ok((kept, old_sig)) if kept == bytes && old_sig == sig.as_bytes() => return,
+        Ok(_) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            ) => {}
+        Err(err) => {
+            // A sharing violation is not a withdrawal. ready() still requires
+            // a valid signed pair at the current sequence before any swap.
+            tracing::warn!(%err, "staged feed temporarily unreadable, keeping the listed exe");
+            return;
+        }
     }
     let kept = std::fs::write(files.staging.join(FEED_FILE), bytes)
         .and_then(|()| std::fs::write(files.staging.join(SIG_FILE), sig));

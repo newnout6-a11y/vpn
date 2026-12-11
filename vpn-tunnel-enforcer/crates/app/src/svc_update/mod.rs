@@ -26,7 +26,7 @@ use tokio::sync::{Notify, watch};
 use vpnte_core::store::Store;
 use vpnte_ui::updates::{Note, Progress, UpdatesApi, UpdatesView};
 use vpnte_update::dirs;
-use vpnte_update::feed::{FEED_FILE, Feed, SIG_FILE, verify_trusted};
+use vpnte_update::feed::{Feed, read_local, verify_trusted};
 use vpnte_update::pending::{self, Outcome};
 use vpnte_update::policy;
 use vpnte_update::store::EngineStore;
@@ -183,8 +183,8 @@ impl Updates {
 
 /// The last accepted feed, when its signature still verifies (`updates\update.json`).
 fn cached_feed(updates_dir: &std::path::Path) -> Option<Signed> {
-    let bytes = std::fs::read(updates_dir.join(FEED_FILE)).ok()?;
-    let sig = std::fs::read_to_string(updates_dir.join(SIG_FILE)).ok()?;
+    let (bytes, sig) = read_local(updates_dir).ok()?;
+    let sig = String::from_utf8(sig).ok()?;
     let feed = verify_trusted(&bytes, &sig).ok()?;
     Some(Signed { feed, bytes, sig })
 }
