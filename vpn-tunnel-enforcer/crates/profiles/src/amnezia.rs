@@ -24,12 +24,21 @@ pub use containers::parse_document;
 pub const SCHEME: &str = "vpn";
 
 /// What a key carries once decoded.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Payload {
     /// JSON (an AmneziaVPN server description or an Xray config) or a `.conf`: import it.
     Text(String),
     /// A protocol no engine of this app runs (`OpenVPN`).
     Unsupported(&'static str),
+}
+
+impl std::fmt::Debug for Payload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Text(_) => f.write_str("Text(<redacted>)"),
+            Self::Unsupported(_) => f.write_str("Unsupported"),
+        }
+    }
 }
 
 /// The payload of `vpn://…`; `None` when the input is not such a key or does not decode
@@ -41,12 +50,21 @@ pub fn decode_key(link: &str) -> Option<Payload> {
         return None;
     }
     let payload = payload.trim().trim_end_matches('=');
+    // Cover base64 and qCompress overhead for incompressible input, without allocating
+    // for an arbitrarily large field embedded in a subscription.
+    if payload.len() > MAX_INPUT_BYTES * 2 {
+        return None;
+    }
     // Qt writes the URL alphabet; keys retyped by hand or other tools use the standard one.
     let bytes = URL_SAFE_NO_PAD
         .decode(payload)
         .or_else(|_| STANDARD_NO_PAD.decode(payload))
         .ok()?;
     let data = q_uncompress(&bytes).unwrap_or(bytes);
+    // Both the raw fallback and the compressed form obey the same payload limit.
+    if data.len() > MAX_INPUT_BYTES || data.contains(&0) {
+        return None;
+    }
     let text = String::from_utf8(data).ok()?;
     let text = text.trim_start_matches('\u{feff}').trim();
     if text.starts_with('{') || (text.contains("[Interface]") && text.contains("[Peer]")) {
@@ -68,7 +86,7 @@ fn q_uncompress(bytes: &[u8]) -> Option<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(len);
     ZlibDecoder::new(stream)
-        .take(MAX_INPUT_BYTES as u64 + 1)
+        .take(len as u64 + 1)
         .read_to_end(&mut out)
         .ok()?;
     (out.len() == len).then_some(out)

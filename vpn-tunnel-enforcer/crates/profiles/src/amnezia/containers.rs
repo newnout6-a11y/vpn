@@ -44,7 +44,15 @@ fn unsupported_name(container: &str) -> String {
         "amnezia-mtproxy" => "MTProxy",
         "amnezia-telemt" => "Telemt",
         "amnezia-tproxy" => "TProxy",
-        other => other,
+        other
+            if other.len() <= 64
+                && other
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-') =>
+        {
+            other
+        }
+        _ => "AmneziaVPN container",
     }
     .to_owned()
 }
@@ -67,18 +75,19 @@ pub fn parse_document(doc: &Value) -> Option<ParseReport> {
         return Some(report);
     }
     let containers = doc.get("containers")?.as_array()?;
-    let names: Vec<&str> = containers
-        .iter()
-        .map(|c| c.get("container").and_then(Value::as_str))
-        .collect::<Option<_>>()?;
-    if names.is_empty() || !names.iter().all(|n| n.starts_with("amnezia-")) {
+    if !containers.iter().any(|c| container_name(c).is_some()) {
         return None;
     }
     let server = Server::of(doc);
-    for (container, name) in containers.iter().zip(names) {
+    for container in containers {
+        let Some(name) = container_name(container) else {
+            let reason = invalid("invalid AmneziaVPN container".to_owned());
+            json::collect(&mut report, Err(skipped(reason)));
+            continue;
+        };
         let Some((key, config)) = importable(name) else {
             let reason = SkipReason::UnsupportedProtocol(unsupported_name(name));
-            report.skipped.push(skipped(reason));
+            json::collect(&mut report, Err(skipped(reason)));
             continue;
         };
         let last = container
@@ -88,25 +97,39 @@ pub fn parse_document(doc: &Value) -> Option<ParseReport> {
             .and_then(|text| serde_json::from_str::<Value>(text).ok());
         let Some(last) = last else {
             let detail = format!("{name} carries no client config (an administrator key?)");
-            report.skipped.push(skipped(invalid(detail)));
+            json::collect(&mut report, Err(skipped(invalid(detail))));
             continue;
         };
-        match config {
-            Config::Conf => match server.conf(&last) {
-                Ok(profile) => report.profiles.push(profile),
-                Err(reason) => report.skipped.push(skipped(reason)),
-            },
+        let keep_reading = match config {
+            Config::Conf => json::collect(&mut report, server.conf(&last).map_err(skipped)),
             Config::Xray => {
-                let mut inner = json::parse_json(&last);
-                for profile in &mut inner.profiles {
-                    server.rename(profile);
+                let mut more = true;
+                let any = json::visit_json(&last, |mut entry| {
+                    if let Ok(profile) = &mut entry {
+                        server.rename(profile);
+                    }
+                    more = json::collect(&mut report, entry);
+                    more
+                });
+                if !any {
+                    let reason = invalid("the Xray container carries no client profile".to_owned());
+                    json::collect(&mut report, Err(skipped(reason)));
                 }
-                report.profiles.append(&mut inner.profiles);
-                report.skipped.append(&mut inner.skipped);
+                more
             }
+        };
+        if !keep_reading {
+            break;
         }
     }
     Some(report)
+}
+
+fn container_name(container: &Value) -> Option<&str> {
+    container
+        .get("container")?
+        .as_str()
+        .filter(|n| n.starts_with("amnezia-"))
 }
 
 /// What the description says about the server for every container.
@@ -125,15 +148,22 @@ impl Server {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(str::to_owned)
+        };
+        // The .conf importer only consumes resolver IPs. Never splice arbitrary provider
+        // text (including extra config lines) into a repeated placeholder.
+        let resolver = |key| {
+            text(key)?
+                .parse::<std::net::IpAddr>()
+                .ok()
+                .map(|ip| ip.to_string())
         };
         Self {
             name: text("description")
-                .map(|n| clean_name(&n))
+                .map(clean_name)
                 .filter(|n| !n.is_empty()),
             dns: [
-                ("$PRIMARY_DNS", text("dns1")),
-                ("$SECONDARY_DNS", text("dns2")),
+                ("$PRIMARY_DNS", resolver("dns1")),
+                ("$SECONDARY_DNS", resolver("dns2")),
             ],
         }
     }

@@ -178,6 +178,37 @@ fn bare_payloads_and_damage() {
 }
 
 #[test]
+fn malformed_containers_preserve_good_rows_and_do_not_copy_private_text() {
+    let mut doc: Value = serde_json::from_str(&document(vec![
+        awg_container(),
+        json!({"container":"amnezia-xray", "xray":{"last_config":"{}"}}),
+        json!({"container":"amnezia-https://provider.example/SECRET"}),
+        Value::Null,
+    ]))
+    .unwrap();
+    doc["dns1"] = json!("not a resolver\nSECRET");
+    doc["dns2"] = json!("2001:db8::1");
+    let report = parse_document(&doc).unwrap();
+    assert_eq!((report.profiles.len(), report.skipped.len()), (1, 3));
+    let Kind::Amneziawg { wg, .. } = &report.profiles[0].kind else {
+        panic!()
+    };
+    assert_eq!(wg.dns, ["2001:db8::1".parse::<std::net::IpAddr>().unwrap()]);
+    assert!(!format!("{:?}", report.skipped).contains("SECRET"));
+    let payload = decode_key(&key(&doc.to_string())).unwrap();
+    assert!(!format!("{payload:?}").contains("SECRET"));
+    assert!(!format!("{payload:?}").contains(PRIV));
+}
+
+#[test]
+fn plain_and_compressed_payload_size_limits_agree() {
+    let text = format!("{{{}\"containers\":[]}}", " ".repeat(MAX_INPUT_BYTES));
+    assert!(decode_key(&key(&text)).is_none());
+    let raw = format!("vpn://{}", URL_SAFE_NO_PAD.encode(&text));
+    assert!(decode_key(&raw).is_none());
+}
+
+#[test]
 fn qcompress_length_does_not_replace_the_checksum() {
     let share = key(&document(vec![awg_container()]));
     let mut bytes = URL_SAFE_NO_PAD.decode(&share["vpn://".len()..]).unwrap();
