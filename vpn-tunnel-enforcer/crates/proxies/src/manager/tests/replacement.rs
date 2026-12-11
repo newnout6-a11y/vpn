@@ -422,3 +422,82 @@ async fn loopback_api_preserves_the_listener_on_refusal_and_reports_failed_shutd
     );
     manager.shutdown().await;
 }
+
+/// Block every health permit without blocking a process launch. Once the
+/// children have been published, the user must be able to stop them without
+/// first waiting for a network timeout or the other routes' probes.
+#[tokio::test]
+async fn bulk_stop_interrupts_prewarm_waiting_for_health() {
+    let r = rig(samples(4), slow_timing());
+    let permits = r.manager.inner.permits.clone();
+    let held = permits
+        .acquire_many(u32::try_from(permits.available_permits()).unwrap())
+        .await
+        .unwrap();
+    let m = r.manager.clone();
+    let warm = tokio::spawn(async move { m.prewarm(4, None).await });
+    assert!(
+        eventually(|| r
+            .manager
+            .snapshot()
+            .borrow()
+            .instances
+            .iter()
+            .filter(|s| s.process_running)
+            .count()
+            == 4)
+        .await
+    );
+    assert!(!warm.is_finished());
+    let done = tokio::time::timeout(Duration::from_secs(2), r.manager.stop_all(StopReason::Ui))
+        .await
+        .expect("a health check delayed Stop All")
+        .unwrap();
+    assert!(done.instances.is_empty());
+    assert!(matches!(
+        warm.await.unwrap(),
+        Err(ProxyError::Unavailable(_))
+    ));
+    assert_eq!(r.prober.total(), 0);
+    drop(held);
+    assert!(r.manager.prewarm(1, None).await.unwrap().ready);
+}
+
+#[tokio::test]
+async fn targeted_stop_interrupts_rotate_waiting_for_health() {
+    let r = rig(samples(2), slow_timing());
+    r.manager.start(connect(1, "profile-1")).await.unwrap();
+    let permits = r.manager.inner.permits.clone();
+    let held = permits
+        .acquire_many(u32::try_from(permits.available_permits()).unwrap())
+        .await
+        .unwrap();
+    let m = r.manager.clone();
+    let rotate = tokio::spawn(async move { m.rotate(slot(1), None).await });
+    assert!(
+        eventually(|| r
+            .manager
+            .snapshot()
+            .borrow()
+            .instances
+            .iter()
+            .any(|s| s.generation == 2 && s.process_running))
+        .await
+    );
+    assert!(!rotate.is_finished());
+    let done = tokio::time::timeout(
+        Duration::from_secs(2),
+        r.manager.stop(slot(1), StopReason::Ui),
+    )
+    .await
+    .expect("a health check delayed Stop")
+    .unwrap();
+    assert!(done.instances.is_empty());
+    assert!(matches!(
+        rotate.await.unwrap(),
+        Err(ProxyError::Unavailable(_))
+    ));
+    assert_eq!(r.prober.total(), 0);
+    drop(held);
+    assert!(r.manager.prewarm(1, None).await.unwrap().ready);
+}

@@ -102,7 +102,6 @@ impl ProxyOps for ProxyManager {
     }
 
     async fn start(&self, req: StartRequest) -> Result<ProxyStatus, ProxyError> {
-        let _start = self.inner.starts.read().await;
         let slot = self.inner.start_op(req).await?;
         Ok(self.inner.proxy_status(slot))
     }
@@ -124,7 +123,6 @@ impl ProxyOps for ProxyManager {
         country: Option<String>,
     ) -> Result<PrewarmResult, ProxyError> {
         let count = prewarm_count(count)?;
-        let _start = self.inner.starts.read().await;
         self.inner.prewarm_op(count, country).await
     }
 

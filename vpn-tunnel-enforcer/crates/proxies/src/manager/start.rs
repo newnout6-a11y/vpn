@@ -5,13 +5,11 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use tokio::sync::oneshot;
 use vpnte_base::types::{Engine as EngineKind, now_ms};
 
 use super::launch;
 use super::pick::{Want, matches_country, pick};
 use super::registry::{Assigned, Live, Registry, SlotState};
-use super::run::LoopCmd;
 use super::stop::Stop;
 use super::{Inner, ProxyProfile};
 use crate::health::ms;
@@ -268,7 +266,8 @@ impl Inner {
     /// `POST /start` and friends: start / connect under the slot guard, or rotate.
     pub(super) async fn start_op(self: &Arc<Self>, req: StartRequest) -> Result<Slot, ProxyError> {
         let slot = req.slot.unwrap_or(Slot::DEFAULT);
-        let _guard = self.lock_slot(slot).await;
+        let starting = self.starts.read().await;
+        let guard = self.lock_slot(slot).await;
         if self.closing.is_cancelled() {
             return Err(ProxyError::Unavailable(
                 "external proxies are shutting down".into(),
@@ -295,27 +294,45 @@ impl Inner {
             return Ok(slot);
         }
         self.start_held(slot, &req).await?;
-        // The status reflects the first probe; a caller that needs full readiness polls
-        // `/instances` (a fresh engine may need a moment before its first probe passes).
-        self.probe_now(slot).await;
-        if let Some(key) = key
-            && let Some(state) = self.reg.lock().slots.get_mut(&slot)
+        // A launched rotation has already consumed its key. A client timeout
+        // or a stop during the first probe must not allow a second rotation.
+        let interrupted = || ProxyError::Unavailable("rotation interrupted".into());
+        let (generation, waiter) = {
+            let mut reg = self.reg.lock();
+            let state = reg.slots.get_mut(&slot).ok_or_else(interrupted)?;
+            if let Some(key) = key {
+                state.remember_rotation(key.to_owned());
+            }
+            (state.generation, state.request_probe())
+        };
+        // No more spawning or identity changes: let Stop cancel a slow probe.
+        drop(guard);
+        drop(starting);
+        if let Some(waiter) = waiter {
+            waiter.await.map_err(|_| interrupted())?;
+        }
+        if !self
+            .reg
+            .lock()
+            .slots
+            .get(&slot)
+            .is_some_and(|s| s.configured && s.generation == generation)
         {
-            state.remember_rotation(key.to_owned());
+            return Err(interrupted());
         }
         Ok(slot)
     }
 
     /// Probes `slot` now, or joins the probe in flight, and waits for it.
     pub(super) async fn probe_now(&self, slot: Slot) {
-        let (tx, rx) = oneshot::channel();
-        let sent = {
-            let reg = self.reg.lock();
-            let live = reg.slots.get(&slot).and_then(|s| s.live.as_ref());
-            live.is_some_and(|l| l.probes.send(LoopCmd::Probe(Some(tx))).is_ok())
-        };
-        if sent {
-            let _ = rx.await;
+        let waiter = self
+            .reg
+            .lock()
+            .slots
+            .get(&slot)
+            .and_then(SlotState::request_probe);
+        if let Some(waiter) = waiter {
+            let _ = waiter.await;
         }
     }
 }

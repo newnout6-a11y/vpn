@@ -176,6 +176,8 @@ Rules worth knowing: a `start` of a configured running slot returns it unchanged
 without a profile is 400; a failed start leaves the slot `failed` and configured until an explicit stop;
 an explicit stop clears the profile, the sticky country and the rotation keys. A rotate answers after its first
 probe; a repeated `idempotency_key` (per slot, last 64 keys, 10 min) returns the current status without rotating.
+The key is remembered on launch. Prewarm and rotate wait for health without holding launch or slot
+guards; a stop can interrupt that wait (503) without waiting for a remote network timeout.
 A start's port must not be the control API's or another slot's and must be bindable on 127.0.0.1 (else 409). A
 stop asks the engines to end (CTRL_BREAK; sing-box and the Xray child at once), kills them after 3 s and waits
 up to 3 s more; an exit that is still not confirmed fails with 500 "engine did not exit": the slot stays `failed` with its

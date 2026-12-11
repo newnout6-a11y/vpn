@@ -136,7 +136,8 @@ impl Inner {
         count: u16,
         country: Option<String>,
     ) -> Result<PrewarmResult, ProxyError> {
-        let _batch = self.batch.lock().await;
+        let starting = self.starts.read().await;
+        let batch = self.batch.lock().await;
         if self.closing.is_cancelled() {
             return Err(ProxyError::Unavailable(
                 "external proxies are shutting down".into(),
@@ -146,7 +147,8 @@ impl Inner {
         let profiles = self.source.profiles();
         let active_vpn = self.source.active_vpn_profile_id();
         let mut used = self.reg.lock().used_profiles(None);
-        let mut started: Vec<Slot> = Vec::new();
+        let mut started = Vec::new();
+        let interrupted = || ProxyError::Unavailable("prewarm interrupted".into());
         for p in profiles
             .iter()
             .filter(|p| p.usable() && matches_country(p, filter))
@@ -161,23 +163,40 @@ impl Inner {
             self.start_held(slot, &connect(slot, p.id.clone(), country.clone()))
                 .await?;
             used.insert(p.id.clone());
-            started.push(slot);
-        }
-        let running: Vec<Slot> = {
             let reg = self.reg.lock();
-            let live = reg.slots.iter().filter(|(_, s)| s.live.is_some());
-            live.map(|(slot, _)| *slot).collect()
-        };
-        join_all(running.into_iter().map(|slot| self.probe_now(slot))).await;
+            let current = reg.slots.get(&slot).ok_or_else(interrupted)?;
+            started.push((slot, current.generation));
+        }
+        // All launches are complete. Bind requests to their current generations
+        // before letting a stop (or any later batch) through both gates.
+        let waiters: Vec<_> = self
+            .reg
+            .lock()
+            .slots
+            .values()
+            .filter_map(|s| s.request_probe())
+            .collect();
+        drop(batch);
+        drop(starting);
+        if join_all(waiters).await.iter().any(Result::is_err) {
+            return Err(interrupted());
+        }
         let now = now_ms();
         let reg = self.reg.lock();
+        if started.iter().any(|(slot, generation)| {
+            !reg.slots
+                .get(slot)
+                .is_some_and(|s| s.configured && s.generation == *generation)
+        }) {
+            return Err(interrupted());
+        }
         let instances = reg.instances(now);
         let aggregate = Aggregate::of(&instances, now);
         Ok(PrewarmResult {
             requested: u32::from(count),
             started: started
                 .iter()
-                .map(|s| reg.instance(*s, &instances))
+                .map(|(slot, _)| reg.instance(*slot, &instances))
                 .collect(),
             ready: aggregate.covers(u32::from(count)),
             instances,

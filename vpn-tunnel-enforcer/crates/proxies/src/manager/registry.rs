@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use vpnte_base::Msg;
 use vpnte_base::types::{Engine as EngineKind, UnixMs};
@@ -168,6 +168,15 @@ impl SlotState {
         self.live
             .as_ref()
             .filter(|live| self.generation == generation && !live.cancel.is_cancelled())
+    }
+
+    /// Queue the probe while the generation is known. A stop cancels this
+    /// particular receiver; never re-resolve the slot after releasing a guard.
+    pub(super) fn request_probe(&self) -> Option<oneshot::Receiver<()>> {
+        let live = self.live_of(self.generation)?;
+        let (tx, rx) = oneshot::channel();
+        live.probes.send(LoopCmd::Probe(Some(tx))).ok()?;
+        Some(rx)
     }
 
     /// Takes the live engine out and ends its tasks.
