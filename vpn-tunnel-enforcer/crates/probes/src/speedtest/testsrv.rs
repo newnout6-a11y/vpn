@@ -29,6 +29,8 @@ pub(crate) enum Reply {
     Full(u16, Vec<(&'static str, String)>, Vec<u8>),
     /// 200 with `len` bytes, written in 16 KiB pieces with `delay` between them.
     Stream { len: u64, delay: Option<Duration> },
+    /// 200 with a chunked, unknown-size body in 16 KiB pieces.
+    Chunked(u64),
     /// Never answer; `Server::closed` fires when the client goes away.
     Hang,
     /// Close the connection without a word.
@@ -290,6 +292,21 @@ async fn serve(stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
                 let stream = reader.get_mut();
                 stream.write_all(head.as_bytes()).await?;
                 send_body(stream, len, delay, shared).await?;
+            }
+            Reply::Chunked(mut left) => {
+                let stream = reader.get_mut();
+                let head = format!("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n{close}\r\n");
+                stream.write_all(head.as_bytes()).await?;
+                while left > 0 {
+                    let piece = left.min(PIECE);
+                    stream
+                        .write_all(format!("{piece:x}\r\n").as_bytes())
+                        .await?;
+                    send_body(stream, piece, None, shared).await?;
+                    stream.write_all(b"\r\n").await?;
+                    left -= piece;
+                }
+                stream.write_all(b"0\r\n\r\n").await?;
             }
             Reply::Hang => {
                 shared.hanging.notify_one();

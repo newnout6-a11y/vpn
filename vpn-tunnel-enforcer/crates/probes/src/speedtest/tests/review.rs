@@ -235,3 +235,59 @@ async fn the_first_live_frames_do_not_spike() {
         assert!(live.bps <= 4_000_000, "2 Mbit/s line: {live:?}");
     }
 }
+
+/// A throughput response is not a ping. Even without a Content-Length, reject the
+/// entire over-limit warm-up, then sample the ordinary small fallback instead.
+#[tokio::test]
+async fn oversized_latency_replies_fall_back_without_samples() {
+    let server = Server::start(|req| match req.target.as_str() {
+        "/large" => Reply::Stream {
+            len: 64 * KIB + 1,
+            delay: None,
+        },
+        "/chunked" => Reply::Chunked(64 * KIB + 1),
+        _ => ping_down_up(req),
+    })
+    .await;
+    let mut plan = plan(&server);
+    plan.latency_urls = ["/large", "/chunked", "/ping"]
+        .map(|path| server.url(path))
+        .to_vec();
+    let dials = direct_dials();
+    let client = client_for(&Via::Direct, &plan, &dials).unwrap();
+    let (stats, _) = super::super::latency::latency(&client, &plan, &dials, &|_, _| {})
+        .await
+        .expect("small fallback");
+    assert!(stats.samples > 0);
+    let requests = server.requests();
+    assert_eq!(requests[0].target, "/large");
+    assert_eq!(requests[1].target, "/chunked");
+    assert!(requests.len() >= 4, "need a warm-up and a sample");
+    assert!(requests[2..].iter().all(|r| r.target == "/ping"));
+}
+
+/// Exactly at the bound, the connection remains reusable (including chunked).
+#[tokio::test]
+async fn bounded_latency_replies_still_warm_the_connection() {
+    for chunked in [false, true] {
+        let server = Server::start(move |_| {
+            if chunked {
+                Reply::Chunked(64 * KIB)
+            } else {
+                Reply::Stream {
+                    len: 64 * KIB,
+                    delay: None,
+                }
+            }
+        })
+        .await;
+        let plan = plan(&server);
+        let dials = direct_dials();
+        let client = client_for(&Via::Direct, &plan, &dials).unwrap();
+        let (stats, _) = super::super::latency::latency(&client, &plan, &dials, &|_, _| {})
+            .await
+            .expect("response exactly at limit");
+        assert!(stats.samples > 0);
+        assert!(dials.opened() < server.requests().len() as u32);
+    }
+}
