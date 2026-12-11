@@ -1368,3 +1368,67 @@ mod dom {
         assert!(toast_kinds(&dom, &probe).is_empty());
     }
 }
+
+/// The animated layer is decorative. All three native Dioxus radio buttons still
+/// select the corresponding period and remain the only tab stops on their turn.
+#[tokio::test]
+async fn statistics_period_keeps_radio_selection_and_focus_aligned() {
+    use crate::test_support::click;
+    use dioxus::core::{AttributeValue, Mutation, Mutations};
+
+    crate::test_locales::init_locales();
+    dioxus::html::set_event_converter(Box::new(dioxus::html::SerializedHtmlEventConverter));
+    let mut dom = VirtualDom::new(|| {
+        let period = use_signal(Period::default);
+        rsx! { table::StatsPanel { stats: Stats::default(), period } }
+    });
+    let mut frame = Mutations::default();
+    dom.rebuild(&mut frame);
+    let buttons: Vec<_> = frame
+        .edits
+        .iter()
+        .filter_map(|m| match m {
+            Mutation::NewEventListener { name, id } if name == "click" => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(buttons.len(), Period::ALL.len());
+    let mut states = [(None, None, None); 3];
+    for step in [None, Some(2), Some(0), Some(1), Some(2), Some(1), Some(0)] {
+        if let Some(selected) = step {
+            click(&dom, buttons[selected]);
+            frame.edits.clear();
+            dom.render_immediate(&mut frame);
+        }
+        for edit in &frame.edits {
+            let Mutation::SetAttribute {
+                id,
+                name,
+                value: AttributeValue::Text(v),
+                ..
+            } = edit
+            else {
+                continue;
+            };
+            if let Some(i) = buttons.iter().position(|button| id == button) {
+                match *name {
+                    "aria-checked" => states[i].0 = v.parse::<bool>().ok(),
+                    "tabindex" => states[i].1 = v.parse::<i8>().ok(),
+                    "class" => {
+                        states[i].2 = Some(v.split_whitespace().any(|token| token == "is-on"))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (i, state) in states.iter().enumerate() {
+            let selected = i == step.unwrap_or(0);
+            let stop = if selected { 0 } else { -1 };
+            assert_eq!(
+                *state,
+                (Some(selected), Some(stop), Some(selected)),
+                "{step:?} button {i}"
+            );
+        }
+    }
+}

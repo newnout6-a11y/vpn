@@ -154,11 +154,13 @@ pub(super) fn StatsPanel(stats: Stats, period: Signal<Period>) -> Element {
         Panel {
             title: t!("logs.stats"),
             actions: rsx! {
-                Segmented {
-                    options,
-                    value: period(),
-                    on_change: move |p| period.set(p),
-                    label: t!("logs.period"),
+                div { class: "lg-stats-period",
+                    Segmented {
+                        options,
+                        value: period(),
+                        on_change: move |p| period.set(p),
+                        label: t!("logs.period"),
+                    }
                 }
             },
             dl { class: "lg-stats",

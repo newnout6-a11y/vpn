@@ -442,3 +442,34 @@ fn no_css_drag_region() {
         assert!(!strip_comments(&text).contains("app-region"), "{name}");
     }
 }
+
+/// A stats-only decoration, not a second control or a change to every radio group.
+#[test]
+fn period_lens_is_hit_transparent_and_scoped_to_statistics() {
+    let css = strip_comments(include_str!("../../assets/css/pages/logs.css"));
+    let (_, motion) = css
+        .split_once("@supports selector(:has(> button))")
+        .expect("fallback");
+    let (_, layer) = motion
+        .split_once("@media (prefers-reduced-motion: no-preference) and (forced-colors: none)")
+        .expect("user preferences");
+    let rules = rules_of(&css);
+    let lens = ".lg-stats-period > .w-seg::before";
+    assert!(layer.contains(lens));
+    assert!(
+        rules
+            .iter()
+            .any(|r| r.selectors.iter().any(|s| s == lens)
+                && r.get("pointer-events") == Some("none"))
+    );
+    for r in &rules {
+        if r.decls
+            .iter()
+            .any(|(k, v)| k.starts_with("--lg-period-") || v.contains("--lg-period-"))
+        {
+            for s in &r.selectors {
+                assert!(s.starts_with(".lg-stats-period > .w-seg"), "{s}");
+            }
+        }
+    }
+}
