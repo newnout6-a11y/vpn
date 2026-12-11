@@ -230,10 +230,98 @@ fn head_scanner_reads_the_page_head() {
 
 #[test]
 fn entities_are_decoded() {
+    let run = "&".repeat(32_000);
+    let text = format!("{run}&nbsp; &пример; &amp;");
+    assert_eq!(decode_entities(&text), format!("{run}\u{a0} &пример; &"));
     assert_eq!(
         decode_entities("&amp;&lt;&gt;&#39;&#x41;&#66;&nbsp;&unknown; & x &"),
         "&<>'AB\u{a0}&unknown; & x &"
     );
+}
+
+#[test]
+fn oversized_metadata_links_do_not_amplify_the_cache() {
+    let url = format!("https://site.example/{}", "a".repeat(10_000));
+    let meta = PageMeta {
+        site_name: Some("Site".into()),
+        canonical: Some(url.clone()),
+        icon: Some(url.clone()),
+        ..PageMeta::default()
+    };
+    let entry = sanitize(meta, &Url::parse(&url).unwrap(), 1);
+    assert!(entry.canonical_url.is_none() && entry.favicon_url.is_none());
+    assert_eq!(entry.site_name.as_deref(), Some("Site"));
+}
+#[test]
+fn cache_age_is_bounded_in_both_directions() {
+    for fetched in [i64::MIN, -1, 101, i64::MAX] {
+        assert!(!DomainEnrichment::empty(EnrichStatus::Ready, fetched).is_fresh(100));
+    }
+    let entry = DomainEnrichment::empty(EnrichStatus::Ready, 1);
+    assert!(entry.is_fresh(1));
+    assert!(entry.is_fresh(READY_TTL_MS));
+    assert!(!entry.is_fresh(READY_TTL_MS + 1));
+}
+
+#[test]
+fn cache_prefers_the_newest_result_across_subdomains_and_revalidates_on_open() {
+    let older = json!({"status":"ready", "title":"old", "fetchedAt":5});
+    let newer = json!({"status":"ready", "title":"new", "fetchedAt":10});
+    let inputs = json!({"entries":{
+        "www.example.org":newer,
+        "store.example.org":older,
+        "other.localhost":older,
+        "broken.example:443":older
+    }});
+    let doc = EnrichmentDoc::from_legacy(&inputs);
+    assert_eq!(doc.entries["example.org"].title.as_deref(), Some("new"));
+    assert_eq!(doc.entries.len(), 1);
+    let root = TempDir::new("enrich-reload");
+    let store = Arc::new(Store::<EnrichmentDoc>::open(root.path()));
+    store
+        .replace(serde_json::from_value(inputs).unwrap())
+        .unwrap();
+    let service = Enricher::open(store);
+    let state = service.inner.state.lock();
+    assert_eq!(state.cache.len(), 1);
+    assert_eq!(state.cache["example.org"].title.as_deref(), Some("new"));
+}
+
+#[test]
+fn cache_limits_unique_domains_after_normalizing_aliases() {
+    let mut doc = EnrichmentDoc::default();
+    for n in 0..=MAX_ENTRIES {
+        let entry = DomainEnrichment::empty(EnrichStatus::Unavailable, n as i64);
+        doc.entries
+            .insert(format!("site{n}.example"), entry.clone());
+        doc.entries.insert(format!("www.site{n}.example"), entry);
+    }
+    let checked = EnrichmentDoc::from_legacy(&serde_json::to_value(&doc).unwrap());
+    assert_eq!(checked.entries.len(), MAX_ENTRIES);
+    assert!(!checked.entries.contains_key("site0.example"));
+    let root = TempDir::new("enrich-many");
+    let store = Arc::new(Store::<EnrichmentDoc>::open(root.path()));
+    store.replace(doc).unwrap();
+    let service = Enricher::open(store);
+    let state = service.inner.state.lock();
+    assert_eq!(state.cache.len(), MAX_ENTRIES);
+    assert!(!state.cache.contains_key("site0.example"));
+}
+
+#[test]
+fn cache_keys_are_hosts_not_urls_or_local_names() {
+    for value in [
+        "site.example:443",
+        "site.example?query",
+        "site.example#fragment",
+        "site.example\\folder",
+        "sub.localhost",
+        "device.home.arpa",
+        "site..example",
+    ] {
+        assert_eq!(normalize_domain(value), None, "{value}");
+    }
+    assert_eq!(registrable("co.uk"), None);
 }
 
 /// Storage H6: old cache entries keep their results; pending ones and bad URLs are dropped.

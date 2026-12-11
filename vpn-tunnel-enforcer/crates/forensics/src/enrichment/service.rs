@@ -37,12 +37,12 @@ pub(super) struct Inner {
     pub(super) slots: Semaphore,
     revision: watch::Sender<u64>,
     /// Serialises persists so an older document never overwrites a newer one.
-    write: tokio::sync::Mutex<()>,
+    write: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Inner {
     async fn persist(self: &Arc<Self>) -> AppResult<()> {
-        let _order = self.write.lock().await;
+        let order = Arc::clone(&self.write).lock_owned().await;
         let doc = EnrichmentDoc {
             entries: self
                 .state
@@ -53,9 +53,14 @@ impl Inner {
                 .collect(),
         };
         let inner = Arc::clone(self);
-        tokio::task::spawn_blocking(move || inner.store.replace(doc))
-            .await
-            .unwrap_or_else(|err| Err(AppError::internal(err)))
+        tokio::task::spawn_blocking(move || {
+            // A cancelled async caller cannot cancel this worker. Keep its
+            // place in the queue until the actual replacement finishes.
+            let _order = order;
+            inner.store.replace(doc)
+        })
+        .await
+        .unwrap_or_else(|err| Err(AppError::internal(err)))
     }
 }
 
@@ -68,7 +73,10 @@ pub struct Enricher {
 impl Enricher {
     /// Loads the cache document.
     pub fn open(store: Arc<Store<EnrichmentDoc>>) -> Self {
-        let cache = store.snapshot().entries.into_iter().collect();
+        let cache = EnrichmentDoc::checked(store.snapshot().entries)
+            .entries
+            .into_iter()
+            .collect();
         Self {
             inner: Arc::new(Inner {
                 store,
@@ -78,7 +86,7 @@ impl Enricher {
                 }),
                 slots: Semaphore::new(MAX_CONCURRENT),
                 revision: watch::Sender::new(0),
-                write: tokio::sync::Mutex::new(()),
+                write: Arc::new(tokio::sync::Mutex::new(())),
             }),
         }
     }
@@ -115,9 +123,16 @@ impl Enricher {
     /// Queues lookups for `domains` (newest first) through `route`: registrable keys not
     /// pending and not fresh, up to [`MAX_PENDING`] in total. Must run inside a tokio runtime.
     pub fn queue(&self, domains: &[String], route: &Route) {
+        self.queue_current(domains, route, None);
+    }
+
+    fn queue_current(&self, domains: &[String], route: &Route, run: Option<u64>) {
         let now = now_ms();
         let (keys, generation, cancel) = {
             let mut state = self.inner.state.lock();
+            if run.is_some_and(|expected| expected != state.generation) {
+                return;
+            }
             let room = MAX_PENDING.saturating_sub(state.pending.len());
             let mut keys = Vec::new();
             for key in domains.iter().filter_map(|d| registrable(d)) {
@@ -149,17 +164,29 @@ impl Enricher {
 
     /// Drops the queue and aborts running lookups (setting off, route changed); the cache stays.
     pub fn disable(&self) {
-        let mut state = self.inner.state.lock();
-        state.generation += 1;
-        state.pending.clear();
-        std::mem::take(&mut state.cancel).cancel();
+        self.cancel_pending(false);
+    }
+
+    fn cancel_pending(&self, clear: bool) {
+        let (cancel, notify) = {
+            let mut state = self.inner.state.lock();
+            state.generation = state.generation.wrapping_add(1);
+            let notify = clear || !state.pending.is_empty();
+            state.pending.clear();
+            if clear {
+                state.cache.clear();
+            }
+            (std::mem::take(&mut state.cancel), notify)
+        };
+        cancel.cancel();
+        if notify {
+            self.inner.revision.send_modify(|r| *r = r.wrapping_add(1));
+        }
     }
 
     /// Aborts lookups and empties the cache (history «clear»).
     pub async fn clear(&self) -> AppResult<()> {
-        self.disable();
-        self.inner.state.lock().cache.clear();
-        self.inner.revision.send_modify(|r| *r = r.wrapping_add(1));
+        self.cancel_pending(true);
         self.inner.persist().await
     }
 
@@ -196,9 +223,12 @@ impl Enricher {
                     route.clone_from(&current.route);
                 }
                 if let (true, true, Some(egress)) = (due, current.enabled, &current.route) {
+                    let generation = this.inner.state.lock().generation;
                     let domains: Vec<String> =
                         history.list().into_iter().map(|r| r.domain).collect();
-                    this.queue(&domains, egress);
+                    if !cancel.is_cancelled() && matches!(inputs.has_changed(), Ok(false)) {
+                        this.queue_current(&domains, egress, Some(generation));
+                    }
                 }
             }
             this.disable();
@@ -260,5 +290,69 @@ async fn lookup_job(
     inner.revision.send_modify(|r| *r = r.wrapping_add(1));
     if let Err(err) = inner.persist().await {
         tracing::warn!(error = %err, "site info cache not saved");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{TempDir, eventually};
+
+    #[tokio::test]
+    async fn clear_fences_a_stale_history_list_before_it_can_requeue() {
+        let root = TempDir::new("enrich-fence");
+        let service = Enricher::open(Arc::new(Store::open(root.path())));
+        let generation = service.inner.state.lock().generation;
+        let domains = ["site.example".to_owned()];
+        let _slots = service.inner.slots.acquire_many(2).await.unwrap();
+        service.clear().await.unwrap();
+        service.queue_current(&domains, &Route::Direct, Some(generation));
+        assert!(service.inner.state.lock().pending.is_empty());
+        service.queue(&domains, &Route::Direct);
+        assert_eq!(service.inner.state.lock().pending.len(), 1);
+        service.disable();
+    }
+
+    #[tokio::test]
+    async fn clearing_waits_for_an_aborted_cache_writes_worker() {
+        let root = TempDir::new("enrich-persist");
+        let store = Arc::new(Store::<EnrichmentDoc>::open(root.path()));
+        let service = Enricher::open(Arc::clone(&store));
+        let inner = &service.inner;
+        inner.state.lock().cache.insert(
+            "site.example".into(),
+            DomainEnrichment::empty(EnrichStatus::Unavailable, now_ms()),
+        );
+        let (held, ready) = tokio::sync::oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let busy = {
+            let store = Arc::clone(&store);
+            tokio::task::spawn_blocking(move || {
+                store.update(|_| {
+                    let _ = held.send(());
+                    let _ = wait.recv_timeout(std::time::Duration::from_secs(8));
+                })
+            })
+        };
+        ready.await.unwrap();
+        let persist = {
+            let inner = Arc::clone(inner);
+            tokio::spawn(async move { inner.persist().await })
+        };
+        eventually(|| inner.write.try_lock().is_err()).await;
+        persist.abort();
+        assert!(persist.await.unwrap_err().is_cancelled());
+        let worker_retains_order = inner.write.try_lock().is_err();
+        resume.send(()).unwrap();
+        busy.await.unwrap().unwrap();
+        service.clear().await.unwrap();
+        assert!(worker_retains_order);
+        assert!(store.snapshot().entries.is_empty());
+        assert!(
+            Store::<EnrichmentDoc>::open(root.path())
+                .snapshot()
+                .entries
+                .is_empty()
+        );
     }
 }

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 use vpnte_base::types::{ProxyKind, UnixMs};
-use vpnte_core::net::{HostPort, Route};
+use vpnte_core::net::{Host, HostPort, Route};
 use vpnte_core::store::Document;
 
 use crate::domains::DomainRecord;
@@ -80,7 +80,10 @@ impl DomainEnrichment {
             EnrichStatus::Ready => READY_TTL_MS,
             EnrichStatus::Unavailable | EnrichStatus::Pending => FAILURE_TTL_MS,
         };
-        now - self.fetched_at < ttl
+        self.fetched_at >= 0
+            && now
+                .checked_sub(self.fetched_at)
+                .is_some_and(|age| (0..ttl).contains(&age))
     }
 }
 
@@ -100,23 +103,48 @@ impl EnrichmentDoc {
     /// Converts the old `domain-intelligence.json` (`{entries: {key: DomainEnrichment}}`): keeps
     /// ready / unavailable entries with a valid key, URLs re-checked, newest [`MAX_ENTRIES`].
     pub fn from_legacy(old: &Value) -> Self {
-        let mut entries: Vec<(String, DomainEnrichment)> = old
+        let entries = old
             .get("entries")
             .and_then(Value::as_object)
             .into_iter()
             .flatten()
             .filter_map(|(key, entry)| {
-                let key = registrable(key)?;
-                let mut e: DomainEnrichment = serde_json::from_value(entry.clone()).ok()?;
-                if e.status == EnrichStatus::Pending {
-                    return None;
-                }
-                e.canonical_url = e.canonical_url.filter(|u| allowed_url_str(u));
-                e.favicon_url = e.favicon_url.filter(|u| allowed_url_str(u));
-                Some((key, e))
-            })
-            .collect();
-        entries.sort_by_key(|(_, e)| std::cmp::Reverse(e.fetched_at));
+                Some((key.clone(), serde_json::from_value(entry.clone()).ok()?))
+            });
+        Self::checked(entries)
+    }
+
+    /// Apply the same invariants on reopen as on one-time import. Normalize
+    /// before limiting: otherwise aliases displace unrelated sites and an
+    /// older duplicate can overwrite the freshest result.
+    fn checked(entries: impl IntoIterator<Item = (String, DomainEnrichment)>) -> Self {
+        let now = vpnte_base::types::now_ms();
+        let mut unique = BTreeMap::<String, DomainEnrichment>::new();
+        for (raw, mut e) in entries {
+            if e.status == EnrichStatus::Pending || !(0..=now).contains(&e.fetched_at) {
+                continue;
+            }
+            let Some(key) = registrable(&raw) else {
+                continue;
+            };
+            if unique
+                .get(&key)
+                .is_some_and(|prev| prev.fetched_at >= e.fetched_at)
+            {
+                continue;
+            }
+            e.canonical_url = e.canonical_url.filter(|u| allowed_url_str(u));
+            e.favicon_url = e.favicon_url.filter(|u| allowed_url_str(u));
+            // The title may also be the fallback site name.
+            e.site_name = page::clean_text(e.site_name, 180);
+            e.title = page::clean_text(e.title, 180);
+            e.description = page::clean_text(e.description, 360);
+            unique.insert(key, e);
+        }
+        let mut entries: Vec<_> = unique.into_iter().collect();
+        entries.sort_unstable_by(|(ka, a), (kb, b)| {
+            b.fetched_at.cmp(&a.fetched_at).then_with(|| kb.cmp(ka))
+        });
         entries.truncate(MAX_ENTRIES);
         Self {
             entries: entries.into_iter().collect(),
@@ -127,20 +155,21 @@ impl EnrichmentDoc {
 /// A host worth looking up, lowercased (IDN as punycode); `None` for paths, user info, single
 /// labels, IP literals and local names.
 pub fn normalize_domain(input: &str) -> Option<String> {
-    let raw = input.trim();
-    let raw = raw.strip_suffix('.').unwrap_or(raw);
-    if raw.is_empty() || raw.contains('/') || raw.contains('@') {
+    // A history/cache key is a bare DNS name, not an origin. Reuse the
+    // resolver's IDN normalisation instead of dropping a URL path or port.
+    let Host::Name(host) = Host::parse(input).ok()? else {
         return None;
-    }
-    let url = Url::parse(&format!("https://{raw}")).ok()?;
-    let host = match url.host()? {
-        url::Host::Domain(host) => host.to_ascii_lowercase(),
-        url::Host::Ipv4(_) | url::Host::Ipv6(_) => return None,
     };
-    let local = host == "localhost"
-        || [".local", ".internal", ".lan"]
-            .iter()
-            .any(|tld| host.ends_with(tld));
+    let local = [
+        ".localhost",
+        ".local",
+        ".internal",
+        ".lan",
+        ".home",
+        ".arpa",
+    ]
+    .iter()
+    .any(|tld| host.ends_with(tld));
     (host.contains('.') && !local).then_some(host)
 }
 
@@ -148,7 +177,7 @@ pub fn normalize_domain(input: &str) -> Option<String> {
 /// keyed by: `contacts.google.com` → `google.com`.
 pub fn registrable(host: &str) -> Option<String> {
     let host = normalize_domain(host)?;
-    Some(psl::domain_str(&host).map_or_else(|| host.clone(), str::to_owned))
+    psl::domain_str(&host).map(str::to_owned)
 }
 
 /// A URL a lookup may load or keep: https on the default port, no user info, a valid host.
@@ -161,7 +190,9 @@ pub fn allowed_url(url: &Url) -> bool {
 }
 
 fn allowed_url_str(url: &str) -> bool {
-    Url::parse(url).is_ok_and(|u| allowed_url(&u))
+    // A page head is capped at 512 KiB; a link should not make every
+    // individual cache entry that large.
+    url.len() <= 8192 && Url::parse(url).is_ok_and(|u| allowed_url(&u))
 }
 
 /// Route through the local proxy at `addr` (`host:port`, or `<kind>://host:port`): the scheme

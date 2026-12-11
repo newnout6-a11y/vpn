@@ -7,7 +7,7 @@ use regex::Regex;
 use url::Url;
 use vpnte_base::types::UnixMs;
 
-use super::{DomainEnrichment, EnrichStatus, allowed_url, allowed_url_str};
+use super::{DomainEnrichment, EnrichStatus, allowed_url_str};
 
 /// Metadata found in a page head, raw (entities decoded, URLs resolved).
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -100,25 +100,32 @@ pub(super) fn decode_entities(s: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
-        let decoded = rest.find(';').filter(|&semi| semi <= 10).and_then(|semi| {
-            let name = &rest[1..semi];
-            let ch = match name {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                "nbsp" => Some('\u{a0}'),
-                _ => name
-                    .strip_prefix("#x")
-                    .or_else(|| name.strip_prefix("#X"))
-                    .map(|hex| u32::from_str_radix(hex, 16))
-                    .or_else(|| name.strip_prefix('#').map(str::parse::<u32>))
-                    .and_then(Result::ok)
-                    .and_then(char::from_u32),
-            };
-            ch.map(|c| (c, semi))
-        });
+        // Search only the accepted 10-byte entity window. Repeated literal
+        // ampersands should never rescan the entire remaining page title.
+        let decoded = rest
+            .as_bytes()
+            .iter()
+            .take(11)
+            .position(|&b| b == b';')
+            .and_then(|semi| {
+                let name = &rest[1..semi];
+                let ch = match name {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" => Some('\u{a0}'),
+                    _ => name
+                        .strip_prefix("#x")
+                        .or_else(|| name.strip_prefix("#X"))
+                        .map(|hex| u32::from_str_radix(hex, 16))
+                        .or_else(|| name.strip_prefix('#').map(str::parse::<u32>))
+                        .and_then(Result::ok)
+                        .and_then(char::from_u32),
+                };
+                ch.map(|c| (c, semi))
+            });
         match decoded {
             Some((c, semi)) => {
                 out.push(c);
@@ -160,7 +167,7 @@ pub(super) fn sanitize(meta: PageMeta, final_url: &Url, now: UnixMs) -> DomainEn
         return DomainEnrichment::empty(EnrichStatus::Unavailable, now);
     }
     let checked = |url: Option<String>| url.filter(|u| allowed_url_str(u));
-    let final_url = allowed_url(final_url).then(|| final_url.to_string());
+    let final_url = checked(Some(final_url.to_string()));
     DomainEnrichment {
         status: EnrichStatus::Ready,
         site_name: site_name.or_else(|| title.clone()),
