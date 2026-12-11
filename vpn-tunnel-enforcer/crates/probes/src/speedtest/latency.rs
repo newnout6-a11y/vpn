@@ -8,10 +8,6 @@ use url::Url;
 use super::dials::Dials;
 use super::{Plan, maths};
 
-/// Ping targets normally return an empty response or a small text page.
-/// Don't let a large answer turn a warm-up into an unmetered transfer.
-const MAX_PING_BODY: u64 = 64 * 1024;
-
 /// Latency: per URL in order, one warm-up request (name lookup, TCP and TLS set-up, not
 /// counted), then up to `plan.latency_samples` timed requests on that warm connection; the
 /// first URL with samples gives the median and the jitter, with its host. A URL whose warm-up
@@ -92,21 +88,12 @@ impl Phase<'_> {
         let opened = self.dials.opened();
         let started = Instant::now();
         let request = async {
-            let mut resp = (self.client.get(url.clone()))
+            let resp = (self.client.get(url.clone()))
                 .header(CACHE_CONTROL, "no-cache")
                 .send()
                 .await
                 .ok()?;
-            // Drain small replies to reuse the connection. Count chunks as well:
-            // a chunked response has no declared length. Never build a body buffer.
-            if resp.content_length().is_some_and(|n| n > MAX_PING_BODY) {
-                return None;
-            }
-            let mut left = MAX_PING_BODY;
-            while let Some(chunk) = resp.chunk().await.ok()? {
-                left = left.checked_sub(chunk.len() as u64)?;
-            }
-            Some(())
+            super::rounds::drain_small(resp).await.ok()
         };
         self.dials.within(self.limit.min(left), request).await??;
         let ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);

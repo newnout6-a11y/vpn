@@ -291,3 +291,38 @@ async fn bounded_latency_replies_still_warm_the_connection() {
         assert!(dials.opened() < server.requests().len() as u32);
     }
 }
+
+/// An upload endpoint returning a large page is not a valid tiny acknowledgement.
+/// Treat the upload as unmeasured, but retain the download and latency.
+#[tokio::test]
+async fn oversized_upload_replies_do_not_discard_the_download() {
+    for chunked in [false, true] {
+        let server = Server::start(move |request| match request.target.as_str() {
+            "/up" if chunked => Reply::Chunked(64 * KIB + 1),
+            "/up" => Reply::Stream {
+                len: 64 * KIB + 1,
+                delay: None,
+            },
+            _ => ping_down_up(request),
+        })
+        .await;
+        let mut plan = plan(&server);
+        plan.download_round = round(1, 1, 64, 256);
+        plan.upload_round = round(1, 1, 64, 256);
+        let (tx, rx) = watch::channel(SpeedProgress::default());
+        let result = measure(&connection(), None, &plan, &tx, &CancellationToken::new())
+            .await
+            .expect("latency and download");
+        assert!(result.download_mbps > 0.0);
+        assert!(result.latency_samples.is_some_and(|n| n > 0));
+        assert_eq!(result.upload_mbps, None);
+        assert_eq!(result.upload_streams, None);
+        assert_eq!(rx.borrow().phase, SpeedPhase::Complete);
+        let uploads = server
+            .requests()
+            .iter()
+            .filter(|r| r.method == "POST")
+            .count();
+        assert_eq!(uploads, 1);
+    }
+}

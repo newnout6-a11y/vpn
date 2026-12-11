@@ -262,6 +262,23 @@ fn measured(
     })
 }
 
+/// Latency replies and upload acknowledgements should be tiny. Drain them for
+/// connection reuse, but never allocate a whole body or turn a ping or an upload
+/// into an unmetered download. Chunked replies have no declared length.
+pub(super) async fn drain_small(mut response: reqwest::Response) -> Result<(), RoundError> {
+    const LIMIT: u64 = 64 * 1024;
+    if response.content_length().is_some_and(|n| n > LIMIT) {
+        return Err(RoundError::Transport);
+    }
+    let mut left = LIMIT;
+    while let Some(chunk) = response.chunk().await.map_err(|_| RoundError::Transport)? {
+        left = left
+            .checked_sub(chunk.len() as u64)
+            .ok_or(RoundError::Transport)?;
+    }
+    Ok(())
+}
+
 /// Lets an HTTP/1.1 connection that just finished an answer go back to the pool before the next
 /// request: hyper returns it from tasks of its own (the connection's, then the pool's), and a
 /// request that comes first opens another connection, through a session one more handshake
@@ -423,8 +440,7 @@ async fn upload_stream(
         if !resp.status().is_success() {
             return Err(RoundError::Status(resp.status().as_u16()));
         }
-        // Read the (tiny) reply so the connection is reused by the next request.
-        resp.bytes().await.map_err(|_| RoundError::Transport)?;
+        drain_small(resp).await?;
         settle().await;
         meter.add(size);
         size = next_upload_size(
