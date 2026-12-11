@@ -125,16 +125,24 @@ pub fn workspace_version(root: &Path) -> Result<String> {
         .and_then(|p| p.get("version"))
         .and_then(|v| v.as_str())
         .context("workspace Cargo.toml has no [workspace.package] version")?;
-    let parts: Vec<&str> = version.split('.').collect();
-    let numeric = parts.len() == 3
-        && parts
-            .iter()
-            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
-    ensure!(
-        numeric,
-        "workspace version `{version}` must be X.Y.Z (the installer version resource is numeric)"
-    );
+    version_parts(version).context("workspace version must also fit the installer resource")?;
     Ok(version.to_owned())
+}
+
+/// Match the updater's three canonical decimal u16 components. Names and tags
+/// must contain this same representation, not an alias of it.
+pub fn version_parts(version: &str) -> Result<[u16; 3]> {
+    let bad = || anyhow::anyhow!("expected version X.Y.Z with 16-bit components");
+    let mut parts = version.split('.');
+    let mut next = || -> Result<u16> {
+        let v = parts.next().ok_or_else(bad)?;
+        let n: u16 = v.parse().map_err(|_| bad())?;
+        ensure!(n.to_string() == v, bad());
+        Ok(n)
+    };
+    let components = [next()?, next()?, next()?];
+    ensure!(parts.next().is_none(), bad());
+    Ok(components)
 }
 
 /// `name` with [`LAB_SUFFIX`] before its extension.

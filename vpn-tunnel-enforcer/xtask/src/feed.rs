@@ -8,14 +8,14 @@
 //! against the keys compiled into the app (`crates/update/src/policy.rs`) or `--pubkey`.
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
-use crate::dist::{installer_name, service_name, workspace_version};
+use crate::dist::{installer_name, service_name, version_parts, workspace_version};
 use crate::fetch;
 use crate::manifest::{Manifest, Sha256Hex};
 
@@ -26,6 +26,10 @@ const SCHEMA: u64 = 1;
 const ENGINE_IDS: [&str; 2] = ["sing-box", "xray"];
 const FEED: &str = "update.json";
 const SIG: &str = "update.json.minisig";
+// Also used for the in-memory publication: never ship a file the app cannot read.
+// Keep in sync with crates/update/src/feed.rs. xtask has an independent workspace.
+const FEED_CAP: usize = 1 << 20;
+const SIG_CAP: usize = 4096;
 
 /// `cargo xtask feed [...]`; `args` are the words after `feed`.
 pub fn run(root: &Path, args: &[String]) -> Result<()> {
@@ -35,6 +39,14 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
     };
     let path =
         |name: &str, default: &str| value(name).map_or_else(|| root.join(default), PathBuf::from);
+    for (i, flag) in args.iter().enumerate() {
+        if flag.starts_with("--") && flag != "--verify" {
+            ensure!(
+                args.get(i + 1).is_some_and(|v| !v.starts_with("--")),
+                "{flag} needs a value"
+            );
+        }
+    }
     let out = path("--out", "target/feed");
     if args.iter().any(|a| a == "--verify") {
         return verify(root, &out, value("--pubkey"));
@@ -46,7 +58,13 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
         None => now,
     };
     let (app, service, app_version) = match value("--base") {
-        Some(base) => from_base(Path::new(base))?,
+        Some(base) => {
+            ensure!(
+                value("--dist").is_none(),
+                "--base and --dist are mutually exclusive"
+            );
+            from_base(root, Path::new(base), value("--pubkey"), seq)?
+        }
         None => from_dist(root, &path("--dist", "target/dist"), args)?,
     };
     let engines = engine_entries(
@@ -67,24 +85,27 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
     }
     let mut bytes = serde_json::to_vec_pretty(&feed)?;
     bytes.push(b'\n');
-    fs::create_dir_all(&out)?;
-    fs::write(out.join(FEED), &bytes)?;
+    ensure!(
+        bytes.len() <= FEED_CAP,
+        "feed exceeds the updater's size limit"
+    );
     let sig = sign(&bytes, seq)?;
-    fs::write(out.join(SIG), sig)?;
+    publish(root, &out, value("--pubkey"), &bytes, &sig)?;
     println!("  feed     {} (seq {seq})", out.join(FEED).display());
     verify(root, &out, value("--pubkey"))
 }
 
 /// App and service parts of an already published feed, and the app version it offers.
-fn from_base(base: &Path) -> Result<(Value, Option<Value>, String)> {
-    let feed: Value = serde_json::from_slice(
-        &fs::read(base).with_context(|| format!("read {}", base.display()))?,
-    )?;
-    ensure!(
-        feed["schema"] == SCHEMA,
-        "{}: not a schema {SCHEMA} feed",
-        base.display()
-    );
+fn from_base(
+    root: &Path,
+    base: &Path,
+    pubkey: Option<&str>,
+    seq: u64,
+) -> Result<(Value, Option<Value>, String)> {
+    // Use this same authenticated snapshot; never reopen the JSON after verifying.
+    let feed = read_verified(root, base, pubkey)?;
+    let previous = feed["seq"].as_u64().context("missing base seq")?;
+    ensure!(seq > previous, "new seq must be higher than {previous}");
     let version = feed["app"]["stable"]["version"]
         .as_str()
         .context("the base feed has no stable app version")?
@@ -116,10 +137,21 @@ fn from_dist(root: &Path, dist: &Path, args: &[String]) -> Result<(Value, Option
     );
     let mut stable =
         json!({ "version": version, "severity": severity, "notes": notes, "file": file });
+    if let Some(version) = value("--warn-below") {
+        version_parts(version).context("invalid --warn-below")?;
+    }
+    let rollback = ["--rollback-to", "--rollback-checksums", "--rollback-size"];
+    let supplied = rollback.iter().filter(|name| value(name).is_some()).count();
+    ensure!(
+        supplied == 0 || supplied == rollback.len(),
+        "rollback requires --rollback-to, --rollback-checksums and --rollback-size together"
+    );
     if let (Some(to), Some(sums_path)) = (value("--rollback-to"), value("--rollback-checksums")) {
+        version_parts(to).context("invalid --rollback-to")?;
         let size: u64 = value("--rollback-size")
             .context("--rollback-to needs --rollback-size (bytes of that installer)")?
             .parse()?;
+        ensure!(size > 0, "rollback installer cannot be empty");
         let old = checksums(Path::new(sums_path))?;
         let name = installer_name(to);
         let sha = old
@@ -195,6 +227,8 @@ fn engine_entries(root: &Path, manifest: &Path, app_version: &str, now: u64) -> 
         .iter()
         .filter(|a| !a.lab && ENGINE_IDS.contains(&a.id.as_str()));
     for archive in engines {
+        version_parts(&archive.version)
+            .with_context(|| format!("{}: invalid engine version", archive.id))?;
         let bytes = fetch::cached(root, &archive.id, &archive.url, &archive.sha256, false)?;
         let files: Vec<Value> = archive
             .files
@@ -220,11 +254,13 @@ fn engine_entries(root: &Path, manifest: &Path, app_version: &str, now: u64) -> 
 
 /// `2.0.3` -> `>=2.0.0 <2.1.0`: engine entries are meant for the app's minor series.
 fn minor_range(version: &str) -> Result<String> {
-    let mut parts = version.split('.').map(str::parse::<u32>);
-    let (Some(Ok(major)), Some(Ok(minor))) = (parts.next(), parts.next()) else {
-        bail!("app version `{version}` is not X.Y.Z");
+    let [major, minor, _] = version_parts(version)?;
+    let upper = if let Some(next) = minor.checked_add(1) {
+        format!("<{major}.{next}.0")
+    } else {
+        format!("<={major}.{minor}.{}", u16::MAX)
     };
-    Ok(format!(">={major}.{minor}.0 <{major}.{}.0", minor + 1))
+    Ok(format!(">={major}.{minor}.0 {upper}"))
 }
 
 /// A prehashed minisign signature with the key from the environment (never a prompt: a key with
@@ -242,12 +278,85 @@ fn sign(bytes: &[u8], seq: u64) -> Result<String> {
     Ok(signature.into_string())
 }
 
-/// Checks `dir/update.json` against its signature with `pubkey` or the app's compiled keys, and
-/// the parts the app relies on.
-fn verify(root: &Path, dir: &Path, pubkey: Option<&str>) -> Result<()> {
-    let bytes =
-        fs::read(dir.join(FEED)).with_context(|| format!("read {}", dir.join(FEED).display()))?;
-    let sig = fs::read_to_string(dir.join(SIG))?;
+/// Check before touching an older published pair. Stage on the destination
+/// filesystem, serializing concurrent writers. The two renames are NOT a
+/// single transaction: verify again on disk before CI copies either file.
+fn publish(root: &Path, dir: &Path, pubkey: Option<&str>, bytes: &[u8], sig: &str) -> Result<()> {
+    verified(root, bytes, sig, pubkey)?;
+    fs::create_dir_all(dir)?;
+    let stage = dir.join(".vpnte-feed.pending");
+    fs::create_dir(&stage).with_context(|| {
+        format!(
+            "cannot reserve {} for staging; check for an interrupted publication",
+            stage.display()
+        )
+    })?;
+    let mut keep_backup = false;
+    let result = (|| -> Result<()> {
+        fs::write(stage.join(FEED), bytes)?;
+        fs::write(stage.join(SIG), sig)?;
+        let had_sig = match bounded(&dir.join(SIG), SIG_CAP) {
+            Ok(old) => {
+                fs::write(stage.join("previous.sig"), old)?;
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        fs::rename(stage.join(SIG), dir.join(SIG))?;
+        if let Err(error) = fs::rename(stage.join(FEED), dir.join(FEED)) {
+            let restored = if had_sig {
+                fs::rename(stage.join("previous.sig"), dir.join(SIG))
+            } else {
+                fs::remove_file(dir.join(SIG))
+            };
+            keep_backup = had_sig && restored.is_err();
+            restored.with_context(|| {
+                format!("could not restore the signature after feed replacement failed: {error}")
+            })?;
+            return Err(error.into());
+        }
+        Ok(())
+    })();
+    for file in [FEED, SIG] {
+        let _ = fs::remove_file(stage.join(file));
+    }
+    if !keep_backup {
+        let _ = fs::remove_file(stage.join("previous.sig"));
+    }
+    // Preserve the backup if a rollback itself could not complete.
+    let _ = fs::remove_dir(&stage);
+    result
+}
+
+fn bounded(path: &Path, cap: usize) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(cap as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds the updater's size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_verified(root: &Path, path: &Path, pubkey: Option<&str>) -> Result<Value> {
+    let bytes = bounded(path, FEED_CAP).with_context(|| format!("read {}", path.display()))?;
+    let mut sibling = path.as_os_str().to_owned();
+    sibling.push(".minisig");
+    let signature = bounded(Path::new(&sibling), SIG_CAP)
+        .with_context(|| format!("read signature for {}", path.display()))?;
+    verified(root, &bytes, std::str::from_utf8(&signature)?, pubkey)
+}
+
+fn verified(root: &Path, bytes: &[u8], sig: &str, pubkey: Option<&str>) -> Result<Value> {
+    ensure!(
+        bytes.len() <= FEED_CAP && sig.len() <= SIG_CAP,
+        "feed or signature exceeds the updater's size limit"
+    );
     let keys = match pubkey {
         Some(key) => vec![key.trim().to_owned()],
         None => compiled_keys(root)?,
@@ -256,21 +365,55 @@ fn verify(root: &Path, dir: &Path, pubkey: Option<&str>) -> Result<()> {
         !keys.is_empty(),
         "no public key: pass --pubkey RW... or compile the owner's keys into the app"
     );
-    let signature = minisign::SignatureBox::from_string(&sig)?;
+    let signature = minisign::SignatureBox::from_string(sig)?;
     let verified = keys.iter().any(|key| {
         minisign::PublicKey::from_base64(key)
             .and_then(|pk| {
-                minisign::verify(&pk, &signature, Cursor::new(&bytes), true, false, false)
+                minisign::verify(&pk, &signature, Cursor::new(bytes), true, false, false)
             })
             .is_ok()
     });
-    ensure!(
-        verified,
-        "the signature of {} does not verify",
-        dir.join(FEED).display()
-    );
-    let feed: Value = serde_json::from_slice(&bytes)?;
+    ensure!(verified, "the feed signature does not verify");
+    let feed: Value = serde_json::from_slice(bytes)?;
     ensure!(feed["schema"] == SCHEMA, "unknown schema");
+    ensure!(
+        feed["seq"].is_u64()
+            && feed["app"].is_object()
+            && feed["engines"].is_array()
+            && feed["issued"].is_string(),
+        "incomplete feed"
+    );
+    for path in ["/app/stable", "/app/beta", "/service"] {
+        if let Some(entry) = feed.pointer(path).filter(|v| !v.is_null()) {
+            version_parts(
+                entry["version"]
+                    .as_str()
+                    .context("missing release version")?,
+            )?;
+        }
+    }
+    for engine in feed["engines"].as_array().context("no engines")? {
+        version_parts(
+            engine["version"]
+                .as_str()
+                .context("missing engine version")?,
+        )?;
+    }
+    for path in [
+        "/app/warn_below",
+        "/app/stable/rollback_to",
+        "/app/beta/rollback_to",
+    ] {
+        if let Some(v) = feed.pointer(path).filter(|v| !v.is_null()) {
+            version_parts(v.as_str().context("invalid version field")?)?;
+        }
+    }
+    Ok(feed)
+}
+
+/// Checks the pair as it will be published, without signing or changing either file.
+fn verify(root: &Path, dir: &Path, pubkey: Option<&str>) -> Result<()> {
+    let feed = read_verified(root, &dir.join(FEED), pubkey)?;
     let seq = feed["seq"].as_u64().context("no seq")?;
     let app = feed["app"]["stable"]["version"].as_str().unwrap_or("-");
     let engines: Vec<String> = feed["engines"]
@@ -322,48 +465,4 @@ fn rfc3339(secs: u64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dates_ranges_and_checksums() {
-        assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
-        assert_eq!(rfc3339(1_794_484_800), "2026-11-12T12:00:00Z");
-        assert_eq!(minor_range("2.0.3").unwrap(), ">=2.0.0 <2.1.0");
-        assert!(minor_range("2").is_err());
-        let dir = std::env::temp_dir().join(format!("xtask-feed-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let sha = Sha256Hex::of(b"x").to_string();
-        fs::write(dir.join("checksums.txt"), format!("{sha}  a.exe\n")).unwrap();
-        let sums = checksums(&dir.join("checksums.txt")).unwrap();
-        assert_eq!(sums["a.exe"], sha);
-        fs::write(dir.join("a.exe"), b"x").unwrap();
-        assert_eq!(
-            release_file(&dir, &sums, "a.exe", "2.0.1").unwrap()["size"],
-            1
-        );
-        fs::write(dir.join("a.exe"), b"y").unwrap();
-        assert!(release_file(&dir, &sums, "a.exe", "2.0.1").is_err());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// A feed signed here verifies with the matching public key only (the app runs the same
-    /// prehashed check through minisign-verify).
-    #[test]
-    fn a_signed_feed_verifies() {
-        let pair = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
-        let dir = std::env::temp_dir().join(format!("xtask-feed-sig-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let feed = json!({ "schema": 1, "seq": 9, "issued": rfc3339(0),
-            "app": { "stable": null }, "engines": [] });
-        let bytes = serde_json::to_vec(&feed).unwrap();
-        fs::write(dir.join(FEED), &bytes).unwrap();
-        let sig = minisign::sign(None, &pair.sk, Cursor::new(&bytes), Some("t"), None).unwrap();
-        fs::write(dir.join(SIG), sig.into_string()).unwrap();
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        assert!(verify(root, &dir, Some(&pair.pk.to_base64())).is_ok());
-        let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
-        assert!(verify(root, &dir, Some(&other.pk.to_base64())).is_err());
-        let _ = fs::remove_dir_all(&dir);
-    }
-}
+mod tests;

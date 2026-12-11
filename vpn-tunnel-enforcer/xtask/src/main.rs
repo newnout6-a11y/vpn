@@ -41,7 +41,8 @@ cargo xtask <command>
        [--notes-ru FILE] [--notes-en FILE] [--warn-below V] [--rollback-to V --rollback-checksums FILE
        --rollback-size N] [--pubkey RW...]
                         build the signed update feed (update.json + update.json.minisig, default target/feed)
-                        with the key in UPDATE_SIGNING_KEY (+ UPDATE_SIGNING_PASSWORD); --verify checks one
+                        with the key in UPDATE_SIGNING_KEY (+ UPDATE_SIGNING_PASSWORD); --verify checks one.
+                        --base verifies the adjacent .minisig first and requires a newer sequence.
 ";
 
 fn main() -> Result<()> {
