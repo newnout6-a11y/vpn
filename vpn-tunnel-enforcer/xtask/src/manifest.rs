@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -107,6 +108,26 @@ impl Sha256Hex {
     /// Digest of `bytes`.
     pub fn of(bytes: &[u8]) -> Self {
         Self(Sha256::digest(bytes).into())
+    }
+
+    /// The length and digest come from the same streamed read, not separate
+    /// snapshots. Avoid loading large installers and portable ZIPs into RAM.
+    pub fn file(path: &Path) -> Result<(Self, u64)> {
+        let mut file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let mut digest = Sha256::new();
+        let mut bytes = 0;
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+            };
+            digest.update(&buf[..n]);
+            bytes += n as u64;
+        }
+        Ok((Self(digest.finalize().into()), bytes))
     }
 }
 
@@ -317,6 +338,7 @@ pub fn verify_stage(stage: &Path, expected: &BTreeMap<String, Expect>) -> Result
 }
 
 /// SHA-256 of every file under `dir`, keyed by relative path with forward slashes.
+#[cfg(any(windows, test))]
 pub fn tree_hashes(dir: &Path) -> Result<BTreeMap<String, Sha256Hex>> {
     let mut found = BTreeMap::new();
     let mut problems = Vec::new();
@@ -340,18 +362,31 @@ fn walk(
     for entry in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
         let entry = entry?;
         empty = false;
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("non-Unicode entry in {}", dir.display()))?;
         let rel = if prefix.is_empty() {
             name
         } else {
             format!("{prefix}/{name}")
         };
-        if entry.file_type()?.is_dir() {
+        let kind = entry.file_type()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const REPARSE_POINT: u32 = 0x400;
+            if entry.metadata()?.file_attributes() & REPARSE_POINT != 0 {
+                problems.push(format!("unexpected reparse point: {rel}"));
+                continue;
+            }
+        }
+        if kind.is_dir() {
             walk(&entry.path(), &rel, found, problems)?;
+        } else if kind.is_file() {
+            found.insert(rel, Sha256Hex::file(&entry.path())?.0);
         } else {
-            let bytes = fs::read(entry.path())
-                .with_context(|| format!("read {}", entry.path().display()))?;
-            found.insert(rel, Sha256Hex::of(&bytes));
+            problems.push(format!("not a regular stage file: {rel}"));
         }
     }
     if empty && !prefix.is_empty() {
@@ -591,6 +626,16 @@ mod tests {
         fs::write(stage.join("resources/a.exe"), b"pinned").unwrap();
         fs::remove_file(stage.join("resources/sing-box-old.exe")).unwrap();
         verify_stage(&stage, &exact).unwrap();
+        let hashes = tree_hashes(&stage).unwrap();
+        assert_eq!(hashes["resources/a.exe"], Sha256Hex::of(b"pinned"));
+        #[cfg(unix)]
+        {
+            // A local, temporary alias must not become an extra staged payload.
+            let alias = stage.join("alias.exe");
+            std::os::unix::fs::symlink(stage.join("App.exe"), &alias).unwrap();
+            assert!(tree_hashes(&stage).is_err());
+            fs::remove_file(alias).unwrap();
+        }
         fs::create_dir_all(stage.join("empty")).unwrap();
         let err = format!("{:#}", verify_stage(&stage, &exact).unwrap_err());
         assert!(err.contains("unexpected empty directory: empty"), "{err}");
@@ -665,5 +710,19 @@ mod tests {
         fs::write(stage.join("licenses/n.txt"), b"edited\r\n").unwrap();
         assert!(verify_stage(&stage, &expected).is_err());
         fs::remove_dir_all(&stage).unwrap();
+    }
+
+    #[test]
+    fn streamed_file_digest_covers_partial_and_full_buffers() {
+        let dir = crate::smoke_process::Scratch::new().unwrap();
+        let file = dir.path().join("installer.exe");
+        for size in [0, 1, 65_535, 65_536, 65_537, 213_871] {
+            let data: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
+            fs::write(&file, &data).unwrap();
+            assert_eq!(
+                Sha256Hex::file(&file).unwrap(),
+                (Sha256Hex::of(&data), size as u64)
+            );
+        }
     }
 }

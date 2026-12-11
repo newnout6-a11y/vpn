@@ -185,12 +185,13 @@ fn release_file(
     let sha = sums
         .get(name)
         .with_context(|| format!("checksums.txt does not list {name}"))?;
-    let bytes = fs::read(dist.join(name)).with_context(|| format!("read {name}"))?;
+    let (digest, size) = Sha256Hex::file(&dist.join(name))?;
+    ensure!(size > 0, "{name} is empty");
     ensure!(
-        Sha256Hex::of(&bytes).to_string() == *sha,
+        digest.to_string() == *sha,
         "{name} does not match checksums.txt"
     );
-    Ok(json!({ "name": name, "size": bytes.len(), "sha256": sha,
+    Ok(json!({ "name": name, "size": size, "sha256": sha,
         "urls": [format!("{REPO}/releases/download/v{version}/{name}")] }))
 }
 

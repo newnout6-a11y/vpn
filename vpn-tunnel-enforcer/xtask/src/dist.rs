@@ -236,9 +236,10 @@ fn stage_all(root: &Path, manifest: &Manifest, bin_dir: &Path, stage: &Path) -> 
     }
     for (staged, built) in BUILT {
         let source = bin_dir.join(built);
-        let data = fs::read(&source)
-            .with_context(|| format!("build output {} is missing", source.display()))?;
-        put(staged, &data)?;
+        let target = stage.join(staged);
+        fs::create_dir_all(target.parent().context("staged output has no parent")?)?;
+        fs::copy(&source, &target)
+            .with_context(|| format!("stage build output {}", source.display()))?;
     }
     Ok(())
 }
@@ -269,9 +270,10 @@ fn write_portable<'a>(
     let file = fs::File::create(out).with_context(|| format!("create {}", out.display()))?;
     let mut zip = zip::ZipWriter::new(file);
     for name in names {
-        let data = fs::read(stage.join(name)).with_context(|| format!("read staged {name}"))?;
+        let mut source =
+            fs::File::open(stage.join(name)).with_context(|| format!("open staged {name}"))?;
         zip.start_file(format!("{PORTABLE_ROOT}/{name}"), options)?;
-        zip.write_all(&data)?;
+        std::io::copy(&mut source, &mut zip).with_context(|| format!("archive {name}"))?;
     }
     zip.finish()?.flush().context("write the portable archive")
 }
@@ -285,7 +287,7 @@ fn write_checksums(dist: &Path) -> Result<()> {
     names.sort();
     let mut text = String::new();
     for name in names {
-        let digest = Sha256Hex::of(&fs::read(dist.join(&name))?);
+        let (digest, _) = Sha256Hex::file(&dist.join(&name))?;
         text.push_str(&format!("{digest}  {name}\n"));
     }
     fs::write(dist.join("checksums.txt"), text).context("write checksums.txt")

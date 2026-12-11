@@ -1,13 +1,33 @@
 //! Pinned downloads: `target/download-cache/<sha256>.<ext>` is fetched once and verified before every use; zip
 //! members are read by exact name and checked against their own pin before anything is written.
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::{self, Cursor, Read};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 use zip::ZipArchive;
 
 use crate::manifest::{Download, RelPath, Sha256Hex};
+
+// Existing network archive limit and the updater's per-member limit.
+// Apply them to the local download cache and the actual uncompressed stream too.
+const ARCHIVE_CAP: u64 = 256 << 20;
+const MEMBER_CAP: u64 = 256 << 20;
+
+fn limited(source: impl Read, cap: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let limit = cap
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("invalid byte limit"))?;
+    source.take(limit).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "size exceeds limit",
+        ));
+    }
+    Ok(bytes)
+}
 
 /// An opened, verified zip archive held in memory.
 pub type Zip = ZipArchive<Cursor<Vec<u8>>>;
@@ -70,7 +90,19 @@ fn fetch_pinned(root: &Path, pin: &Pin<'_>, offline: bool) -> Result<Vec<u8>> {
     } = *pin;
     let cache = root.join("target/download-cache");
     let path = cache.join(format!("{sha256}.{}", pin.ext));
-    if let Ok(bytes) = fs::read(&path) {
+    let cap = pin.size.unwrap_or(ARCHIVE_CAP);
+    let read_cached = || -> io::Result<_> {
+        let file = fs::File::open(&path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() > cap {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected cached file size or type",
+            ));
+        }
+        limited(file, cap)
+    };
+    if let Ok(bytes) = read_cached() {
         if pin.matches(&bytes) {
             return Ok(bytes);
         }
@@ -82,6 +114,7 @@ fn fetch_pinned(root: &Path, pin: &Pin<'_>, offline: bool) -> Result<Vec<u8>> {
     if offline {
         bail!("{id}: not in the download cache and --offline was given");
     }
+    let read_limit = cap.checked_add(1).context("invalid download size")?;
     println!("  download {id} <- {url}");
     let bytes = ureq::get(url)
         .call()
@@ -89,9 +122,13 @@ fn fetch_pinned(root: &Path, pin: &Pin<'_>, offline: bool) -> Result<Vec<u8>> {
         .body_mut()
         .with_config()
         // One byte over the pinned size is enough to refuse a different file.
-        .limit(pin.size.map_or(256 * 1024 * 1024, |size| size + 1))
+        .limit(read_limit)
         .read_to_vec()
         .with_context(|| format!("read {url}"))?;
+    ensure!(
+        bytes.len() as u64 <= cap,
+        "{id}: download exceeds {cap} bytes"
+    );
     if let Some(size) = pin.size {
         ensure!(
             bytes.len() as u64 == size,
@@ -120,12 +157,18 @@ pub fn member(zip: &mut Zip, id: &str, path: &RelPath, sha256: &Sha256Hex) -> Re
     let index = zip
         .index_for_name(path.as_str())
         .with_context(|| format!("{id}: {path} is missing in the archive"))?;
-    let mut entry = zip.by_index(index)?;
+    let entry = zip.by_index(index)?;
     ensure!(!entry.is_dir(), "{id}: {path} is a directory");
-    let mut data = Vec::with_capacity(usize::try_from(entry.size()).unwrap_or(0));
-    entry
-        .read_to_end(&mut data)
-        .with_context(|| format!("{id}: read {path}"))?;
+    let size = entry.size();
+    ensure!(
+        size <= MEMBER_CAP,
+        "{id}: {path} exceeds the member size limit"
+    );
+    let data = limited(entry, size).with_context(|| format!("{id}: read {path}"))?;
+    ensure!(
+        data.len() as u64 == size,
+        "{id}: {path} member size mismatch"
+    );
     let actual = Sha256Hex::of(&data);
     ensure!(
         actual == *sha256,
@@ -173,5 +216,35 @@ mod tests {
         fs::write(&cached, b"swapped file").unwrap();
         assert!(download(&root, &file, true).is_err());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn exact_limit_is_accepted_but_a_matching_prefix_is_not() {
+        let mut bytes = Cursor::new(b"abcde");
+        assert!(limited(&mut bytes, 3).is_err());
+        assert_eq!(bytes.position(), 4);
+        assert_eq!(limited(Cursor::new(b"abc"), 3).unwrap(), b"abc");
+        assert!(limited(io::empty(), u64::MAX).is_err());
+    }
+
+    #[test]
+    fn archive_member_requires_the_expected_name_and_digest() {
+        use std::io::Write;
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .start_file("engine.exe", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"fixture").unwrap();
+        let data = writer.finish().unwrap().into_inner();
+        let mut archive = open("fixture", data).unwrap();
+        let path = RelPath::try_from("engine.exe".to_owned()).unwrap();
+        let wrong = RelPath::try_from("other.exe".to_owned()).unwrap();
+        let pin = Sha256Hex::of(b"fixture");
+        assert_eq!(
+            member(&mut archive, "fixture", &path, &pin).unwrap(),
+            b"fixture"
+        );
+        assert!(member(&mut archive, "fixture", &wrong, &pin).is_err());
+        assert!(member(&mut archive, "fixture", &path, &Sha256Hex::of(b"other")).is_err());
     }
 }
