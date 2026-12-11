@@ -1,7 +1,7 @@
 //! Server detail: basics, device persona and uTLS fingerprint, TLS tricks, group context, location,
 //! the passive endpoint probe, the live check, key export. It renders from the live snapshot by id (S-20)
-//! and its body is keyed by the server id: closing the dialog or switching the server drops the
-//! probe, the geo lookup and a running live check.
+//! and its body is keyed by the current endpoint and key, not just the row ID: closing the
+//! dialog or replacing the key drops its probes, QR code and running live check.
 use std::time::Duration;
 
 use dioxus::prelude::*;
@@ -11,8 +11,8 @@ use vpnte_base::types::ClientDevice;
 use super::actions::{Actions, save_key_label};
 use super::live::LiveCheckPanel;
 use super::model::{
-    ArchiveReason, GeoInfo, GroupSource, GroupStatus, LatencyStats, ProbeReport, TricksChoice,
-    TricksView,
+    ArchiveReason, GeoInfo, GroupSource, GroupStatus, LatencyStats, ProbeReport, ServerView,
+    TricksChoice, TricksView,
 };
 use super::present::{
     DEVICES, device_label, displayed_ping, fingerprint, group_of, group_status_key,
@@ -47,6 +47,12 @@ async fn with_deadline<T>(
         Ok(Err(err)) if err.kind == vpnte_base::ErrorKind::Cancelled => None,
         Ok(Err(_)) | Err(_) => Some(Read::Failed),
     }
+}
+
+/// The digest alone can be zero (unreadable key); endpoint changes must still remount.
+/// Deliberately omit the editable name, ping and other constantly updating display facts.
+fn detail_key(s: &ServerView) -> String {
+    format!("{:?}", (&s.id, s.key_tag, &s.protocol, &s.host, s.port))
 }
 
 #[component]
@@ -118,8 +124,9 @@ pub(crate) fn ServerDetail() -> Element {
             close_label: t!("common.close"),
             size: ModalSize::Lg,
             footer,
-            if let Some(id) = id {
-                DetailBody { key: "{id}", id }
+            // Dioxus diffs keys on fragment children, so keep this a zero-or-one item list.
+            for current in server.iter() {
+                DetailBody { key: "{detail_key(current)}", id: current.id.clone() }
             }
         }
     }
@@ -129,42 +136,13 @@ pub(crate) fn ServerDetail() -> Element {
 fn DetailBody(id: String) -> Element {
     let actions = use_context::<Actions>();
     let store = actions.store;
-    // Hooks first: the server can vanish from the snapshot between two renders.
-    let geo_off = store.view.peek().geo_lookup_disabled;
-    let mut probe = use_signal(|| Read::<ProbeReport>::Running);
-    let mut geo = use_signal(|| {
-        if geo_off {
-            Read::Done(None)
-        } else {
-            Read::<Option<GeoInfo>>::Running
-        }
-    });
-    use_hook({
-        let (api, id) = (actions.api.clone(), id.clone());
-        move || {
-            let (probe_api, probe_id) = (api.clone(), id.clone());
-            spawn(async move {
-                if let Some(read) =
-                    with_deadline(PROBE_UI_TIMEOUT, probe_api.probe(&probe_id)).await
-                {
-                    probe.set(read);
-                }
-            });
-            if !geo_off {
-                spawn(async move {
-                    if let Some(read) = with_deadline(PROBE_UI_TIMEOUT, api.geo(&id)).await {
-                        geo.set(read);
-                    }
-                });
-            }
-        }
-    });
     let view = store.view.read();
     let Some(server) = view.servers.iter().find(|s| s.id == id).cloned() else {
         return rsx! {};
     };
     let group = group_of(&view, &server).cloned();
     let tunnel_running = view.tunnel_running;
+    let geo_off = view.geo_lookup_disabled;
     let connected = tunnel_running && view.active_id.as_deref() == Some(id.as_str());
     drop(view);
     let live_ping = store
@@ -229,8 +207,17 @@ fn DetailBody(id: String) -> Element {
                     }
                 }
             }
-            GeoCard { geo: geo(), country: server.country.clone(), geo_off }
-            ProbeCards { probe: probe(), tunnel_running }
+            // Only restart the privacy-sensitive reads when consent changes, not an
+            // unrelated explicit live check or the editor.
+            for disabled in [geo_off] {
+                PassiveCards {
+                    key: "{disabled}",
+                    id: id.clone(),
+                    country: server.country.clone(),
+                    geo_off: disabled,
+                    tunnel_running,
+                }
+            }
             LiveCheckPanel { id: id.clone() }
             // The provider's `hide-settings`: no QR code either (the backend refuses it too).
             if !server.config_hidden {
@@ -380,6 +367,53 @@ pub(super) fn TricksRow(id: String, connected: bool) -> Element {
                 }
             }
         }
+    }
+}
+
+/// Dropped when the endpoint or lookup policy changes. The passive probe can carry
+/// an ASN, so it belongs to the same lifetime as the explicit geo lookup.
+#[component]
+fn PassiveCards(
+    id: String,
+    country: Option<String>,
+    geo_off: bool,
+    tunnel_running: bool,
+) -> Element {
+    let actions = use_context::<Actions>();
+    let mut probe = use_signal(|| Read::<ProbeReport>::Running);
+    let mut geo = use_signal(|| {
+        if geo_off {
+            Read::Done(None)
+        } else {
+            Read::<Option<GeoInfo>>::Running
+        }
+    });
+    use_hook({
+        let (api, id) = (actions.api.clone(), id.clone());
+        move || {
+            let (probe_api, probe_id) = (api.clone(), id.clone());
+            spawn(async move {
+                if let Some(mut read) =
+                    with_deadline(PROBE_UI_TIMEOUT, probe_api.probe(&probe_id)).await
+                {
+                    if geo_off && let Read::Done(report) = &mut read {
+                        report.asn = None;
+                    }
+                    probe.set(read);
+                }
+            });
+            if !geo_off {
+                spawn(async move {
+                    if let Some(read) = with_deadline(PROBE_UI_TIMEOUT, api.geo(&id)).await {
+                        geo.set(read);
+                    }
+                });
+            }
+        }
+    });
+    rsx! {
+        GeoCard { geo: geo(), country, geo_off }
+        ProbeCards { probe: probe(), tunnel_running }
     }
 }
 

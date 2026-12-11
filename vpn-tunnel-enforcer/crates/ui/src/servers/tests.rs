@@ -25,6 +25,8 @@ use super::live_model::*;
 use super::model::*;
 use crate::test_support::click;
 
+mod refresh;
+
 type Reply<T> = oneshot::Receiver<AppResult<T>>;
 /// A key check's queued run: the stages and results it streams, then its held answer.
 pub(super) type CheckAllRun = (
@@ -49,6 +51,9 @@ impl Drop for Track {
 pub(super) struct FakeApi {
     state: watch::Sender<ServersView>,
     live: RefCell<VecDeque<Reply<LiveCheck>>>,
+    probes: RefCell<VecDeque<Reply<ProbeReport>>>,
+    locations: RefCell<VecDeque<Reply<Option<GeoInfo>>>>,
+    pending_history: RefCell<Option<Reply<Vec<LiveCheck>>>>,
     history: RefCell<VecDeque<AppResult<Vec<LiveCheck>>>>,
     batch: RefCell<VecDeque<Reply<BatchResult>>>,
     batch_token: RefCell<Option<CancellationToken>>,
@@ -243,10 +248,12 @@ impl ServersApi for FakeApi {
         unused()
     }
     async fn probe(&self, _: &str) -> AppResult<ProbeReport> {
-        unused()
+        let reply = self.probes.borrow_mut().pop_front();
+        held(reply, self.dropped.clone()).await
     }
     async fn geo(&self, _: &str) -> AppResult<Option<GeoInfo>> {
-        unused()
+        let reply = self.locations.borrow_mut().pop_front();
+        held(reply, self.dropped.clone()).await
     }
     async fn live_check(
         &self,
@@ -258,6 +265,9 @@ impl ServersApi for FakeApi {
         held(reply, self.dropped.clone()).await
     }
     async fn live_history(&self, _: &str) -> AppResult<Vec<LiveCheck>> {
+        if let Some(reply) = self.pending_history.take() {
+            return held(Some(reply), self.dropped.clone()).await;
+        }
         self.history
             .borrow_mut()
             .pop_front()
@@ -317,6 +327,9 @@ pub(super) fn fake() -> Rc<FakeApi> {
     Rc::new(FakeApi {
         state: watch::Sender::new(ServersView::default()),
         live: RefCell::default(),
+        probes: RefCell::default(),
+        locations: RefCell::default(),
+        pending_history: RefCell::default(),
         history: RefCell::default(),
         batch: RefCell::default(),
         batch_token: RefCell::default(),

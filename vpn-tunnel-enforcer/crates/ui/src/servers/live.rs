@@ -3,6 +3,7 @@
 //! dialog or «Отмена» drops it, which aborts the probe; an aborted check is never stored, so
 //! there is no partial single result. Progress comes on the run's own channel (no request ids,
 //! no sequence fences); a history reload never touches a running check (L-7).
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use dioxus::core::Task;
@@ -14,7 +15,7 @@ use super::actions::Actions;
 use super::api::ServersApi;
 use super::live_model::{LiveCheck, LiveMode, LiveProgress};
 use super::live_present::{
-    Dot, findings_tone, format_mbps, history_merge, progress_step, throughput_badge,
+    Dot, HISTORY_CAP, findings_tone, format_mbps, history_merge, progress_step, throughput_badge,
 };
 use super::present::local_stamp;
 use super::report::LiveReport;
@@ -74,7 +75,13 @@ impl LiveCtl {
                     if result.peek().is_none() {
                         result.set(items.first().cloned());
                     }
-                    history.set(items);
+                    // Checks may have completed while this read (or a failed first
+                    // attempt) was pending. Keep those newer receipts ahead of the snapshot.
+                    let mut current = history.write();
+                    current.extend(items);
+                    let mut seen = HashSet::new();
+                    current.retain(|check| seen.insert(check.id.clone()));
+                    current.truncate(HISTORY_CAP);
                     history_state.set(History::Ready);
                 }
                 Err(err) if err.kind == ErrorKind::Cancelled => {}
