@@ -316,3 +316,81 @@ async fn an_hwid_bound_subscription_is_added_after_the_click() {
     assert_eq!(groups, 1, "the new subscription group sends the HWID");
     assert_eq!(shared.backend.servers.read(|d| d.profiles.len()), 1);
 }
+
+#[tokio::test]
+async fn already_matching_windows_registration_is_saved_on_finish() {
+    let (shared, _, os, _dir) = setup("wizard-already-on", false, FakeAutostart::default());
+    *os.present.lock() = true;
+    let mut picked = choices(Connection::LocalProxy, Routing::Soft);
+    picked.autostart = true;
+    WizardService(shared.clone()).finish(picked).await.unwrap();
+    assert!(shared.backend.settings.read(|s| s.autostart));
+    assert!(*os.present.lock());
+}
+
+#[tokio::test]
+async fn user_disabled_startup_never_leaves_a_partial_wizard_change() {
+    for original in [false, true] {
+        let fake = FakeAutostart {
+            user_off: true,
+            ..Default::default()
+        };
+        let (shared, tunnel, os, _dir) = setup("wizard-user-off", false, fake);
+        *os.present.lock() = original;
+        let mut picked = choices(Connection::LocalProxy, Routing::Soft);
+        picked.autostart = true;
+        picked.kill_switch = KillSwitchLevel::Standard;
+        let err = WizardService(shared.clone())
+            .finish(picked)
+            .await
+            .unwrap_err();
+        assert_eq!(err.user_msg().key, "winnet.autostart.disabledByUser");
+        assert_eq!(*os.present.lock(), original);
+        assert_eq!(*tunnel.level.lock(), KillSwitchLevel::Off);
+        assert!(
+            !shared
+                .backend
+                .settings
+                .read(|s| s.autostart || s.first_run_complete)
+        );
+        shared.backend.shutdown.cancel();
+    }
+}
+
+#[tokio::test]
+async fn unreadable_windows_registration_is_not_removed_on_a_guess() {
+    let fake = FakeAutostart {
+        fail_read: true,
+        ..Default::default()
+    };
+    let (shared, _, os, _dir) = setup("wizard-unreadable", false, fake);
+    *os.present.lock() = true;
+    let err = WizardService(shared.clone())
+        .finish(choices(Connection::LocalProxy, Routing::Soft))
+        .await
+        .unwrap_err();
+    assert_eq!(err.user_msg().key, "winnet.autostart.stateUnknown");
+    assert!(*os.present.lock());
+    assert!(!shared.backend.settings.read(|s| s.first_run_complete));
+}
+
+#[tokio::test]
+async fn a_failed_disconnect_after_off_restores_the_previous_level() {
+    let (shared, tunnel, _, _dir) = setup("wizard-disconnect", true, FakeAutostart::default());
+    shared
+        .backend
+        .protection
+        .update(|d| d.settings.level = KillSwitchLevel::Standard)
+        .unwrap();
+    *tunnel.level.lock() = KillSwitchLevel::Standard;
+    tunnel
+        .fail_after_level
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = WizardService(shared.clone())
+        .finish(choices(Connection::LocalProxy, Routing::Soft))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Network);
+    assert_eq!(*tunnel.level.lock(), KillSwitchLevel::Standard);
+    assert!(!shared.backend.settings.read(|s| s.first_run_complete));
+}

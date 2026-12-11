@@ -63,8 +63,9 @@ pub async fn apply_autostart(shared: &Arc<Shared>, on: bool) -> AppResult<bool> 
     let worker = shared.clone();
     let state = blocking(move || {
         let settings = &worker.backend.settings;
-        let previous = settings.read(|s| s.autostart);
         let os = Os(worker.autostart.as_ref());
+        settings.require_writable()?;
+        let previous = configured(read_registered(&os)?);
         autostart::set_checked(&os, previous, on, |value| {
             settings.update(|s| s.autostart = value)
         })?;
@@ -87,6 +88,74 @@ pub async fn apply_autostart(shared: &Arc<Shared>, on: bool) -> AppResult<bool> 
         )),
         s => Ok(effective(s)),
     }
+}
+
+/// A disabled entry still belongs to the user. An unknown read is neither
+/// absence nor permission to recreate or erase the Run value on rollback.
+fn configured(state: AutostartState) -> bool {
+    matches!(
+        state,
+        AutostartState::Present { matches_exe: true }
+            | AutostartState::DisabledByUser { matches_exe: true }
+    )
+}
+
+fn read_registered(os: &Os<'_>) -> AppResult<AutostartState> {
+    os.read().map_err(|err| {
+        AppError::msg(
+            ErrorKind::Internal,
+            Msg::new("winnet.autostart.stateUnknown"),
+        )
+        .with_source(err)
+    })
+}
+
+/// The wizard writes its settings only after the optional key import. Until
+/// then stage just the verified Run change and remember the OS state to undo.
+/// A user-disabled entry stays disabled and is not silently re-enabled.
+pub(super) async fn stage_autostart(
+    shared: &Arc<Shared>,
+    enabled: bool,
+) -> AppResult<(Option<bool>, bool)> {
+    use autostart::{AutostartError, Step};
+    let target = shared.autostart.clone();
+    let result = blocking(move || {
+        let os = Os(target.as_ref());
+        let before = read_registered(&os)?;
+        if effective(before) == enabled {
+            return Ok((None, configured(before)));
+        }
+        if enabled && let Some(msg) = before.hint() {
+            return Err(AppError::conflict(msg));
+        }
+        let previous = configured(before);
+        // The user may have disabled startup in Task Manager while the Run
+        // value was absent. Treat a newly observed disable as failed finish
+        // and have set_checked put the previous registration back.
+        match autostart::set_checked(&os, previous, enabled, |expected| {
+            let after = read_registered(&os)?;
+            if effective(after) != expected {
+                return Err(AppError::conflict(
+                    after
+                        .hint()
+                        .unwrap_or_else(|| Msg::new("winnet.autostart.stateUnknown")),
+                ));
+            }
+            Ok(())
+        }) {
+            Ok(()) => Ok((Some(previous), enabled)),
+            Err(AutostartError::Unchanged(Step::Persist(err))) => Err(*err),
+            Err(err) => Err(err.into()),
+        }
+    })
+    .await;
+    let shown = if result.is_ok() {
+        Some(enabled)
+    } else {
+        read_autostart(shared).await
+    };
+    shared.touch(|l| l.autostart = shown);
+    result
 }
 
 /// Reads the `Run` value for the page (on the blocking pool); `None` when unreadable.
@@ -134,6 +203,7 @@ impl AutostartOs for Os<'_> {
 pub async fn set_kill_switch_level(shared: &Arc<Shared>, level: KillSwitchLevel) -> AppResult<()> {
     let shared = shared.clone();
     detached(async move {
+        let _writes = shared.writes.lock().await;
         let tunnel = shared.backend.tunnel()?;
         let result = tunnel.set_kill_switch_level(level).await;
         shared.dirty.notify_one();

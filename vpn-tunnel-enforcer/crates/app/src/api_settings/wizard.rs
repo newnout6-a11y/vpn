@@ -169,9 +169,9 @@ impl WizardApi for WizardService {
 /// What `finish` changed before a later step failed (undone in reverse order).
 #[derive(Default)]
 struct Applied {
-    /// The level that was in force before.
-    level: Option<KillSwitchLevel>,
-    /// The autostart Windows had before (the stored value when it could not be read).
+    /// Previous and requested level; never revert a later independent change.
+    level: Option<(KillSwitchLevel, KillSwitchLevel)>,
+    /// The Run registration Windows actually had before this operation.
     autostart: Option<bool>,
 }
 
@@ -210,18 +210,22 @@ async fn apply(
 ) -> AppResult<()> {
     let backend = &shared.backend;
     let tunnel = backend.tunnel()?.clone();
+    backend.settings.require_writable()?;
     let level = backend.protection.read(|d| d.settings.level);
     if choices.kill_switch != level {
-        tunnel.set_kill_switch_level(choices.kill_switch).await?;
-        applied.level = Some(level);
+        let changed = tunnel.set_kill_switch_level(choices.kill_switch).await;
+        // Turning Off may commit before a paused session fails to stop. Do not
+        // leave that downgrade in place merely because the call returned Err.
+        if changed.is_ok()
+            || (choices.kill_switch == KillSwitchLevel::Off
+                && tunnel.kill_switch().await.settings.level == choices.kill_switch)
+        {
+            applied.level = Some((level, choices.kill_switch));
+        }
+        changed?;
     }
-    let os = actions::read_autostart(shared).await;
-    if os != Some(choices.autostart) {
-        // What Windows did goes back on a failure, not the stored value: they can differ.
-        let before = os.unwrap_or_else(|| backend.settings.read(|s| s.autostart));
-        actions::apply_autostart(shared, choices.autostart).await?;
-        applied.autostart = Some(before);
-    }
+    let (undo, registered) = actions::stage_autostart(shared, choices.autostart).await?;
+    applied.autostart = undo;
     if let (Connection::Key, Some(key)) = (choices.connection, &choices.key) {
         let cancel = backend.shutdown.child_token();
         // A new subscription group keeps the HWID the user allowed in the key check.
@@ -237,6 +241,7 @@ async fn apply(
     let old = backend.settings.snapshot();
     backend.settings.update(|s| {
         s.locale = Some(choices.lang);
+        s.autostart = registered;
         s.connection_mode = match choices.connection {
             Connection::Key => ConnectionMode::DirectVpn,
             Connection::LocalProxy => ConnectionMode::LocalProxy,
@@ -272,18 +277,20 @@ async fn apply(
 async fn undo(shared: &Arc<Shared>, applied: Applied) {
     let mut failed = false;
     if let Some(before) = applied.autostart
-        && let Err(err) = actions::apply_autostart(shared, before).await
+        && let Err(err) = actions::stage_autostart(shared, before).await
     {
         tracing::warn!(error = %err, "wizard: autostart not restored");
         failed = true;
     }
-    if let Some(level) = applied.level
+    if let Some((level, attempted)) = applied.level
         && let Ok(tunnel) = shared.backend.tunnel()
+        && tunnel.kill_switch().await.settings.level == attempted
         && let Err(err) = tunnel.set_kill_switch_level(level).await
     {
         tracing::warn!(error = %err, "wizard: kill switch level not restored");
         failed = true;
     }
+    shared.dirty.notify_one();
     if failed {
         shared.backend.notifier.notify(
             Notice::new(Level::Warn, "app.settings.wizard.restoreFailed"),

@@ -330,6 +330,7 @@ pub struct FakeAutostart {
     pub present: Mutex<bool>,
     pub user_off: bool,
     pub fail: bool,
+    pub fail_read: bool,
 }
 
 impl AutostartOs for FakeAutostart {
@@ -343,6 +344,11 @@ impl AutostartOs for FakeAutostart {
         Ok(())
     }
     fn read(&self) -> windows::core::Result<AutostartState> {
+        if self.fail_read {
+            return Err(windows::core::Error::from(
+                windows::Win32::Foundation::E_ACCESSDENIED,
+            ));
+        }
         Ok(match (*self.present.lock(), self.user_off) {
             (false, _) => AutostartState::Absent,
             (true, false) => AutostartState::Present { matches_exe: true },
