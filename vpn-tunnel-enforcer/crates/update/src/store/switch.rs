@@ -106,7 +106,17 @@ impl EngineStore {
     /// Removes downloaded versions of `id` that are neither active nor previous (and any other
     /// leftover folder). A folder still in use (an engine running from it) stays for next time.
     pub fn prune(&self, id: &str) {
-        let state = self.state();
+        let state = match state::read_checked(&self.root) {
+            Ok(state) => state,
+            Err(err) => {
+                // A read-only engine choice may fall back to bundled. It is not evidence
+                // that every downloaded version, including the user's rollback copy, is garbage.
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(engine = id, %err, "engine cleanup deferred: state unreadable");
+                }
+                return;
+            }
+        };
         let keep: Vec<String> = state
             .engine(id)
             .map(|r| [Some(r.active), r.previous])

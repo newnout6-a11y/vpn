@@ -11,10 +11,8 @@ use std::net::Ipv4Addr;
 
 use windows::Win32::Foundation::{HWND, WIN32_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
-    ConvertInterfaceGuidToLuid, DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1,
-    DNS_SETTING_NAMESERVER,
+    DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_NAMESERVER,
 };
-use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -434,16 +432,10 @@ pub(crate) fn flush_resolver_cache() {
     }
 }
 
-/// The adapter still exists: its GUID maps to a LUID whose interface row carries that GUID.
-pub(crate) fn present(guid: GUID) -> bool {
-    let mut luid = NET_LUID_LH::default();
-    // SAFETY: valid in / out pointers.
-    if unsafe { ConvertInterfaceGuidToLuid(&guid, &mut luid) }.0 != 0 {
-        return false;
-    }
-    // SAFETY: plain integer view of the LUID union.
-    let value = unsafe { luid.Value };
-    matches!(vpnte_winnet::counters::read(value), Ok(Some(row)) if row.guid == guid.to_u128())
+/// The adapter still exists, including one that is inactive. Only a successful, complete
+/// interface-table read can confirm absence; GUID-to-LUID conversion errors cannot.
+pub(crate) fn present(guid: GUID) -> Res<bool> {
+    vpnte_winnet::adapters::interface_guid_present(guid).map_err(|e| format!("GetIfTable2: {e}"))
 }
 
 #[cfg(test)]
@@ -471,7 +463,11 @@ mod tests {
         let adapters = vpnte_winnet::adapters::inventory().expect("adapter inventory");
         let mut checked = 0;
         for adapter in adapters.iter().filter(|a| a.physical) {
-            assert!(present(adapter.guid), "{} not present", adapter.alias);
+            assert!(
+                present(adapter.guid).expect("interface table"),
+                "{} not present",
+                adapter.alias
+            );
             match ipv6_binding(adapter.guid) {
                 Ok(state) => {
                     assert_eq!(state, Some(adapter.ipv6_enabled), "{}", adapter.alias);
@@ -483,9 +479,10 @@ mod tests {
                 static_dns(adapter.guid).expect("static DNS read");
             }
         }
-        assert!(!present(GUID::from_u128(
-            0x0bad0bad_0000_4000_8000_000000000001
-        )));
+        assert!(
+            !present(GUID::from_u128(0x0bad0bad_0000_4000_8000_000000000001))
+                .expect("interface table")
+        );
         assert_eq!(
             ipv6_binding(GUID::from_u128(0x0bad0bad_0000_4000_8000_000000000001)),
             Ok(None)

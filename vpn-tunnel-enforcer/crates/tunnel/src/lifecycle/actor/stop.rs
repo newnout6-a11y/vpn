@@ -274,7 +274,8 @@ impl Actor {
             return None;
         }
         let e = self.evidence();
-        (!self.fsm.can_confirm_stop(e)).then_some(StopError {
+        let clean = report.receipt.confirms_cleanup() && self.fsm.can_confirm_stop(e);
+        (!clean).then_some(StopError {
             kind: ErrorKind::Internal,
             msg: key::CLEANUP_UNCONFIRMED,
             warnings,

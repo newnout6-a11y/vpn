@@ -1,0 +1,295 @@
+name: Isolated Windows regression lab
+on:
+  pull_request:
+    branches: [rewrite/rust]
+    types: [opened]
+permissions:
+  contents: read
+concurrency:
+  group: isolated-windows-lab
+  cancel-in-progress: false
+jobs:
+  windows:
+    if: >-
+      github.repository == 'newnout6-a11y/vpn' &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.base.ref == 'rewrite/rust' &&
+      github.event.pull_request.head.ref == 'audit/isolated-win-f8e609e-20261211' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.repo.full_name == github.repository
+    runs-on: windows-2025
+    timeout-minutes: 65
+    defaults:
+      run:
+        working-directory: vpn-tunnel-enforcer
+        shell: pwsh
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+      CARGO_BUILD_JOBS: '3'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      RUSTUP_TOOLCHAIN: '1.99.1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 3
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+          lfs: false
+          submodules: false
+      - name: Verify checkout and isolated lab prerequisites
+        timeout-minutes: 2
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $head = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -ne $env:EXPECTED_HEAD -or $head -notmatch '^[0-9a-f]{40}$') { throw 'Unexpected checkout' }
+          $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+          if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Elevated disposable runner required' }
+          foreach ($name in @('BFE','MpsSvc')) {
+            if ((Get-Service -Name $name).Status -ne 'Running') { throw "Required local service unavailable: $name" }
+          }
+          $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore)
+          if ($profiles.Count -ne 3 -or @($profiles | Where-Object { "$($_.Enabled)" -ne 'True' }).Count) { throw 'Firewall profiles must all be enabled' }
+          if (Test-Path (Join-Path $env:ProgramFiles 'VPN Tunnel Enforcer')) { throw 'Runner is not clean' }
+          if ([System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot($env:RUNNER_TEMP)).AvailableFreeSpace -lt 10GB) { throw 'Insufficient disk for dependency compilation' }
+          foreach ($file in @('qa-loopback-harness/Cargo.toml','qa-loopback-harness/Cargo.lock','qa-loopback-harness/fixture.py')) {
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing fixture input: $file" }
+          }
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'vpnte-win-lab-target')" | Add-Content -LiteralPath $env:GITHUB_ENV
+          "CARGO_HOME=$(Join-Path $env:RUNNER_TEMP 'vpnte-win-lab-cargo')" | Add-Content -LiteralPath $env:GITHUB_ENV
+      - name: Fetch official toolchain and locked registry sources
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned toolchain installation failed' }
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Main lock fetch failed' }
+          cargo fetch --manifest-path qa-loopback-harness/Cargo.toml --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Fixture lock fetch failed' }
+      - name: Compile exact test binaries and native loopback fixture offline
+        timeout-minutes: 40
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $packages = @('vpnte-service','vpnte-update','vpnte-tunnel','vpnte-proxies','vpnte-cleanup','vpnte-winnet')
+          $argsList = @('test','--lib','--no-run','--locked','--offline','--target','x86_64-pc-windows-msvc','--message-format=json-render-diagnostics')
+          foreach ($package in $packages) { $argsList += @('-p',$package) }
+          $messages = @(cargo @argsList)
+          if ($LASTEXITCODE -ne 0) {
+            foreach ($line in $messages) {
+              try { $m = $line | ConvertFrom-Json } catch { continue }
+              if ($m.reason -eq 'compiler-message' -and $m.message.rendered) { Write-Host $m.message.rendered }
+            }
+            throw 'Offline test compilation failed'
+          }
+          $artifacts = @{}
+          $targetRoot = [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR).TrimEnd('\') + '\'
+          foreach ($line in $messages) {
+            if (-not $line.StartsWith('{')) { continue }
+            $m = $line | ConvertFrom-Json
+            if ($m.reason -ne 'compiler-artifact' -or -not $m.profile.test -or $m.target.kind -notcontains 'lib' -or -not $m.executable) { continue }
+            $package = $m.target.name.Replace('_','-')
+            if ($packages -notcontains $package) { continue }
+            $exe = [IO.Path]::GetFullPath($m.executable)
+            if ($artifacts.ContainsKey($package) -or -not $exe.StartsWith($targetRoot,[StringComparison]::OrdinalIgnoreCase) -or
+                -not $exe.EndsWith('.exe',[StringComparison]::OrdinalIgnoreCase) -or -not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+              throw "Unexpected test executable for $package"
+            }
+            $artifacts[$package] = @{ path=$exe; sha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash }
+          }
+          foreach ($package in $packages) {
+            if (-not $artifacts.ContainsKey($package)) { throw "Missing compiled harness for $package" }
+          }
+          cargo build --manifest-path qa-loopback-harness/Cargo.toml --bin vpn-loopback-audit --locked --offline --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Offline loopback fixture build failed' }
+          $fixture = Join-Path $targetRoot 'x86_64-pc-windows-msvc\debug\vpn-loopback-audit.exe'
+          if (-not (Test-Path -LiteralPath $fixture -PathType Leaf)) { throw 'Missing native loopback fixture executable' }
+          $artifacts['fixture'] = @{ path=$fixture; sha256=(Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash }
+          $artifacts | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'vpnte-win-lab-artifacts.json')
+      - name: Execute allowlisted tests and the controlled native TCP fixture
+        timeout-minutes: 7
+        env:
+          CARGO_NET_OFFLINE: 'true'
+          RUST_TEST_THREADS: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $allow = @(
+            @{ p='vpnte-service'; n='update::desk::tests::a_skipped_same_release_check_retries_only_when_the_tunnel_returns' }
+            @{ p='vpnte-service'; n='host::killswitch::tests::recovery_from_a_temporary_read_failure_needs_an_explicit_choice' }
+            @{ p='vpnte-service'; n='host::killswitch::read_retry::tests::a_transient_lock_retries_and_returns_the_actual_bytes' }
+            @{ p='vpnte-service'; n='host::killswitch::read_retry::tests::an_ordinary_success_or_absent_policy_never_waits' }
+            @{ p='vpnte-service'; n='host::killswitch::read_retry::tests::interrupted_reads_stop_after_the_bounded_budget' }
+            @{ p='vpnte-service'; n='host::killswitch::read_retry::tests::disappearance_after_a_lock_is_not_an_initial_not_found' }
+            @{ p='vpnte-update'; n='store::tests::cleanup_does_not_erase_versions_when_the_store_index_cannot_be_read' }
+            @{ p='vpnte-tunnel'; n='lifecycle::tests::joint::failed_release_keeps_cleanup_required_until_a_proven_retry' }
+            @{ p='vpnte-proxies'; n='control::tests::control_slot_rejects_non_scalar_without_calling_ops' }
+            @{ p='vpnte-cleanup'; n='legacy::adapters::tests::unreadable_adapter_keeps_the_journal_and_does_not_strand_a_neighbor' }
+            @{ p='vpnte-cleanup'; n='legacy::adapters::tests::unlisted_tun_needs_a_successful_presence_check_to_discard_the_journal' }
+            @{ p='vpnte-winnet'; n='wfp::backend::tests::elevated_real_backend_round_trip'; ignored=$true }
+          )
+          if ($allow.Count -ne 12) { throw 'Unexpected allowlist size' }
+          $artifacts = Get-Content -Raw -LiteralPath (Join-Path $env:RUNNER_TEMP 'vpnte-win-lab-artifacts.json') | ConvertFrom-Json -AsHashtable
+          $fixturePy = (Resolve-Path -LiteralPath 'qa-loopback-harness/fixture.py').Path
+          $testTemp = Join-Path $env:RUNNER_TEMP 'vpnte-win-lab-fixtures'
+          New-Item -ItemType Directory -Path $testTemp | Out-Null
+          $env:TMP = $testTemp
+          $env:TEMP = $testTemp
+          Remove-Item Env:GH_TOKEN,Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
+          function Invoke-LabProcess([string] $exe, [string[]] $argv, [int] $timeout) {
+            $psi = [Diagnostics.ProcessStartInfo]::new($exe)
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.WorkingDirectory = $testTemp
+            foreach ($arg in $argv) { $psi.ArgumentList.Add($arg) }
+            $proc = [Diagnostics.Process]::Start($psi)
+            try {
+              $stdout = $proc.StandardOutput.ReadToEndAsync()
+              $stderr = $proc.StandardError.ReadToEndAsync()
+              if (-not $proc.WaitForExit($timeout)) { $proc.Kill($true); throw "Test exceeded $timeout ms" }
+              if (-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]] @($stdout,$stderr),3000)) { throw 'Test process pipes stayed open' }
+              $out = $stdout.Result
+              $err = $stderr.Result
+              if (($out.Length + $err.Length) -gt 100000) { throw 'Unexpectedly large fixture output' }
+              if ($err) { Write-Host $err }
+              if ($proc.ExitCode -ne 0) { Write-Host $out; throw "Test process exit $($proc.ExitCode)" }
+              if ("$out $err" -match '(?im)\bskip(?:ped|ping)?\s*:') { throw 'Test emitted an explicit skip' }
+              return $out
+            } finally { $proc.Dispose() }
+          }
+          $rules = [Collections.Generic.List[string]]::new()
+          function Protect-LabProgram([string] $id, [string] $exe, [string[]] $remote) {
+            $rule = "vpnte-win-lab-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$id"
+            $rules.Add($rule)
+            New-NetFirewallRule -Name $rule -DisplayName $rule -Direction Outbound -Action Block -Enabled True -Profile Any -Program $exe -RemoteAddress $remote | Out-Null
+            $active = @(Get-NetFirewallRule -Name $rule -PolicyStore ActiveStore)
+            if ($active.Count -ne 1 -or "$($active[0].Enabled)" -ne 'True' -or "$($active[0].Action)" -ne 'Block' -or "$($active[0].Direction)" -ne 'Outbound') {
+              throw "Program isolation not active: $id"
+            }
+            $filter = @($active | Get-NetFirewallApplicationFilter)
+            if ($filter.Count -ne 1 -or $filter[0].Program -ne $exe) { throw "Program isolation not correctly scoped: $id" }
+            $addresses = @($active | Get-NetFirewallAddressFilter)
+            if ($addresses.Count -ne 1 -or @($addresses[0].RemoteAddress).Count -ne $remote.Count) { throw "Program isolation address filter missing: $id" }
+          }
+          $outsideLoopback = @('0.0.0.0-126.255.255.255','128.0.0.0-255.255.255.255','::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')
+          $count = 0
+          try {
+            foreach ($key in @($allow.p | Sort-Object -Unique) + @('fixture')) {
+              $a = $artifacts[$key]
+              if (-not $a -or -not (Test-Path -LiteralPath $a.path -PathType Leaf) -or
+                  (Get-FileHash -LiteralPath $a.path -Algorithm SHA256).Hash -ne $a.sha256) { throw "Missing or modified executable: $key" }
+              if ($key -eq 'fixture') { Protect-LabProgram $key $a.path $outsideLoopback }
+              else { Protect-LabProgram $key $a.path @('Any') }
+            }
+            foreach ($test in $allow) {
+              $exe = $artifacts[$test.p].path
+              $filters = @('--exact',$test.n)
+              if ($test.ignored) { $filters += '--ignored' }
+              $listed = Invoke-LabProcess $exe ($filters + @('--list','--format','terse')) 5000
+              if ($listed.Trim() -cne "$($test.n): test") { throw "Expected one listed test: $($test.p) / $($test.n)" }
+              Write-Host "Testing $($test.p) / $($test.n)"
+              $out = Invoke-LabProcess $exe ($filters + @('--nocapture','--test-threads=1')) 20000
+              Write-Host $out
+              if ($out -notmatch '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;') { throw "Expected exactly one pass: $($test.n)" }
+              $count++
+            }
+            if ($count -ne $allow.Count) { throw 'Not all exact tests completed' }
+            $python = (& python -I -c 'import sys; print(sys.executable)').Trim()
+            if ($LASTEXITCODE -ne 0 -or -not [IO.Path]::IsPathFullyQualified($python) -or
+                -not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Cannot resolve exact Python executable' }
+            Protect-LabProgram 'fixture-python' $python $outsideLoopback
+            $fixtureOutput = Invoke-LabProcess $python @('-I',$fixturePy,$artifacts['fixture'].path) 65000
+            Write-Host $fixtureOutput
+            $passLines = @($fixtureOutput -split '\r?\n' | Where-Object { $_.StartsWith('PASS ') })
+            $orderedPasses = @(
+              '^PASS direct path; ignoring inherited unreachable system proxy$'
+              '^PASS local redirect not followed$'
+              '^PASS app HTTP via explicit authenticated SOCKS5 with literal percent password$'
+              '^PASS project SOCKS CONNECT authenticates, forwards payload and receives distinct origin witness$'
+              '^PASS wrong credentials fail before reaching origin$'
+              '^PASS missing credentials fail before origin$'
+              '^PASS peer refusal remains an explicit error$'
+              '^PASS silent peer timeout in [0-9]+ms$'
+              '^PASS readiness cancellation in [0-9]+ms$'
+              '^PASS configured broken proxy does not route directly$'
+              '^PASS healthy route works after timeout/refusal$'
+            )
+            if ($passLines.Count -ne 12) { throw 'Expected 11 fixture passes and the independent observer marker' }
+            for ($i = 0; $i -lt $orderedPasses.Count; $i++) {
+              if ($passLines[$i] -cnotmatch $orderedPasses[$i]) { throw "Unexpected TCP fixture marker at index $i" }
+            }
+            if ($passLines[11] -cne 'PASS independent server-side traffic witnesses; no fallbacks, external sockets, TUN, or WFP in this fixture' -or
+                $fixtureOutput -notmatch '(?m)^PEER OBSERVATIONS: \[') { throw 'Native TCP server observer proof missing' }
+          } finally {
+            foreach ($rule in $rules) { Remove-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue }
+          }
+          "Native Windows: $count individually allowlisted tests and 11 controlled TCP fixture checks passed. No engine launch, WinTun, installer, public echo or OTA network IO was run." |
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+
+  cleanup:
+    name: Close this disposable PR and delete only its unchanged head
+    needs: [windows]
+    if: ${{ always() && github.event_name == 'pull_request' && github.event.action == 'opened' && github.repository == 'newnout6-a11y/vpn' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'audit/isolated-win-f8e609e-20261211' && github.event.pull_request.base.ref == 'rewrite/rust' && github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Verify exact PR and unchanged ref; close and remove
+        shell: python
+        env:
+          QA_CLEANUP_TOKEN: ${{ github.token }}
+        run: |
+          # Deliberately no checkout, caches, artifacts, reusable code or third-party actions.
+          import base64, json, os, re, subprocess, tempfile, urllib.request, urllib.error
+          from pathlib import Path
+          repo, branch, base = "newnout6-a11y/vpn", "audit/isolated-win-f8e609e-20261211", "rewrite/rust"
+          ev=json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+          pr=int(ev["number"]); sha=ev["pull_request"]["head"]["sha"]
+          assert pr > 137 and re.fullmatch(r"[0-9a-f]{40}",sha) and ev["repository"]["full_name"]==repo
+          def api(path, method="GET", data=None, missing=False):
+              req=urllib.request.Request("https://api.github.com/repos/"+repo+"/"+path,method=method,
+                  data=None if data is None else json.dumps(data).encode(),
+                  headers={"Accept":"application/vnd.github+json","Authorization":"Bearer "+os.environ["QA_CLEANUP_TOKEN"],"X-GitHub-Api-Version":"2022-11-28","Content-Type":"application/json"})
+              try:
+                  with urllib.request.urlopen(req,timeout=15) as reply:
+                      body=reply.read()
+                      return json.loads(body) if body else {}
+              except urllib.error.HTTPError as err:
+                  if err.code==404 and missing:return None
+                  raise RuntimeError(method+" "+path+" failed: HTTP "+str(err.code)) from None
+          path="pulls/"+str(pr); read_ref="git/ref/heads/"+branch
+          def check_pr(p):
+              assert p["number"]==pr and p["head"]["repo"]["full_name"]==repo and p["base"]["repo"]["full_name"]==repo
+              assert p["head"]["ref"]==branch and p["head"]["sha"]==sha and p["base"]["ref"]==base
+              assert p["merged"] is False and (p["state"]=="closed" or p["draft"] is True) and p["state"] in ("open","closed")
+          def check_ref(r):assert r["ref"]=="refs/heads/"+branch and r["object"]["sha"]==sha
+          p=api(path);check_pr(p);r=api(read_ref,missing=True)
+          if r is not None:check_ref(r)
+          if p["state"]=="open":api(path,"PATCH",{"state":"closed"})
+          p=api(path);check_pr(p);assert p["state"]=="closed"
+          r=api(read_ref,missing=True)
+          if r is not None:
+              check_ref(r)
+              # The expected-old SHA travels in Git's ref transaction. A changed ref is never deleted.
+              with tempfile.TemporaryDirectory() as empty:
+                  env={k:v for k,v in os.environ.items() if not k.startswith(("GIT_", "QA_CLEANUP"))}
+                  env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
+                      GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.https://github.com/.extraheader",
+                      GIT_CONFIG_VALUE_0="Authorization: Basic "+base64.b64encode(("x-access-token:"+os.environ["QA_CLEANUP_TOKEN"]).encode()).decode())
+                  subprocess.run(["git","init","--quiet","--bare",empty],env=env,check=True)
+                  done=subprocess.run(["git","-C",empty,"push","--porcelain",
+                      "--force-with-lease=refs/heads/"+branch+":"+sha,"https://github.com/"+repo+".git",
+                      ":refs/heads/"+branch],env=env,capture_output=True,timeout=30)
+                  if done.returncode:raise RuntimeError("Ref deletion rejected or changed; retained, not forced")
+          assert api(read_ref,missing=True) is None
+          print("Verified disposable PR closed without merging; exact temporary head absent.")

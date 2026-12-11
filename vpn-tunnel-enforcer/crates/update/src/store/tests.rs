@@ -359,3 +359,24 @@ async fn the_service_store_takes_the_bundled_version_from_the_feed() {
     );
     assert!(matches!(resolved.origin, Origin::Downloaded { version, .. } if version == bundled()));
 }
+
+/// A missing or temporarily corrupt index is not proof that every version folder is unused.
+#[test]
+fn cleanup_does_not_erase_versions_when_the_store_index_cannot_be_read() {
+    let dir = TempDir::new("unreadable-index");
+    let root = dir.path().join("engines");
+    let store = EngineStore::new(root.clone(), dir.path().join("bundled"));
+    let folder = store.version_dir("sing-box", next());
+    std::fs::create_dir_all(&folder).unwrap();
+    let marker = folder.join("fixture.txt");
+    std::fs::write(&marker, b"fixture").unwrap();
+    store.tidy("sing-box");
+    assert!(marker.is_file(), "initially missing index");
+    std::fs::write(root.join(state::STATE_FILE), b"{").unwrap();
+    store.tidy("sing-box");
+    assert!(marker.is_file(), "corrupt index");
+    // A successfully decoded, explicitly empty index can still reclaim an orphan.
+    state::write(&root, &StoreState::default()).unwrap();
+    store.tidy("sing-box");
+    assert!(!folder.exists());
+}

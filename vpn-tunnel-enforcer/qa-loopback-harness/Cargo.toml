@@ -1,0 +1,15 @@
+[package]
+name="vpn-loopback-audit"
+version="0.0.0"
+publish=false
+edition="2024"
+[dependencies]
+vpnte-base={path="../crates/base"}
+tokio={version="1.54",features=["rt","macros","time","sync","net","io-util"]}
+tokio-util={version="0.7",features=["rt"]}
+reqwest={version="0.13",default-features=false,features=["rustls-no-provider","socks","json","gzip","brotli","stream","http2"]}
+url="2"
+thiserror="2"
+
+
+[workspace]

@@ -143,6 +143,30 @@ async fn connect_and_stop() {
     }
 }
 
+/// An engine exit alone is not successful network cleanup: a failed release
+/// remains visible until a later full stop proves it was completed.
+#[tokio::test]
+async fn failed_release_keeps_cleanup_required_until_a_proven_retry() {
+    let j = Joint::new();
+    j.lc.connect(proxy()).await.expect("connect");
+    j.world.release_fail.store(true, Ordering::SeqCst);
+    let err = j
+        .lc
+        .disconnect(user_stop())
+        .await
+        .expect_err("release was not proven");
+    assert_eq!(err.user_msg().key, "tunnel.lifecycle.lane.cleanupUnconfirmed");
+    j.lc.barrier().await;
+    assert_ne!(j.state(), TunnelState::Disconnected);
+    assert!(j.lc.snapshot().borrow().cleanup_required);
+
+    j.world.release_fail.store(false, Ordering::SeqCst);
+    j.lc.disconnect(user_stop()).await.expect("retry cleanup");
+    j.lc.barrier().await;
+    assert_eq!(j.state(), TunnelState::Disconnected);
+    assert!(!j.lc.snapshot().borrow().cleanup_required);
+}
+
 /// L-14 across the seam: the runtime's `tunnel.runtime.tunSetup.*` error reaches the caller,
 /// the row is `tun-setup-failed`, the runtime compensated and the lane admits the next start.
 #[tokio::test]

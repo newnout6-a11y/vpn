@@ -12,6 +12,8 @@ use vpnte_winnet::wfp::{Protection, ProtectionSettings, RemoveReport};
 
 use crate::proto::ProtectionWire;
 
+mod read_retry;
+
 /// What the host needs from the kill switch.
 #[async_trait]
 pub trait KillSwitch: Send + Sync {
@@ -51,11 +53,30 @@ impl WfpKillSwitch {
 /// but cannot be read whole (a power loss mid-write, damage) fails closed: level `strict`, so the
 /// start-up never lifts a block because of it (review service-a9).
 pub fn load_settings(store: &Path) -> ProtectionSettings {
-    let bytes = match std::fs::read(store) {
-        Ok(bytes) => bytes,
+    loaded(
+        store,
+        read_retry::read(|| std::fs::read(store), std::thread::sleep),
+    )
+}
+
+fn loaded(store: &Path, read: std::io::Result<(Vec<u8>, bool)>) -> ProtectionSettings {
+    let (bytes, retried) = match read {
+        Ok(read) => read,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ProtectionSettings::default(),
         Err(e) => return unreadable(store, &e),
     };
+    if retried {
+        // A first read that failed used to take the unreadable path. Do not downgrade that
+        // protection on an ambiguous retry: serde defaults a missing level (even {}) to Off.
+        #[derive(serde::Deserialize)]
+        struct StoredChoice {
+            #[serde(rename = "level")]
+            _level: KillSwitchLevel,
+        }
+        if let Err(e) = serde_json::from_slice::<StoredChoice>(&bytes) {
+            return unreadable(store, &e);
+        }
+    }
     serde_json::from_slice(&bytes).unwrap_or_else(|e| unreadable(store, &e))
 }
 
@@ -139,6 +160,30 @@ impl KillSwitch for WfpKillSwitch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_from_a_temporary_read_failure_needs_an_explicit_choice() {
+        let p = Path::new("policy.json");
+        for level in [
+            KillSwitchLevel::Off,
+            KillSwitchLevel::Standard,
+            KillSwitchLevel::Strict,
+        ] {
+            let saved = ProtectionSettings {
+                level,
+                ..ProtectionSettings::default()
+            };
+            let bytes = serde_json::to_vec(&saved).unwrap();
+            assert_eq!(loaded(p, Ok((bytes, true))).level, level);
+        }
+        // Retrying must not weaken the old fail-closed fallback on indeterminate data.
+        for bytes in [b"{}".as_slice(), b"{", br#"{"level":"unknown"}"#] {
+            assert_eq!(
+                loaded(p, Ok((bytes.to_vec(), true))).level,
+                KillSwitchLevel::Strict
+            );
+        }
+    }
 
     /// Review service-a9: no file is "off", a damaged one is "strict", a saved one reads back.
     #[test]

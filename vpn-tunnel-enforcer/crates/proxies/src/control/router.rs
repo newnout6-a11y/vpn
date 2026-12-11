@@ -242,6 +242,11 @@ impl Params<'_> {
     fn slot(&self) -> Result<Slot, ProxyError> {
         match self.get("slot") {
             Some(raw) if !raw.is_empty() => Slot::parse(&raw),
+            // A query value still wins. Without one, an explicitly non-scalar
+            // body field must not be mistaken for an omitted parameter.
+            None if self.body.contains_key("slot") => Err(ProxyError::BadRequest(
+                "slot must be a string or number".into(),
+            )),
             _ => Ok(Slot::DEFAULT),
         }
     }
