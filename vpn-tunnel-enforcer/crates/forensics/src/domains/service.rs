@@ -229,13 +229,18 @@ impl HistoryService {
         Ok(())
     }
 
+    /// Synchronously fences an old source, including its [`SnapshotHook`], without
+    /// writing to disk. A caller coordinating a run switch can release its own
+    /// guard before it awaits [`Self::flush`].
+    pub fn pause_polling(&self) {
+        let mut active = self.poller.lock();
+        drop(active.take());
+        self.shared.next_run(true);
+    }
+
     /// Stops polling (engine stopped) and writes the pending changes.
     pub async fn stop_polling(&self) -> AppResult<()> {
-        {
-            let mut active = self.poller.lock();
-            drop(active.take());
-            self.shared.next_run(true);
-        }
+        self.pause_polling();
         self.flush().await
     }
 
@@ -406,7 +411,11 @@ mod tests {
         assert_eq!(*seen.lock(), [1, 1, 0]);
         assert_eq!(*service.health().borrow(), SourceHealth::Ok);
         assert!(service.list().iter().any(|r| r.domain == "new.example"));
-        service.stop_polling().await.unwrap();
+        service.pause_polling();
+        assert!(
+            shared.store.snapshot().domains.is_empty(),
+            "pause performs no flush"
+        );
         deliver(
             current,
             br#"{"connections":[{"id":"after","metadata":{"host":"stopped.example"}}]}"#,
@@ -414,5 +423,7 @@ mod tests {
         assert_eq!(service.list().len(), 2);
         assert_eq!(*seen.lock(), [1, 1, 0]);
         assert_eq!(*service.health().borrow(), SourceHealth::Idle);
+        service.flush().await.unwrap();
+        assert_eq!(shared.store.snapshot().domains.len(), 2);
     }
 }
