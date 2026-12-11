@@ -44,6 +44,41 @@ def project_history(tunnel):
         manifest.write("uuid.workspace = true\n")
 
 
+def project_netmode(core, probes):
+    """Scripted network diagnostics + local responders, no Windows or live checks."""
+    # The scripted gatherer takes the real resolver enum, never a resolver.
+    resolver = core / "resolve/mod.rs"
+    resolver.write_text(between(resolver, "/// One DoH-by-name resolver", "/// Asks exactly"))
+    with (core / "lib.rs").open("a") as mod:
+        mod.write("pub mod resolve;\n")
+    # Keep the original classifier inputs, without Win32 reach or public transfer calls.
+    d = probes / "discipline"
+    with (d / "mod.rs").open("a") as mod:
+        mod.write("use std::ops::RangeInclusive;\n"
+                  + between(d / "classify.rs", "/// How a plain probe", "/// Everything the checks")
+                  + between(d / "reach.rs", "/// What the plain probes", "/// Probes `host:port`")
+                  + between(d / "transfer.rs", "/// Raw bytes after", "/// Timing of one check.")
+                  + between(d / "transfer.rs", "/// How the transfer went.", "/// Exit IP and its country"))
+    with (probes / "lib.rs").open("a") as mod:
+        mod.write("pub mod netmode;\n")
+    n = probes / "netmode"
+    root = n / "mod.rs"
+    src = root.read_text()
+    for part in ("mod live;\n", "pub use live::LiveProbe;\n", "WireLookup, "):
+        if src.count(part) != 1:
+            raise ValueError(f"{root}: reviewed netmode boundary changed")
+        src = src.replace(part, "")
+    root.write_text(src)
+    canary = n / "canary.rs"
+    canary.write_text(canary.read_text().replace(between(
+        canary, "/// The Windows DNS client", "/// Runs the canary for TUN capture:"), ""))
+    tests = n / "tests.rs"
+    src = between(tests, "//! RU audit item 9", "/// The live canary through")
+    # Do not rely on early returns in non-loopback negative tests for isolation.
+    tests.write_text(src.replace(between(
+        tests, "/// Review b5: a non-loopback target", "/// The STUN Binding Request:"), ""))
+
+
 def project(root, dest):
     """Create an independent workspace; an existing destination is never reused."""
     dest.mkdir(parents=True, exist_ok=False)
@@ -256,6 +291,7 @@ def project(root, dest):
     pm.write_text("\n".join(line for line in pm.read_text().splitlines()
                             if not line.startswith("windows = ")) + "\n")
     (probes / "discipline/mod.rs").write_text("mod budget;\npub use budget::*;\n")
+    project_netmode(core, probes)
     speed = probes / "speedtest/mod.rs"
     src = between(speed, "mod dials;", "/// Runs a test as the `speed-test`")
     omit = ("mod history;", "pub use history::", "use vpnte_core::store::",
