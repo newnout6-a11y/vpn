@@ -93,7 +93,18 @@ def project(root, dest):
                  + "pub mod api;\npub mod fsm;\npub mod outcome;\n")
     # Speed test through the same measure(), Dials and HTTP clients, without the
     # Win32 atomic document store and its history/run wrapper.
-    probes = crate("probes", None, "pub mod discipline;\npub mod ping;\npub mod speedtest;\n")
+    probes = crate("probes", None,
+                   "pub mod discipline;\npub mod ping;\npub mod speedtest;\n"
+                   "mod ip_echo;\npub mod public_ip;\npub mod ip_monitor;\npub mod diagnostics;\n")
+    # Routing verdicts and the injected EchoFn, not the Windows report collector.
+    (probes / "diagnostics/mod.rs").write_text("pub mod routing;\n#[cfg(test)] mod tests;\n")
+    routing = probes / "diagnostics/tests.rs"
+    imports = between(routing, "use std::net::IpAddr;", "fn item(category:")
+    imports = imports.replace("use vpnte_base::types::{Loopback, Verdict};",
+                              "use vpnte_base::types::Loopback;")
+    imports = imports.replace("use vpnte_base::{ErrorKind, Msg};", "use vpnte_base::ErrorKind;")
+    imports = imports.replace("use super::*;\n", "")
+    routing.write_text(imports + between(routing, "/// AT-00-003/004/005", "/// Client listeners for"))
     ping = probes / "ping/mod.rs"
     ping.write_text("use std::net::IpAddr;\n" + between(
         ping, "pub fn is_loopback_host(", "/// The middle sample,"))

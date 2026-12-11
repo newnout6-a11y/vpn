@@ -74,7 +74,9 @@ def tests(workspace, target, out):
     }
     expected = {
         "tunnel": ("held_protection_denies_", "held_protection_invalidates_"),
-        "probes": ("oversized_latency_replies_", "bounded_latency_replies_", "oversized_upload_replies_"),
+        "probes": ("oversized_latency_replies_", "bounded_latency_replies_", "oversized_upload_replies_",
+                   "mismatch_is_indeterminate_until_adopted", "exit_completed_before_session_change_",
+                   "tunnel_liveness_belongs_to_one_connection", "routing_compares_canonical_ips"),
         "core": ("socks_route_end_to_end", "http_route_sends_proxy_authorization"),
         "lab": ("loopback_confirms_", "only_a_single_synthetic_"),
     }
@@ -82,7 +84,9 @@ def tests(workspace, target, out):
     for name, args in groups.items():
         # Avoid unrelated throughput tests competing with timing-sensitive probes.
         if name == "probes":
-            args += ["--", "--test-threads=1"]
+            args += ["--", "--test-threads=1",
+                     "--skip", "public_ip::tests::live_wave_reads_a_public_ipv4",
+                     "--skip", "public_ip::tests::resolver_keeps_one_family"]
         cmd = ["cargo", "test", "--offline", "--locked", "--target-dir", str(target), *args]
         print("Testing:", name, flush=True)
         result = subprocess.run(cmd, cwd=workspace, text=True, stdout=subprocess.PIPE,

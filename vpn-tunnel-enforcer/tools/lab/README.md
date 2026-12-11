@@ -60,7 +60,10 @@ speed latency and transfer modules, and expected regression names. Logs
 `tunnel.log`, `probes.log`, `core.log` and `lab.log` name the host-side tests;
 speed tests run serially so unrelated shaped-loopback traffic does not
 compete for their timing windows. The core filter is only the proxy route
-and SOCKS5 tests. A failing assertion fails the run; no success by retry.
+and SOCKS5 tests. The probe projection includes IP monitor state and
+routing verdicts with injected answers, plus local public-IP parser tests.
+The manual external provider test and host resolver test are explicitly
+excluded. A failing assertion fails the run; no success by retry.
 
 ## Topology and checks
 
