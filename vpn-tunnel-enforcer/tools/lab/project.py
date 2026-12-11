@@ -231,8 +231,27 @@ def project(root, dest):
     imports = imports.replace("use super::*;\n", "")
     routing.write_text(imports + between(routing, "/// AT-00-003/004/005", "/// Client listeners for"))
     ping = probes / "ping/mod.rs"
-    ping.write_text("use std::net::IpAddr;\n" + between(
-        ping, "pub fn is_loopback_host(", "/// The middle sample,"))
+    # TCP sample, fallback policy and scripted SOCKS tests; no adapter lookup,
+    # Win32 ICMP call, system DNS or unbound connection to an external server.
+    ping.write_text(
+        "use std::net::{IpAddr, SocketAddr};\nuse std::time::Duration;\n"
+        "use tokio::net::TcpSocket;\nuse tokio::time::{Instant, timeout};\n"
+        "use futures_util::future::join_all;\n"
+        "use futures_util::stream::{FuturesUnordered, StreamExt};\n"
+        "use serde::{Deserialize, Serialize};\nmod socks;\nuse socks::rtt_ms;\n"
+        "#[cfg(test)] mod tests;\n"
+        + between(ping, "/// Per TCP sample", "/// Name resolution before")
+        + between(ping, "const UNBOUND_HEAD_START:", "/// How probes reach the network")
+        + between(ping, "/// How a ping sample", "/// What to ping")
+        + between(ping, "pub fn is_loopback_host(", "/// The round trip of an echo reply")
+        + between(ping, "/// `physical`, joined", "/// [`SAMPLES`] SOCKS")
+        + between(ping, "/// Returns the TCP result", "/// One ICMP echo (optionally"))
+    ping_tests = ping.with_name("tests.rs")
+    ping_tests.write_text(
+        "use super::*;\nuse tokio::net::TcpListener;\nuse vpnte_core::net::Host as NetHost;\n"
+        + between(ping_tests, "/// AT-00-003 vector 20", "/// Vector 22:")
+        + between(ping_tests, "/// The 3 ms anti-spoofing gate", "/// Vector 24:")
+        + between(ping_tests, "async fn after<T>", "/// UDP transports are ICMP-only targets;"))
     pm = probes.parent / "Cargo.toml"
     pm.write_text("\n".join(line for line in pm.read_text().splitlines()
                             if not line.startswith("windows = ")) + "\n")

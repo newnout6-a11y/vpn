@@ -51,6 +51,8 @@ before building offline. It narrows module roots/manifests, extracts the
 exact four adapter constants, the engine selection enum, the loopback helper,
 the portable speed-test code through `measure` (not Windows store/history)
 and local HTTP/1 and HTTP/2 tests, including shaped loopback transfers.
+The ping tests run production TCP samples and SOCKS against local listeners,
+plus deterministic fallback timing. No Win32 echo or adapter lookup runs here.
 The tunnel projection includes API, outcome, state machine, switch
 coordinator, bounded switch proof, crash policy, pause policy, capture plan, ProxyCapture,
 wait_passing, and the original egress proof with its loopback echo tests.
