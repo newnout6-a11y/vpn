@@ -750,6 +750,33 @@ async fn metadata_comes_from_headers_and_body_lines() {
     assert_eq!(meta.title.as_deref(), Some("100%"));
 }
 
+#[tokio::test]
+async fn redirect_preserves_the_escaped_subscription_path_on_the_wire() {
+    const TARGET: &str = "/feed/a%2Fb?token=a%26b%3D1%2B2%23end";
+    let server = Server::start(|req| {
+        let host = req.header("host").unwrap_or_default();
+        let location = match req.path.as_str() {
+            "/absolute" => format!("http://{host}{TARGET}"),
+            "/label" => format!("URL: http://{host}{TARGET}"),
+            "/wrapped" => format!("happ://add/http://{host}{TARGET}"),
+            "/encoded" => format!(
+                "happ://add/http%3A%2F%2F{host}{}",
+                TARGET.replace('%', "%25")
+            ),
+            TARGET => return reply("200 OK", &[], KEY_A.as_bytes()),
+            _ => return reply("404 Not Found", &[], b""),
+        };
+        reply("302 Found", &[("location", &location)], b"")
+    })
+    .await;
+    for path in ["/absolute", "/label", "/wrapped", "/encoded"] {
+        let report = fetch(&direct(), &server.url(path)).await.unwrap();
+        assert_eq!(report.profiles[0].name, "A");
+        assert_eq!(server.seen().last().unwrap().path, TARGET);
+    }
+    assert_eq!(server.seen().len(), 8);
+}
+
 /// Servers §2.5 / §7 #19: redirects are followed by hand, into deep links and keys too.
 #[tokio::test]
 async fn redirects_are_followed_by_hand() {

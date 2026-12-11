@@ -222,6 +222,44 @@ fn payload_forms() {
 }
 
 #[test]
+fn unwrap_removes_one_wrapper_and_preserves_escaped_credentials_and_paths() {
+    let url = "https://sub.example/a%2Fb%3Fc?t=one%26two%3D%2B+three%23four";
+    // A literal #fragment belongs to Hiddify's *outer* profile name.
+    let key = "trojan://a%40b%3Ac%2Fd@s.example:443?path=%2Fa%20b";
+    let encode = |s: &str| {
+        percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string()
+    };
+    for raw in [url, key] {
+        let json = serde_json::json!({"url":raw}).to_string();
+        for value in [
+            raw.to_string(),
+            encode(raw),
+            json.clone(),
+            encode(&json),
+            STANDARD.encode(raw),
+        ] {
+            for prefix in ["happ://add/", "hiddify://import/", "mantaray://sub/"] {
+                assert_eq!(ok(&format!("{prefix}{value}")).as_deref(), Some(raw));
+            }
+        }
+    }
+    for prefix in [
+        "sing-box://import-remote-profile?url=",
+        "clash://install-config?url=",
+        "hiddify://install-sub?url=",
+    ] {
+        for value in [url.to_string(), encode(url)] {
+            assert_eq!(ok(&format!("{prefix}{value}&name=N")).as_deref(), Some(url));
+        }
+    }
+    let inner = "https://sub.example/a%2Fb?url=https%3A%2F%2Fpanel.example%2F";
+    assert_eq!(
+        ok(&format!("hiddify://import/{inner}")).as_deref(),
+        Some(inner)
+    );
+}
+
+#[test]
 fn unrecognised_payloads_are_explicit_errors() {
     assert_eq!(err("happ://add"), DeepLinkError::AddPayloadUnrecognised);
     assert_eq!(err("happ://add/"), DeepLinkError::AddPayloadUnrecognised);

@@ -50,8 +50,11 @@ pub(super) fn unwrap(
     let host = host.to_ascii_lowercase();
     if app.path_host == Some(host.as_str()) {
         let path = tail.strip_prefix('/').unwrap_or(tail);
-        // Hiddify itself prefers a `url` parameter over the path.
-        if let Some(url) = query_url(path) {
+        // A literal path payload owns its query; an inner "url" is not our parameter.
+        if !starts_http(path)
+            && !crate::text::is_uri_line(path)
+            && let Some(url) = query_url(path)
+        {
             return Some(http_target(&url, hosts));
         }
         return Some(add_payload(path, hosts));
@@ -74,7 +77,13 @@ fn query_url(tail: &str) -> Option<String> {
     query
         .split('&')
         .find_map(|pair| pair.strip_prefix("url="))
-        .map(|value| pct_decode(value).trim().to_owned())
+        .map(|value| {
+            if starts_http(value.trim()) {
+                value.trim().to_owned()
+            } else {
+                pct_decode(value).trim().to_owned()
+            }
+        })
         .filter(|value| !value.is_empty())
 }
 

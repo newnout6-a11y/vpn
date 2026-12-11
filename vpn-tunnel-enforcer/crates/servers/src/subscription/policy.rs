@@ -31,6 +31,11 @@ pub fn normalize_redirect(location: &str, base: &Url) -> Option<String> {
         value = value[1..value.len() - 1].trim();
     }
     value = strip_url_label(value);
+    // Percent escapes in an already absolute Location belong to that URL. If the
+    // Location is an app link, only its own parser may remove the wrapper encoding.
+    if is_known_target(value) {
+        return Some(value.to_owned());
+    }
     let decoded = percent_decode(value).map(|d| strip_url_label(d.trim()).to_owned());
     let value = match decoded {
         Some(d) if is_known_target(&d) => d,

@@ -9,7 +9,7 @@ use vpnte_base::msg::Msg;
 
 use crate::amnezia::{self, Payload};
 use crate::common::b64::base64_text;
-use crate::text::uri_candidates;
+use crate::text::{is_uri_line, uri_candidates};
 
 mod remote;
 mod target;
@@ -196,33 +196,39 @@ fn shown_host(host: &str) -> &str {
 /// base64, or a JSON object `{"url": …}` (fallback `link`). Candidates are tried in order and
 /// each one completely, so a key inside an earlier candidate wins over a URL in a later one.
 fn add_payload(rest: &str, hosts: Hosts) -> Result<String, DeepLinkError> {
-    let decoded = pct_decode(rest);
-    let mut candidates: Vec<Cow<'_, str>> = Vec::with_capacity(3);
-    if !decoded.trim().is_empty() {
-        candidates.push(Cow::Borrowed(decoded.trim()));
+    // A literal URL, key, or JSON object already *is* the payload. Its escapes
+    // belong to the inner path, token or credentials, not to the app wrapper.
+    let raw = rest.trim();
+    if (starts_http(raw) || is_uri_line(raw) || raw.starts_with('{'))
+        && let Some(target) = payload_target(raw, hosts)
+    {
+        return target;
     }
-    if starts_http(rest) {
-        candidates.push(Cow::Borrowed(rest));
+    let decoded = pct_decode(raw);
+    if let Some(target) = payload_target(decoded.trim(), hosts) {
+        return target;
     }
     // Base64 of the decoded form: senders percent-encode the padding (`%3D`) as often as not.
-    if let Some(text) = base64_text(&decoded) {
-        candidates.push(Cow::Owned(text.trim().to_owned()));
-    }
-    for candidate in &candidates {
-        if starts_http(candidate) {
-            return target::carried_url(candidate, hosts);
-        }
-        if let Some(target) = json_target(candidate) {
-            return match starts_http(&target) {
-                true => target::carried_url(&target, hosts),
-                false => Ok(target),
-            };
-        }
-        if let Some(uri) = first_link(candidate) {
-            return Ok(uri.to_owned());
-        }
+    if let Some(text) = base64_text(&decoded)
+        && let Some(target) = payload_target(text.trim(), hosts)
+    {
+        return target;
     }
     Err(DeepLinkError::AddPayloadUnrecognised)
+}
+
+fn payload_target(candidate: &str, hosts: Hosts) -> Option<Result<String, DeepLinkError>> {
+    if starts_http(candidate) {
+        return Some(target::carried_url(candidate, hosts));
+    }
+    if let Some(target) = json_target(candidate) {
+        return Some(if starts_http(&target) {
+            target::carried_url(&target, hosts)
+        } else {
+            Ok(target)
+        });
+    }
+    first_link(candidate).map(|uri| Ok(uri.to_owned()))
 }
 
 /// `{"url": …}` / `{"link": …}` payloads (provider share buttons), when the value is a
