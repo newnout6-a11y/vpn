@@ -174,6 +174,47 @@ fn filter_searches_outcomes() {
     assert_eq!(found("не отвечает"), "entry-4");
 }
 
+/// A record imported from a later clock is not in this reporting period.
+#[test]
+fn stats_only_include_the_requested_window() {
+    let now = 1_700_040_000_000;
+    for period in [Period::Day, Period::Week, Period::Month] {
+        let start = now - period.window_ms();
+        let mut rows = fixture();
+        for (row, timestamp) in rows.iter_mut().zip([start - 1, start, now, now + 1]) {
+            row.started_at = timestamp;
+        }
+        let measured = stats(&rows, period, now);
+        assert_eq!(measured.entry_count, 2, "{period:?}");
+        assert_eq!(
+            measured.total_bytes_down,
+            rows[1].bytes_down + rows[2].bytes_down
+        );
+    }
+}
+
+#[test]
+fn json_renders_the_engine_reason_and_round_trips_as_text() {
+    let mut new = new_entry(OutcomeKind::UserStop);
+    let explanation = verbatim("Выбран пользователем");
+    new.outcome.evidence.proxy_engine_reason = Some(explanation.clone());
+    let row = Entry::from_new(new).unwrap();
+    let json: Value = serde_json::from_str(&to_json([&row], Lang::Ru).unwrap()).unwrap();
+    assert_eq!(
+        json[0]["outcome"]["evidence"]["proxyEngineReason"],
+        "Выбран пользователем"
+    );
+    let restored = read_row(json[0].clone()).expect("exported row");
+    assert_eq!(
+        restored.outcome.unwrap().evidence.proxy_engine_reason,
+        Some(explanation)
+    );
+    // The persistent document still stores Msg; rendering is export-only.
+    assert!(
+        serde_json::to_value(row).unwrap()["outcome"]["evidence"]["proxyEngineReason"].is_object()
+    );
+}
+
 /// AT-00-005: aggregate, monotonic duration wins, windows, active-only rows.
 #[test]
 fn stats_vectors() {

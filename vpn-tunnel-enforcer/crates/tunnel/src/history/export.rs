@@ -95,7 +95,7 @@ pub fn stats<'a>(
     let cutoff = now.saturating_sub(period.window_ms());
     entries
         .into_iter()
-        .filter(|e| e.started_at >= cutoff)
+        .filter(|e| (cutoff..=now).contains(&e.started_at))
         .filter(|e| !e.outcome.as_ref().is_some_and(|o| o.kind.never_connected()))
         .fold(Stats::default(), |mut s, e| {
             s.total_time_ms = s.total_time_ms.saturating_add(e.connection_ms());
@@ -178,6 +178,9 @@ pub fn to_json<'a>(entries: impl IntoIterator<Item = &'a Entry>, lang: Lang) -> 
         }
         if let Some(o) = &e.outcome {
             set("/outcome/headline", text(&o.headline));
+            if let Some(reason) = &o.evidence.proxy_engine_reason {
+                set("/outcome/evidence/proxyEngineReason", text(reason));
+            }
             if let Some(hint) = &o.evidence.hint {
                 set("/outcome/evidence/hint", text(hint));
             }
