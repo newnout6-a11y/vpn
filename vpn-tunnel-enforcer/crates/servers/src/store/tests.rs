@@ -439,6 +439,49 @@ fn keeping_servers_skips_keys_the_manual_group_has() {
     });
 }
 
+#[test]
+fn keeping_live_servers_does_not_transfer_selection_to_an_archived_copy() {
+    for feed_first in [false, true] {
+        let (dir, s) = open();
+        let add_feed = || {
+            s.add(three()[..1].to_vec(), sub(FEED, ClientDevice::Android))
+                .unwrap()
+        };
+        let add_manual = || s.add(three(), keys(ClientDevice::Pc)).unwrap();
+        let (feed, manual) = if feed_first {
+            (add_feed(), add_manual())
+        } else {
+            let manual = add_manual();
+            (add_feed(), manual)
+        };
+        let active = &feed.added[0];
+        s.remove(&manual.added[0]).unwrap();
+        s.remove(&manual.added[1]).unwrap();
+        s.select(active, SelectBy::User).unwrap();
+        s.update(|doc| {
+            doc.group_mut(&feed.group).unwrap().controls.hide_settings = Some(true);
+            Ok(())
+        })
+        .unwrap();
+        s.delete_group(&feed.group, false).unwrap();
+        drop(s);
+        let s = Servers::open(&dir.0);
+        let current = s.active().unwrap();
+        assert_eq!(&current.row.id, active);
+        assert!(!current.fallback && current.row.archived.is_none());
+        assert_eq!(current.row.group_id, manual.group);
+        assert_eq!(current.row.device, ClientDevice::Android);
+        assert!(s.shareable_profile(active).is_err());
+        assert!(s.get(&manual.added[0]).is_none());
+        assert!(
+            s.get(&manual.added[1])
+                .unwrap()
+                .archived_for(ArchiveReason::User)
+        );
+        assert_eq!(s.view().servers.len(), 3);
+    }
+}
+
 /// Servers spec §3.5 and §7 #11 (override part): rename trims and caps, an empty name changes
 /// nothing; the override is 1..=1440 minutes or `None`; manual groups have none.
 #[test]

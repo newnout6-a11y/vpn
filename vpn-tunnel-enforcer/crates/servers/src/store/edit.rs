@@ -1,6 +1,6 @@
 //! Changing the list: soft delete, restore and purge of rows; renaming, deleting and re-pointing
 //! groups; per-row and per-group devices; the per-row engine and TLS tricks.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use vpnte_base::types::{ClientDevice, EnginePref, UnixMs, now_ms};
 use vpnte_base::{AppError, AppResult, Msg};
@@ -8,7 +8,7 @@ use vpnte_base::{AppError, AppResult, Msg};
 use super::{Servers, group_not_found, server_not_found};
 use crate::model::{
     ArchiveReason, Archived, GroupId, GroupKind, Origin, ProfileId, REFRESH_OVERRIDE_MIN,
-    RowTricks, ServerGroup, ServersDoc, clean_group_name,
+    RowTricks, ServerGroup, ServerRow, ServersDoc, clean_group_name,
 };
 
 // --- archive and purge ---
@@ -130,26 +130,49 @@ impl Servers {
                 // The provider's hide-settings goes with its keys (audit item 22: hidden configs
                 // are never shown or exported, also once the group is gone).
                 let hidden = doc.group(id).is_some_and(ServerGroup::hides_settings);
-                // Duplicates are kept apart only within a group: a key the manual group already
-                // holds stays there once, and the copy of the deleted group goes with it.
-                let mut held: HashMap<[u8; 16], ProfileId> = doc
+                // Decide which IDs survive before mutating rows: either group can come
+                // first in storage. Prefer a live row to any archive, and a selected,
+                // provider-archived row to an unselectable copy. On ties keep the manual ID.
+                let rank = |row: &ServerRow| {
+                    (
+                        row.archived.is_none(),
+                        row.archived_for(ArchiveReason::Provider)
+                            && doc.active_profile_id.as_ref() == Some(&row.id),
+                    )
+                };
+                let mut held: HashMap<_, _> = doc
                     .profiles
                     .iter()
                     .filter(|r| r.group_id == target)
-                    .filter_map(|r| Some((r.identity()?, r.id.clone())))
+                    .filter_map(|r| Some((r.identity()?, r)))
                     .collect();
-                let mut replaced = Vec::new();
+                let mut selected = doc.active_profile_id.clone();
+                for row in doc.profiles.iter().filter(|r| &r.group_id == id) {
+                    let Some(identity) = row.identity() else {
+                        continue;
+                    };
+                    let Some(kept) = held.get_mut(&identity) else {
+                        held.insert(identity, row);
+                        continue;
+                    };
+                    let gone = if rank(row) > rank(kept) {
+                        std::mem::replace(kept, row)
+                    } else {
+                        row
+                    };
+                    if selected.as_ref() == Some(&gone.id) {
+                        selected = Some(kept.id.clone());
+                    }
+                    dropped.push(gone.id.clone());
+                }
+                doc.active_profile_id = selected;
+                let gone: HashSet<_> = dropped.iter().collect();
                 doc.profiles.retain_mut(|row| {
+                    if gone.contains(&row.id) {
+                        return false;
+                    }
                     if &row.group_id != id {
                         return true;
-                    }
-                    if let Some(identity) = row.identity() {
-                        if let Some(kept) = held.get(&identity) {
-                            dropped.push(row.id.clone());
-                            replaced.push((row.id.clone(), kept.clone()));
-                            return false;
-                        }
-                        held.insert(identity, row.id.clone());
                     }
                     row.group_id = target.clone();
                     row.origin = Origin::Manual;
@@ -157,12 +180,6 @@ impl Servers {
                     row.hidden |= hidden;
                     true
                 });
-                // The selection follows its key to the copy the manual group keeps.
-                if let Some(active) = &doc.active_profile_id
-                    && let Some((_, kept)) = replaced.iter().find(|(gone, _)| gone == active)
-                {
-                    doc.active_profile_id = Some(kept.clone());
-                }
             }
             doc.groups.retain(|g| &g.id != id);
             doc.device_ids.remove(id);
