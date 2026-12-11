@@ -675,8 +675,10 @@ impl RulesDoc {   // mutate inside Store::update(|d| ..); AppResult errors carry
 pub fn rule_set_digest(rules: &[DomainRule]) -> Option<[u8; 32]>;
 pub struct ConnSample<'a> { pub id: &'a str, pub host: &'a str, pub rule: &'a str, pub chains: &'a [String] }
 pub fn attribute(rules: &[DomainRule], conn: &ConnSample) -> Option<Uuid>;
+pub struct RuleIndex; impl RuleIndex { pub fn new(rules: &[DomainRule]) -> Self; } // owned, active rules only
 #[derive(Default)] pub struct HitTracker;
 impl HitTracker { pub fn observe<'a>(&mut self, rules: &[DomainRule], poll: impl IntoIterator<Item = ConnSample<'a>>);
+                  pub fn observe_indexed<'a>(&mut self, rules: &RuleIndex, poll: impl IntoIterator<Item = ConnSample<'a>>);
                   pub fn take(&mut self) -> BTreeMap<Uuid, u64>; }
 
 // routing::rulesets — Smart RU rule sets; Document `cache/rulesets.json` (VERSION 1)

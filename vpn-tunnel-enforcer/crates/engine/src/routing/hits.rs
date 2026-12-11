@@ -12,6 +12,9 @@ use uuid::Uuid;
 use super::domain::{DomainAction, DomainPattern, DomainRule, first_match};
 use crate::tags::{DIRECT_OUT, PROXY_OUT};
 
+mod index;
+pub use index::RuleIndex;
+
 /// Equality token for the exact ordered domain rules of a running configuration.
 /// Compare in memory only, before attributing a snapshot. This is not a credential
 /// or an anonymized string to log. Empty rule sets cannot collect hits.
@@ -63,13 +66,22 @@ pub struct ConnSample<'a> {
 /// The rule a connection is counted for: the first user rule matching its host, when the
 /// engine's decision agrees with that rule's action.
 pub fn attribute(rules: &[DomainRule], conn: &ConnSample) -> Option<Uuid> {
+    attribute_with(conn, |host| {
+        first_match(rules, host).map(|r| (r.id, r.action))
+    })
+}
+
+fn attribute_with(
+    conn: &ConnSample,
+    select: impl FnOnce(&str) -> Option<(Uuid, DomainAction)>,
+) -> Option<Uuid> {
     let decision = conn.rule.trim();
     if conn.id.trim().is_empty() || decision.is_empty() || decision.eq_ignore_ascii_case("final") {
         return None;
     }
-    let rule = first_match(rules, conn.host)?;
+    let (id, action) = select(conn.host)?;
     let outbound = conn.chains.last().map(String::as_str);
-    let agrees = match rule.action {
+    let agrees = match action {
         DomainAction::Direct => outbound == Some(DIRECT_OUT),
         DomainAction::Vpn => outbound == Some(PROXY_OUT),
         // A rejected connection is probably never listed; if it is, it has no outbound.
@@ -80,7 +92,7 @@ pub fn attribute(rules: &[DomainRule], conn: &ConnSample) -> Option<Uuid> {
             outbound.is_none() && (action == "reject" || action.starts_with("reject("))
         }
     };
-    agrees.then_some(rule.id)
+    agrees.then_some(id)
 }
 
 /// Counts each connection once across polls and accumulates hits until they are flushed
@@ -99,20 +111,41 @@ impl HitTracker {
         rules: &[DomainRule],
         poll: impl IntoIterator<Item = ConnSample<'a>>,
     ) {
+        self.observe_with(poll, |conn| attribute(rules, conn));
+    }
+
+    /// Attribute against a cached, immutable index of the same active rules.
+    /// No snapshot history is added to the index. ID tracking and verified
+    /// outbound decisions are shared with the slice-based API.
+    pub fn observe_indexed<'a>(
+        &mut self,
+        rules: &RuleIndex,
+        poll: impl IntoIterator<Item = ConnSample<'a>>,
+    ) {
+        self.observe_with(poll, |conn| attribute_with(conn, |host| rules.select(host)));
+    }
+
+    fn observe_with<'a>(
+        &mut self,
+        poll: impl IntoIterator<Item = ConnSample<'a>>,
+        decide: impl Fn(&ConnSample) -> Option<Uuid>,
+    ) {
         let mut live = HashSet::new();
         for conn in poll {
-            let known = self.seen.contains(conn.id);
-            // An incomplete snapshot may fill in the host or rule on a later
-            // tick. Don't claim a new ID from it, or forget an existing one.
-            if conn.id.trim().is_empty()
-                || (!known && (conn.rule.trim().is_empty() || conn.host.trim().is_empty()))
-                || !live.insert(conn.id.to_owned())
-                || known
-                || rules.is_empty()
-            {
+            if conn.id.trim().is_empty() || live.contains(conn.id) {
                 continue;
             }
-            if let Some(id) = attribute(rules, &conn) {
+            // Move existing IDs across polls without cloning every live string.
+            if let Some(known) = self.seen.take(conn.id) {
+                live.insert(known);
+                continue;
+            }
+            // A new connection can gain a host/decision on a subsequent tick.
+            if conn.rule.trim().is_empty() || conn.host.trim().is_empty() {
+                continue;
+            }
+            live.insert(conn.id.to_owned());
+            if let Some(id) = decide(&conn) {
                 let count = self.pending.entry(id).or_default();
                 *count = count.saturating_add(1);
             }
