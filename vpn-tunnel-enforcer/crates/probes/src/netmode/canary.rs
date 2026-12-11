@@ -21,11 +21,11 @@ const LOOKUP_LIMIT: Duration = Duration::from_secs(4);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Canary {
-    /// A answered and no AAAA came back: the answers are our engine's.
+    /// One name answered A and completed AAAA with no records; no name returned IPv6.
     Captured,
     /// AAAA records came back: a resolver other than our engine answered.
     Escaped,
-    /// No A answer at all: nothing proven either way.
+    /// No complete A / AAAA pair: nothing proven either way.
     NoAnswer,
     /// Proxy mode: the engine takes no DNS; programs ask the system resolver directly.
     NotCaptured,
@@ -73,22 +73,26 @@ impl CanaryLookup for WireLookup {
 
 /// Runs the canary for TUN capture: A and AAAA of every [`CANARY_NAMES`] entry.
 pub async fn dns_canary<L: CanaryLookup>(lookup: &L) -> Canary {
-    let mut answered = false;
+    let mut paired = false;
     for name in CANARY_NAMES {
         let ask = |v6| async move {
             timeout(LOOKUP_LIMIT, lookup.lookup(name, v6))
                 .await
                 .ok()
                 .and_then(Result::ok)
-                .unwrap_or_default()
         };
         let (a, aaaa) = tokio::join!(ask(false), ask(true));
+        // Windows reports DNS_INFO_NO_RECORDS as Ok(empty). A timeout or
+        // resolver error is missing evidence, not proof of an empty reply.
+        let Some(aaaa) = aaaa else {
+            continue;
+        };
         if aaaa.iter().any(IpAddr::is_ipv6) {
             return Canary::Escaped;
         }
-        answered |= !a.is_empty();
+        paired |= aaaa.is_empty() && a.is_some_and(|ips| ips.iter().any(IpAddr::is_ipv4));
     }
-    if answered {
+    if paired {
         Canary::Captured
     } else {
         Canary::NoAnswer

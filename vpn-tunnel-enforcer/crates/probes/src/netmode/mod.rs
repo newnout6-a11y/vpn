@@ -93,7 +93,7 @@ pub enum Summary {
     Restricted,
     /// Foreign hosts, the transfer past the freeze band, QUIC and STUN all worked.
     Open,
-    /// No reference host answered over HTTPS.
+    /// A reference connection was tried and no reference host answered over HTTPS.
     Offline,
     /// No restriction proven, but not every check passed either.
     NotVerified,

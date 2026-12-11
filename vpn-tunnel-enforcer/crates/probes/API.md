@@ -638,9 +638,10 @@ pub async fn dns_canary<L: CanaryLookup>(lookup: &L) -> Canary;
 Modes: whitelist = a Russian host passes TLS while no foreign host does; the others need foreign
 TLS to work: freeze = the transfer stalls inside `FREEZE_BAND`; server-blocked = a server answers
 ICMP while its TCP port is silent (a reset is no ban); udp-blocked = every QUIC probe AND every
-STUN probe that ran met silence (QUIC on 443 alone may be a QUIC / port filter: then the UDP line
-warns `udp.quicCut` and no mode holds); doh-blocked = foreign DoH by name fails while the Windows
-resolver answers. `UdpEvidence`: `Dropped` = udp-blocked; `Passes` = any QUIC or STUN answer;
+STUN probe that ran met silence, while foreign TLS works. An unrelated datagram is inconclusive,
+not silence. QUIC silence with a STUN answer warns `udp.quicCut`, not a UDP block. Without any
+reference TCP attempt connectivity is not verified rather than offline. DoH-blocked = foreign
+DoH by name fails while the Windows resolver answers. `UdpEvidence`: `Dropped` = udp-blocked; `Passes` = any QUIC or STUN answer;
 `Unclear` otherwise (also under a whitelist or offline). It is a fact about the network, for the
 reactions' network memory, never a verdict about a server. A TLS handshake counts as passed whatever the certificate's issuer (a Russian CA
 still proves the path). Paths: with `session` (our TUN up) TCP / TLS / DoH / the transfer go
@@ -651,7 +652,10 @@ socket binds to the uplink, so another client's TUN does not carry the probes. T
 unbound socket: without an uplink address of the destination's family they are not run. In a TUN
 session the system resolver is our tunnel's: the DNS line says so (`step.dnsTun.*`).
 The canary relies on every session's sing-box answering AAAA empty (`dns.strategy = ipv4_only`):
-AAAA records = another resolver answered. Callers report proxy capture as `NotCaptured` (no DNS is
+AAAA records = another resolver answered. Capture requires one name with an IPv4 answer and
+a completed empty AAAA result. A timeout or query error is not an empty reply; without a
+complete pair or positive AAAA, the result is `NoAnswer` / `NotChecked`.
+Callers report proxy capture as `NotCaptured` (no DNS is
 taken there) and never run the canary for it.
 
 ## live (`vpnte_probes::live`)

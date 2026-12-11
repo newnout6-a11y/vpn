@@ -499,6 +499,87 @@ async fn dns_canary_states() {
     assert_eq!(Canary::Captured.verdict(), vpnte_base::types::Verdict::Ok);
 }
 
+/// A failed AAAA lookup is not an authoritative empty AAAA response.
+/// A and AAAA must form a pair for at least one name, never across names.
+#[tokio::test(start_paused = true)]
+async fn dns_canary_requires_a_completed_pair_for_one_name() {
+    struct SilentAaaa;
+    impl CanaryLookup for SilentAaaa {
+        async fn lookup(&self, _: &str, v6: bool) -> Result<Vec<IpAddr>, String> {
+            if v6 {
+                return std::future::pending().await;
+            }
+            Ok(vec![IpAddr::from([192, 0, 2, 1])])
+        }
+    }
+    let v4 = IpAddr::from([192, 0, 2, 1]);
+    let first = CANARY_NAMES[0];
+    let second = CANARY_NAMES[1];
+    let a_only = (first, false, vec![v4]);
+    let missing = Answers(vec![a_only.clone(), (second, true, vec![])]);
+    assert_eq!(dns_canary(&missing).await, Canary::NoAnswer);
+    assert_eq!(dns_canary(&SilentAaaa).await, Canary::NoAnswer);
+    let valid = Answers(vec![a_only, (first, true, vec![])]);
+    assert_eq!(dns_canary(&valid).await, Canary::Captured);
+    let mut escaped = valid;
+    escaped
+        .0
+        .push((second, true, vec!["2001:db8::1".parse().unwrap()]));
+    assert_eq!(dns_canary(&escaped).await, Canary::Escaped);
+    assert_eq!(
+        Canary::NoAnswer.verdict(),
+        vpnte_base::types::Verdict::NotChecked
+    );
+}
+
+/// No valid transaction, but not silence either: neither a pass nor proof
+/// that the network blocks UDP. The responder is local and never forwards.
+#[tokio::test]
+async fn unrelated_udp_replies_are_inconclusive() {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dst = socket.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let (_, from) = socket.recv_from(&mut [0u8; 1500]).await.unwrap();
+            socket.send_to(b"unrelated", from).await.unwrap();
+        }
+    });
+    let outcome = stun::probe(dst, None, Duration::from_secs(2)).await;
+    task.abort();
+    assert_eq!(outcome, Outcome::Failed);
+    let f = Facts {
+        quic: MUTE.to_vec(),
+        stun: vec![outcome, Outcome::Silent],
+        ..open()
+    };
+    assert_eq!(udp_evidence(&f), UdpEvidence::Unclear);
+    assert_eq!(classify(&f), (Vec::new(), Summary::NotVerified));
+}
+
+/// Without a corroborating foreign handshake, silence does not verify a
+/// UDP-specific restriction. A skipped connectivity test is not "offline".
+#[test]
+fn insufficient_reference_data_does_not_claim_a_block() {
+    let f = Facts {
+        quic: MUTE.to_vec(),
+        stun: MUTE.to_vec(),
+        ..Facts::default()
+    };
+    assert_eq!(classify(&f), (Vec::new(), Summary::NotVerified));
+    let udp = line(&f, StepKind::Udp);
+    assert_eq!(
+        (udp.status, udp.detail.key.as_ref()),
+        (StepStatus::Warn, "probes.netmode.step.udp.unclear")
+    );
+    let f = Facts {
+        ru: vec![SILENT],
+        foreign: vec![SILENT],
+        ..f
+    };
+    assert_eq!(classify(&f), (Vec::new(), Summary::Offline));
+    assert_eq!(line(&f, StepKind::Udp).status, StepStatus::Warn);
+}
+
 /// The live canary through the Windows DNS client (needs internet; meaningful in a TUN session).
 #[tokio::test]
 #[ignore = "needs internet"]

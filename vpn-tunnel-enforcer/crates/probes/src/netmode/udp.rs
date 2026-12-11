@@ -35,6 +35,7 @@ pub(super) async fn exchange(
         return Outcome::NotRun;
     }
     let mut buf = [0u8; 1500];
+    let mut outcome = Outcome::Silent;
     for _ in 0..ATTEMPTS {
         if socket.send(packet).await.is_err() {
             return Outcome::Failed;
@@ -42,11 +43,13 @@ pub(super) async fn exchange(
         match timeout(limit, socket.recv(&mut buf)).await {
             Ok(Ok(n)) if answers(&buf[..n]) => return Outcome::Ok,
             // Not the answer to this probe (a stray or forged datagram): proves nothing.
-            Ok(Ok(_)) | Err(_) => {}
+            // It was not silence, though. Allow a valid retry to win.
+            Ok(Ok(_)) => outcome = Outcome::Failed,
+            Err(_) => {}
             // Windows reports an ICMP port-unreachable as a reset of the connected socket.
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => return Outcome::Reset,
             Ok(Err(_)) => return Outcome::Failed,
         }
     }
-    Outcome::Silent
+    outcome
 }

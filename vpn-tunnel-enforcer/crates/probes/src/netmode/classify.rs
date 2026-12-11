@@ -82,7 +82,10 @@ pub fn classify(f: &Facts) -> (Vec<Mode>, Summary) {
     }
     let summary = if !modes.is_empty() {
         Summary::Restricted
-    } else if !ru_ok && !foreign_ok {
+    } else if !ru_ok
+        && !foreign_ok
+        && (f.foreign_ran() || f.ru.iter().any(|h| h.tcp != Outcome::NotRun))
+    {
         Summary::Offline
     } else if foreign_ok
         && f.transfer.as_ref().is_some_and(Transfer::complete)
@@ -228,7 +231,7 @@ fn udp(f: &Facts) -> Step {
     use StepStatus as S;
     let (status, key) = match (probes(&f.quic), probes(&f.stun)) {
         (P::Answered, P::Answered) => (S::Ok, "udp.ok"),
-        (P::Silent, P::Silent) => (S::Fail, "udp.blocked"),
+        (P::Silent, P::Silent) if f.foreign_ok() => (S::Fail, "udp.blocked"),
         (P::Silent, P::Answered) => (S::Warn, "udp.quicCut"),
         (P::Answered, P::Silent) => (S::Warn, "udp.quicOnly"),
         (P::NotRun, P::NotRun) => (S::NotRun, "udp.notRun"),
