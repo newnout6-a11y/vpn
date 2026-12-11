@@ -479,7 +479,10 @@ DNS blocking, the OS resolver (2.5 s), then the address the name had last time i
 itself (worst case about 11 s, typically under 1 s). `ViaSingBox(addr)` = UDP DNS to the
 running sing-box's loopback `dns-bootstrap-in` (TUN up; the socket binds loopback, so a
 non-loopback address fails as `Failed` without sending), A, else
-AAAA, 4 s per name. IP literals are answered in place. <= 4 lookups in flight; the first
+AAAA, 4 s per name. The shared core address codec checks the echoed name, type, class,
+message ID and flags; an unmatched or truncated reply is ignored within that budget, and a
+matching negative response ends that record type. IP literals are answered in place.
+<= 4 lookups in flight; the first
 failure fails the plan (no partial map); block-page answers (loopback, 0.0.0.0/8, link-local,
 multicast, broadcast) -> `Sinkhole`; forged answers with no trustworthy resolver (NXDOMAIN with
 AA, block-page-only) -> `Poisoned` (`engine.xray.resolve.poisoned`); private / CGNAT servers

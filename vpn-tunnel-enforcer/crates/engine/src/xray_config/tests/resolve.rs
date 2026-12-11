@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
 use vpnte_base::{AppError, ErrorKind};
-use vpnte_core::resolve::{ResolveError, ServerAddrs};
+use vpnte_core::resolve::{AddressQuery, AddressRecord, ResolveError, ServerAddrs};
 
-use crate::xray_config::resolve::{dialable, first, parse_answer, query, resolve_all};
+use crate::xray_config::resolve::{dialable, first, resolve_all};
 use crate::xray_config::{ResolveFault, ResolvePath, resolve_hosts};
 
 /// An answer to `q` with the given records (`(type, rdata)`, owner name compressed to the
@@ -31,37 +31,37 @@ fn answer(q: &[u8], records: &[(u16, &[u8])], rcode: u8) -> Vec<u8> {
 
 #[test]
 fn query_and_answer_wire_format() {
-    let q = query("nl.example.", 1, 0x1234).unwrap();
+    let request = AddressQuery::new(0x1234, "nl.example.", AddressRecord::A).unwrap();
+    let q = request.as_bytes();
     let mut want = vec![
         0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 2, b'n', b'l', 7,
     ];
     want.extend_from_slice(b"example");
     want.extend_from_slice(&[0, 0, 1, 0, 1]);
     assert_eq!(q, want);
-    assert!(query("a..example", 1, 1).is_none());
-    assert!(query(&format!("{}.example", "x".repeat(64)), 1, 1).is_none());
+    assert!(AddressQuery::new(1, "a..example", AddressRecord::A).is_none());
+    assert!(
+        AddressQuery::new(1, &format!("{}.example", "x".repeat(64)), AddressRecord::A).is_none()
+    );
 
     // A CNAME before the A record; AAAA data in an A answer is ignored.
     let cname: &[u8] = &[3, b'c', b'd', b'n', 0xc0, 12];
-    let a = answer(&q, &[(5, cname), (1, &[203, 0, 113, 7]), (28, &[0; 16])], 0);
+    let a = answer(q, &[(5, cname), (1, &[203, 0, 113, 7]), (28, &[0; 16])], 0);
     let ip: IpAddr = "203.0.113.7".parse().unwrap();
-    assert_eq!(parse_answer(&a, 0x1234, 1), Some(vec![ip]));
-    assert_eq!(parse_answer(&a, 0x1235, 1), None, "another id");
-    assert_eq!(parse_answer(&q, 0x1234, 1), None, "a query, not an answer");
-    assert_eq!(
-        parse_answer(&a[..a.len() - 2], 0x1234, 1),
-        None,
-        "truncated"
-    );
-    let nx = answer(&q, &[], 3);
-    assert_eq!(parse_answer(&nx, 0x1234, 1), Some(Vec::new()));
-    let q6 = query("nl.example", 28, 7).unwrap();
+    assert_eq!(request.response(&a), Some(Ok(vec![ip])));
+    let other = AddressQuery::new(0x1235, "nl.example", AddressRecord::A).unwrap();
+    assert_eq!(other.response(&a), None, "another id");
+    assert_eq!(request.response(q), None, "a query, not an answer");
+    assert_eq!(request.response(&a[..a.len() - 2]), None, "truncated");
+    let nx = answer(q, &[], 3);
+    assert_eq!(request.response(&nx), Some(Err(3)));
+    let q6 = AddressQuery::new(7, "nl.example", AddressRecord::Aaaa).unwrap();
     let v6: IpAddr = "2001:db8::7".parse().unwrap();
     let IpAddr::V6(bytes) = v6 else {
         unreachable!()
     };
-    let a6 = answer(&q6, &[(28, &bytes.octets())], 0);
-    assert_eq!(parse_answer(&a6, 7, 28), Some(vec![v6]));
+    let a6 = answer(q6.as_bytes(), &[(28, &bytes.octets())], 0);
+    assert_eq!(q6.response(&a6), Some(Ok(vec![v6])));
 }
 
 /// Block-page answers are refused; private / CGNAT servers are legitimate.
@@ -125,6 +125,44 @@ async fn fake_dns() -> SocketAddr {
         }
     });
     addr
+}
+
+/// A delayed reply for a different question or an explicitly truncated
+/// answer must never replace a complete reply for this request. All packets
+/// stay between this test's loopback sockets; the addresses are data only.
+#[tokio::test]
+async fn local_bootstrap_waits_for_the_complete_matched_reply() {
+    for truncated in [true, false] {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = sock.local_addr().unwrap();
+        let worker = tokio::spawn(async move {
+            let mut query = [0_u8; 512];
+            let (n, peer) = sock.recv_from(&mut query).await.unwrap();
+            let q = &query[..n];
+            let mut late = answer(q, &[(1, &[192, 0, 2, 9])], 0);
+            if truncated {
+                late[2] |= 0x02; // TC: this is not the complete RRset.
+            } else {
+                late[13] = b'b'; // b.example, not a.example.
+            }
+            sock.send_to(&late, peer).await.unwrap();
+            let good = answer(q, &[(1, &[192, 0, 2, 11])], 0);
+            sock.send_to(&good, peer).await.unwrap();
+        });
+        let result = resolve_hosts(
+            &["a.example".to_owned()],
+            ResolvePath::ViaSingBox(server),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        worker.await.unwrap();
+        assert_eq!(
+            result.addrs["a.example"],
+            IpAddr::from([192, 0, 2, 11]),
+            "truncated={truncated}"
+        );
+    }
 }
 
 /// TUN up: every host through `dns-bootstrap-in` (A, else AAAA); literals pass through.
