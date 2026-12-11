@@ -60,12 +60,29 @@ pub fn utls_fingerprint(device: ClientDevice) -> &'static str {
 
 /// Control characters become spaces, outer whitespace goes, at most `max_chars` characters.
 pub fn clean_text(raw: &str, max_chars: usize) -> String {
-    let spaced: String = raw
+    // Never allocate an unbounded copy just to return a short UI label.
+    let mut capped: String = raw
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
+        .skip_while(|c| c.is_whitespace())
+        .take(max_chars)
         .collect();
-    let capped: String = spaced.trim().chars().take(max_chars).collect();
-    capped.trim_end().to_owned()
+    capped.truncate(capped.trim_end().len());
+    capped
+}
+
+/// Short identifier for diagnostics only. A malformed protocol, plugin or
+/// transport field may contain an entire link rather than an identifier.
+pub(crate) fn diagnostic_label(raw: &str) -> &str {
+    if (1..=64).contains(&raw.len())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'_' | b'.'))
+    {
+        raw
+    } else {
+        "unknown"
+    }
 }
 
 /// Display name: [`clean_text`] capped at [`NAME_MAX_CHARS`]; may come back empty.
@@ -180,6 +197,8 @@ mod tests {
         let long = "я".repeat(300);
         assert_eq!(clean_name(&long).chars().count(), NAME_MAX_CHARS);
         assert_eq!(clean_text(&format!("{} x", "a".repeat(4)), 5), "aaaa");
+        assert_eq!(clean_text("\u{00a0}\t😀\0abc", 3), "😀 a");
+        assert_eq!(clean_text("abc", 0), "");
     }
 
     /// AT-04-004: IPv6 loses its brackets; zone ids, ports and unbalanced brackets are refused.

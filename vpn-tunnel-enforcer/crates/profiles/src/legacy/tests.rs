@@ -192,3 +192,16 @@ fn refusals() {
         Msg::new("profiles.legacy.unsupportedProtocol").arg("protocol", "ssh")
     );
 }
+
+#[test]
+fn legacy_diagnostics_do_not_repeat_credentials_disguised_as_type_or_plugin() {
+    for outbound in [
+        serde_json::json!({"type":"https://user:PRIVATE@proxy.example:443"}),
+        serde_json::json!({"type":"shadowsocks", "server":"node.example", "server_port":80,
+            "method":"aes-128-gcm","password":"SYNTH","plugin":"https://example.test/a?token=PRIVATE"}),
+    ] {
+        let err = super::from_legacy("Node", "", &outbound, None).unwrap_err();
+        let debug = format!("{err} {err:?}");
+        assert!(!debug.to_ascii_lowercase().contains("private"));
+    }
+}

@@ -6,6 +6,8 @@
 //! Format: Happ's public docs (`happ.su/main/dev-docs/routing`). Single values are JSON strings,
 //! `"true"` included; site and IP lists use Xray's routing syntax (`domain:`, `full:`,
 //! `keyword:`, `regexp:`, `geosite:`, `geoip:`, CIDR).
+use std::fmt;
+
 use ipnet::IpNet;
 use percent_encoding::percent_decode_str;
 use serde_json::{Map, Value};
@@ -62,7 +64,7 @@ pub enum RoutingValue {
 }
 
 /// The parts of a profile that can matter to the user's rules, as written.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RoutingProfile {
     /// `Name`.
     pub name: Option<String>,
@@ -88,7 +90,7 @@ pub enum Route {
 }
 
 /// One list entry: what it says and how it was written.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RouteEntry {
     pub route: Route,
     pub entry: Entry,
@@ -97,7 +99,7 @@ pub struct RouteEntry {
 }
 
 /// An entry of a site or IP list.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Entry {
     /// `domain:x`: the domain and its subdomains.
     Domain(String),
@@ -119,6 +121,32 @@ pub enum Entry {
     External(String),
     /// Not an entry of its list (a number in a site list, a word in an IP list…).
     Unknown(String),
+}
+
+// Route data is a preview, not telemetry. Resolver URLs and arbitrary provider
+// strings can include credentials, so even nested Debug output is structural.
+impl fmt::Debug for RoutingProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RoutingProfile")
+            .field("entries", &self.entries.len())
+            .field("resolvers", &self.dns.len())
+            .field("dns_hosts", &self.dns_hosts)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for RouteEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RouteEntry")
+            .field("route", &self.route)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for Entry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Entry(<hidden>)")
+    }
 }
 
 /// Reads a routing value: a `happ://routing/…` link, its base64 payload or the JSON itself.
@@ -162,6 +190,12 @@ fn link_rest(value: &str) -> Option<&str> {
 /// The JSON text of a payload: the JSON itself or its base64, either percent-encoded or not
 /// (senders escape the padding as `%3D` as often as not).
 fn json_text(payload: &str) -> Option<String> {
+    // A provider can send raw JSON containing escaped URL components. Decode
+    // only the envelope, never literal percent escapes inside valid JSON.
+    let raw = payload.trim();
+    if raw.starts_with('{') && serde_json::from_str::<serde::de::IgnoredAny>(raw).is_ok() {
+        return Some(raw.to_owned());
+    }
     let decoded = percent_decode_str(payload)
         .decode_utf8()
         .map_or_else(|_| payload.to_owned(), |text| text.into_owned());

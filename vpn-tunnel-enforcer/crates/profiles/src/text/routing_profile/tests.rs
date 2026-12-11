@@ -297,6 +297,33 @@ fn payload_forms() {
     }
 }
 
+#[test]
+fn raw_json_in_a_preview_does_not_unescape_provider_values_twice() {
+    let json = r#"{"Name":"Node%22","DirectSites":["keyword:%2F"],"RemoteDNSType":"DoH","RemoteDNSDomain":"https://dns.example/a%2Fb?key=PRIVATE_VALUE"}"#;
+    let wrapped =
+        percent_encoding::utf8_percent_encode(json, percent_encoding::NON_ALPHANUMERIC).to_string();
+    for form in [
+        json.to_owned(),
+        format!("happ://routing/add/{json}"),
+        format!("happ://routing/onadd/{wrapped}"),
+        STANDARD.encode(json),
+    ] {
+        let profile = profile_of(&form);
+        assert_eq!(profile.name.as_deref(), Some("Node%22"));
+        assert_eq!(profile.entries[0].raw, "keyword:%2F");
+        assert_eq!(profile.dns, ["https://dns.example/a%2Fb?key=PRIVATE_VALUE"]);
+    }
+}
+
+#[test]
+fn preview_debug_does_not_repeat_route_or_dns_payloads() {
+    let p = profile_of(
+        r#"{"Name":"PRIVATE","DirectSites":["keyword:PRIVATE"],"RemoteDns":"https://dns.example/?key=PRIVATE"}"#,
+    );
+    let debug = format!("{p:?} {:?} {:?}", p.entries[0], p.entries[0].entry);
+    assert!(!debug.to_ascii_lowercase().contains("private"));
+}
+
 /// What is not a routing profile says so; a damaged link says it is damaged.
 #[test]
 fn refusals() {

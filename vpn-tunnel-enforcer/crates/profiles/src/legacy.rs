@@ -5,7 +5,7 @@
 use serde_json::Value;
 use vpnte_base::{AppError, Msg};
 
-use crate::common::fields::{clean_name, display_name};
+use crate::common::fields::{clean_name, diagnostic_label, display_name};
 use crate::json::scan::Origin;
 use crate::json::singbox::{self, Input, SUPPORTED};
 use crate::model::{NativeXray, Profile, SkipReason};
@@ -75,7 +75,9 @@ pub fn from_legacy(
         Some(profile) => profile,
         None => {
             if !SUPPORTED.contains(&kind.as_str()) {
-                return Err(LegacyError::UnsupportedProtocol(kind));
+                return Err(LegacyError::UnsupportedProtocol(
+                    diagnostic_label(&kind).into(),
+                ));
             }
             let input = Input {
                 obj,
@@ -129,17 +131,23 @@ fn reparse(source_uri: Option<&str>) -> Option<Profile> {
 /// English diagnostic of a skip reason (for logs; never contains credentials).
 fn describe(reason: &SkipReason) -> String {
     match reason {
-        SkipReason::UnknownScheme(s) => format!("unknown protocol {s}"),
+        SkipReason::UnknownScheme(s) => format!("unknown protocol {}", diagnostic_label(s)),
         SkipReason::Invalid { scheme, detail } => format!("{scheme}: {detail}"),
         SkipReason::MissingCredential => "missing credential".into(),
         SkipReason::ShadowTlsNeedsInner => {
             "a ShadowTLS outbound needs an inner Shadowsocks outbound".into()
         }
-        SkipReason::UnsupportedPlugin(p) => format!("unsupported Shadowsocks plugin {p}"),
-        SkipReason::UnsupportedTransport(t) => format!("unsupported transport {t}"),
+        SkipReason::UnsupportedPlugin(p) => {
+            format!("unsupported Shadowsocks plugin {}", diagnostic_label(p))
+        }
+        SkipReason::UnsupportedTransport(t) => {
+            format!("unsupported transport {}", diagnostic_label(t))
+        }
         SkipReason::Duplicate => "duplicate".into(),
         SkipReason::NativeGraphRejected(d) => format!("Xray graph rejected: {d}"),
-        SkipReason::UnsupportedProtocol(p) => format!("unsupported protocol {p}"),
+        SkipReason::UnsupportedProtocol(p) => {
+            format!("unsupported protocol {}", diagnostic_label(p))
+        }
         SkipReason::AwgInvalid(invalid) => {
             format!("invalid AmneziaWG parameters {}", invalid.names())
         }
