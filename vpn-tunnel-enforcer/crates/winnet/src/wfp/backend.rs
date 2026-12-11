@@ -279,7 +279,11 @@ mod tests {
             ids.iter().all(|id| !census.dynamic.contains(id)),
             "closing the session removes its filters"
         );
+        assert_eq!(census, start, "no filters left by either session");
         objects.restore();
+        let restored = Engine::open_persistent().unwrap();
+        assert!(restored.sublayer(&SUBLAYER_KEY).unwrap().is_none());
+        assert!(!restored.provider_exists(&PROVIDER_KEY).unwrap());
     }
 
     /// `remove_all` on a machine without a real installation (it deletes every object of ours).
