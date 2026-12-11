@@ -210,10 +210,17 @@ pub async fn export_with_cancel(
         };
         let token = lease.token().clone();
         let target = dest.clone();
-        let job = tokio::task::spawn_blocking(move || {
-            build::write(&target, inputs, live, progress, notices, token)
-        });
-        let (partial, result) = lease.wait(job).await?.map_err(AppError::internal)??;
+        // Admit the blocking worker through the lease. A cancellation between
+        // spawning it and registration must not release the resource too early.
+        let (partial, result) = lease
+            .wait(async move {
+                tokio::task::spawn_blocking(move || {
+                    build::write(&target, inputs, live, progress, notices, token)
+                })
+                .await
+            })
+            .await?
+            .map_err(AppError::internal)??;
         lease.commit(move || partial.commit(&dest).map(|()| result))
     })
     .await

@@ -19,8 +19,9 @@ use super::{ExportProgress, ExportStage, NoticeSink, cleanup_notice};
 
 /// JSON files larger than this are redacted line by line as text instead of parsed.
 const JSON_PARSE_MAX: u64 = 16 * 1024 * 1024;
-/// Lines between cancellation checks while streaming a file.
-const CHECK_EVERY: u64 = 4096;
+/// Target for each synchronous text-redaction pass. A credential continued on the
+/// next line stays in the same pass, even across a batch boundary.
+const LOG_BATCH: usize = 4096;
 /// Rename attempts when a scanner briefly holds the new file (sharing violation / access denied).
 const RENAME_ATTEMPTS: u32 = 10;
 
@@ -144,8 +145,7 @@ impl Archive {
         }
     }
 
-    /// `Err(cancelled)` once the operation was cancelled (checked before every entry and every
-    /// few thousand lines).
+    /// Checked before every entry, log batch and streamed record.
     pub(super) fn check(&self) -> AppResult<()> {
         if self.cancel.is_cancelled() {
             Err(AppError::cancelled())
@@ -170,8 +170,11 @@ impl Archive {
     }
 
     fn write(&mut self, data: &[u8]) -> AppResult<()> {
-        self.zip.write_all(data)?;
-        self.progress.send_modify(|p| p.bytes += data.len() as u64);
+        for chunk in data.chunks(64 * 1024) {
+            self.check()?;
+            self.zip.write_all(chunk)?;
+            self.progress.send_modify(|p| p.bytes += chunk.len() as u64);
+        }
         Ok(())
     }
 
@@ -198,9 +201,20 @@ impl Archive {
         Ok(())
     }
 
+    /// The app log tail can hold a MiB of records. Redact bounded batches instead of
+    /// pinning the export resource for an entire set of log tails after cancellation.
+    pub(super) fn log_text(&mut self, text: &str) -> AppResult<String> {
+        scrub_log(text, |batch| {
+            self.check()?;
+            Ok(self.redactor.text(batch, Policy::Log))
+        })
+    }
+
     /// A JSON document, redacted with `policy`, pretty-printed.
     pub(super) fn json(&mut self, name: &str, mut v: Value, policy: Policy) -> AppResult<()> {
+        self.check()?;
         self.redactor.json(&mut v, policy);
+        self.check()?;
         let data = crate::pretty_json(&v).map_err(AppError::internal)?;
         self.bytes(name, &data)
     }
@@ -277,9 +291,7 @@ impl Archive {
                 break;
             }
             n += 1;
-            if n.is_multiple_of(CHECK_EVERY) {
-                self.check()?;
-            }
+            self.check()?;
             let mut line = buf.as_slice();
             if n == 1 {
                 line = crate::strip_bom(line);
@@ -318,14 +330,12 @@ impl Archive {
 fn is_text(path: &Path, cancel: &CancellationToken) -> io::Result<bool> {
     let mut reader = BufReader::new(File::open(path)?);
     let mut buf = Vec::new();
-    let mut n = 0u64;
     loop {
         buf.clear();
         if reader.read_until(b'\n', &mut buf)? == 0 {
             return Ok(true);
         }
-        n += 1;
-        if n.is_multiple_of(CHECK_EVERY) && cancel.is_cancelled() {
+        if cancel.is_cancelled() {
             return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
         match std::str::from_utf8(&buf) {
@@ -334,6 +344,42 @@ fn is_text(path: &Path, cancel: &CancellationToken) -> io::Result<bool> {
             Err(_) => return Ok(false),
         }
     }
+}
+
+/// Text in logs is normally already scrubbed per record. Keep the extra pass over
+/// loaded logs equivalent for assignments with whitespace around ':' / '=', HTTP
+/// authentication and resolver errors. In particular never split "Bearer\\nVALUE".
+pub(super) fn scrub_log(
+    text: &str,
+    mut redact: impl FnMut(&str) -> AppResult<String>,
+) -> AppResult<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
+    let mut end = 0;
+    let mut previous: &str = "";
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            if end - start >= LOG_BATCH
+                && !trimmed.starts_with([':', '='])
+                && !previous.ends_with([':', '='])
+                && !["basic", "bearer", "digest", "negotiate"]
+                    .iter()
+                    .any(|scheme| {
+                        previous
+                            .get(previous.len().saturating_sub(scheme.len())..)
+                            .is_some_and(|tail| tail.eq_ignore_ascii_case(scheme))
+                    })
+            {
+                out.push_str(&redact(&text[start..end])?);
+                start = end;
+            }
+            previous = trimmed;
+        }
+        end += line.len();
+    }
+    out.push_str(&redact(&text[start..])?);
+    Ok(out)
 }
 
 fn zip_err(e: zip::result::ZipError) -> AppError {

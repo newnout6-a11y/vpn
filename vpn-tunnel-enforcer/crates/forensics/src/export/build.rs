@@ -70,7 +70,7 @@ pub(super) fn write(
         }
     }
     if let Some(lines) = inputs.support.service {
-        let scrubbed = a.redactor.text(&lines, Policy::Log);
+        let scrubbed = a.log_text(&lines)?;
         a.bytes("service-log.txt", scrubbed.as_bytes())?;
     }
 
@@ -230,12 +230,17 @@ fn log_tails(a: &mut Archive, dir: &Path) -> AppResult<()> {
         a.check()?;
         match logging::tail(dir, file, TAIL_MAX_BYTES) {
             Ok(t) => out.push(json!({
-                "name": t.name, "size": t.size, "truncated": t.truncated, "content": t.content,
+                "name": a.log_text(&t.name)?, "size": t.size,
+                "truncated": t.truncated, "content": a.log_text(&t.content)?,
             })),
             Err(e) => tracing::warn!("diagnostics export: {} unreadable: {e}", file.file_name()),
         }
     }
-    a.json("app-log.json", json!({ "files": out }), Policy::Log)
+    // Both text fields went through the full Policy::Log above. Re-walking
+    // the assembled JSON here would reintroduce the uninterruptible pass.
+    a.check()?;
+    let data = crate::pretty_json(&json!({ "files": out })).map_err(AppError::internal)?;
+    a.bytes("app-log.json", &data)
 }
 
 /// Engine logs in full as `runtime-<file>` (the old runtime-*.log entries), current and previous.

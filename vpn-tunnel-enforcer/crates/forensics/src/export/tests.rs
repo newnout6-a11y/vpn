@@ -208,6 +208,38 @@ fn secrets_are_scrubbed() {
     }
 }
 
+#[test]
+fn batched_log_scrubbing_keeps_continued_credentials_and_stops_early() {
+    use super::archive::scrub_log;
+    use vpnte_base::{AppError, ErrorKind};
+    let prefix = "normal event\n".repeat(312);
+    for marker in [
+        "password\n  =\n  FAKE-SECRET",
+        "token:\r\n \r\n FAKE-SECRET",
+        "Authorization: BeArEr\n FAKE-SECRET",
+        "Bearer\n  FAKE-SECRET",
+        "Could not resolve host:\n FAKE-SECRET",
+    ] {
+        let text = format!("{prefix}{marker}\nordinary\n{prefix}");
+        let mut r = Redactor::new(None);
+        let out = scrub_log(&text, |s| Ok(r.text(s, Policy::Log))).unwrap();
+        assert_eq!(out, r.text(&text, Policy::Log));
+        assert!(!out.contains("FAKE-SECRET"));
+    }
+    let mut calls = 0;
+    let result = scrub_log(&prefix.repeat(100), |s| {
+        calls += 1;
+        assert!(s.len() < 4200);
+        if calls == 2 {
+            Err(AppError::cancelled())
+        } else {
+            Ok(s.into())
+        }
+    });
+    assert_eq!(result.unwrap_err().kind, ErrorKind::Cancelled);
+    assert_eq!(calls, 2);
+}
+
 /// Snapshot selection (DX:270-312): 2 h window after the last app start, ≤ 40, else newest 12,
 /// oldest first; name time wins over mtime.
 #[test]
