@@ -93,3 +93,59 @@ fn unreadable_git_aborts_the_apply() {
     assert!(!journal.is_applied(Feature::DevGit));
     assert!(!dir.path().join("gitconfig").exists());
 }
+
+/// Global keys may legally have several values. Replacing all of them after
+/// saving just one (git --get) would silently lose user data on rollback.
+#[test]
+fn ambiguous_git_values_are_not_replaced() {
+    let dir = TempDir::new("tweaks");
+    let Some(git) = git_on(&dir) else {
+        eprintln!("git not found; skipped");
+        return;
+    };
+    let path = dir.path().join("gitconfig");
+    let first = "[http]\n    proxy = http://corp.example:8080\n";
+    for second in [
+        "    proxy = http://other.example:3128\n",
+        "    proxy = http://corp.example:8080\n",
+        "    proxy = \"\"\n",
+    ] {
+        let original = format!("{first}{second}");
+        std::fs::write(&path, &original).unwrap();
+        let journal = Journal::open(&dir.path().join("data"), no_registry);
+        let addr = HostPort::parse("127.0.0.1:10808").unwrap();
+        let result = journal.apply(&with_git(git.clone()), &plan(&addr, ProxyKind::Socks5));
+        assert!(matches!(result, Err(TweakError::Unreadable(..))));
+        assert!(!journal.is_applied(Feature::DevGit));
+        assert!(
+            git.write(
+                GitKey::HttpProxy,
+                &Val::Text("http://local.example:80".into())
+            )
+            .is_err()
+        );
+        assert!(git.write(GitKey::HttpProxy, &Val::Absent).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+}
+
+/// Read the same value that a future journal can restore, never a trimmed or
+/// truncated approximation. The large case exceeds a typical child pipe.
+#[test]
+fn git_reads_exactly_one_reversible_value() {
+    let dir = TempDir::new("tweaks");
+    let Some(git) = git_on(&dir) else {
+        eprintln!("git not found; skipped");
+        return;
+    };
+    let path = dir.path().join("gitconfig");
+    for value in ["".into(), " ".into(), "x".repeat(4096)] {
+        std::fs::write(&path, format!("[http]\nproxy = \"{value}\"\n")).unwrap();
+        assert_eq!(git.read(GitKey::HttpProxy).unwrap(), Val::Text(value));
+    }
+    for value in ["a\\nb".into(), "x".repeat(4097), "x".repeat(256 * 1024)] {
+        std::fs::write(&path, format!("[http]\nproxy = \"{value}\"\n")).unwrap();
+        let err = git.read(GitKey::HttpProxy).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+}

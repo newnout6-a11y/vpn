@@ -2,7 +2,7 @@
 use std::path::{Component, Path, Prefix};
 
 use super::model::{BlockKind, Feature, Record, RegHive, Target, Val};
-use crate::tweaks::{block, sysproxy};
+use crate::tweaks::{block, git, sysproxy};
 
 /// Load-time admission of [`Target::Reg`] records: `(hive, key, name, value) -> allowed`. The
 /// package that writes registry values supplies it; records it does not admit are dropped.
@@ -39,7 +39,7 @@ pub(crate) fn admitted(r: &Record, admit_reg: RegAdmit) -> bool {
             }
             Target::Git { .. } => all(&|v| match v {
                 Val::Absent => true,
-                Val::Text(t) => t.len() <= 4096 && !t.chars().any(char::is_control),
+                Val::Text(t) => git::reversible(t),
                 _ => false,
             }),
             Target::Block { kind, path } => {

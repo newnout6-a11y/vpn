@@ -582,6 +582,9 @@ legacy::{LegacySources { receipts_dir, gradle_props, studio_root } + current_use
   may also contain `previousOwned`: the exact still-owned value read before this apply.
   It is temporary rollback evidence only, not a second live endpoint. A completed refresh
   clears it. Older rows without this field still load, and unrelated targets ignore it.
+- Git's opt-in target reads exactly one NUL-delimited value per key (empty differs from
+  absent). Multiple or non-reversible values abort this apply before any system write;
+  no `--replace-all` or `--unset-all` can destroy an existing list.
 - `Soft::apply` points the per-user system proxy at `addr` (WinINet default connection: `addr` as
   an HTTP proxy for every protocol, so it must be the engine's mixed inbound; loopback and local
   names direct; setup script and auto-detection off), writes `HTTP(S)_PROXY` / `ALL_PROXY` = the

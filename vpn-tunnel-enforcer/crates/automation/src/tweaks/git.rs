@@ -19,6 +19,13 @@ use super::journal::{Feature, GitKey, Target, Val};
 /// A `git config` call that has not finished by then is killed (the old app used 10 s).
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+/// A Git key must fit in one journal value; never truncate or merge a list.
+const MAX_VALUE: usize = 4096;
+
+pub(super) fn reversible(value: &str) -> bool {
+    value.len() <= MAX_VALUE && !value.chars().any(char::is_control)
+}
+
 /// How to run Git, and which file `--global` means for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitCli {
@@ -48,26 +55,32 @@ impl GitCli {
 
     /// Current value; exit code 1 = not set.
     pub fn read(&self, key: GitKey) -> io::Result<Val> {
-        let out = self.run(&["--get", key.name()])?;
+        // A regular --get hides earlier values. --replace-all would destroy
+        // them and an eventual rollback would restore only the last one.
+        let out = self.run(&["--null", "--get-all", key.name()])?;
         match out.code {
-            0 => {
-                let value = out.stdout.strip_suffix('\n').unwrap_or(&out.stdout);
-                Ok(Val::Text(
-                    value.strip_suffix('\r').unwrap_or(value).to_owned(),
-                ))
-            }
-            1 => Ok(Val::Absent),
-            code => Err(failed("git config --get", code)),
+            0 => out
+                .stdout
+                .strip_suffix('\0')
+                .filter(|text| reversible(text)) // rejects any second value's embedded NUL
+                .map(|text| Val::Text(text.to_owned()))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Git proxy is not a single reversible value",
+                    )
+                }),
+            1 if out.stdout.is_empty() => Ok(Val::Absent),
+            code => Err(failed("git config --get-all", code)),
         }
     }
 
-    /// Sets (replacing every value of the key) or unsets; exit code 5 on unset = already absent.
+    /// One key, one value. Git itself refuses to set/unset a multi-valued key,
+    /// even if the second value appeared between our baseline read and write.
     pub fn write(&self, key: GitKey, value: &Val) -> io::Result<bool> {
-        let (args, ok): (Vec<&str>, &[i32]) = match value {
-            Val::Text(v) if !v.chars().any(char::is_control) => {
-                (vec!["--replace-all", key.name(), v], &[0])
-            }
-            Val::Absent => (vec!["--unset-all", key.name()], &[0, 5]),
+        let args = match value {
+            Val::Text(v) if reversible(v) => vec![key.name(), v],
+            Val::Absent => vec!["--unset", key.name()],
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -76,7 +89,10 @@ impl GitCli {
             }
         };
         let out = self.run(&args)?;
-        if ok.contains(&out.code) {
+        // Exit 5 on --unset may mean either absent or ambiguous.
+        if out.code == 0
+            || (out.code == 5 && *value == Val::Absent && self.read(key)? == Val::Absent)
+        {
             Ok(false)
         } else {
             Err(failed("git config", out.code))
@@ -96,30 +112,55 @@ impl GitCli {
         }
         let mut child = cmd.spawn()?;
         let started = Instant::now();
-        // `git config` prints one line at most, so the pipe cannot fill up while we poll.
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            if started.elapsed() > TIMEOUT {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "git config timed out",
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(10));
+        // Drain concurrently: even one unusually long value can fill the pipe
+        // before Git exits. Reading one byte beyond "value + NUL" bounds both
+        // allocation and parsing without accepting a prefix as the real value.
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let pipe = child.stdout.take();
+        let wait = || -> io::Result<_> {
+            std::thread::Builder::new().spawn(move || {
+                let output = pipe
+                    .ok_or_else(|| io::Error::other("no Git output pipe"))
+                    .and_then(read_output);
+                let _ = send.send(output);
+            })?;
+            let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "git config timed out");
+            let status = loop {
+                if let Some(status) = child.try_wait()? {
+                    break status;
+                }
+                if started.elapsed() > TIMEOUT {
+                    return Err(timed_out());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let stdout = receive
+                .recv_timeout(TIMEOUT.saturating_sub(started.elapsed()))
+                .map_err(|_| timed_out())??;
+            Ok((status, stdout))
         };
-        let mut stdout = String::new();
-        if let Some(mut pipe) = child.stdout.take() {
-            pipe.read_to_string(&mut stdout)?;
-        }
+        let (status, stdout) = wait().inspect_err(|_| {
+            let _ = child.kill();
+            let _ = child.wait();
+        })?;
         Ok(Output {
             code: status.code().unwrap_or(-1),
             stdout,
         })
     }
+}
+
+fn read_output(pipe: impl Read) -> io::Result<String> {
+    let mut stdout = String::new();
+    pipe.take((MAX_VALUE + 2) as u64)
+        .read_to_string(&mut stdout)?;
+    if stdout.len() > MAX_VALUE + 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Git proxy value too large",
+        ));
+    }
+    Ok(stdout)
 }
 
 struct Output {
