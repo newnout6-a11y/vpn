@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use tokio::sync::watch;
-use vpnte_base::AppResult;
+use vpnte_base::{AppError, AppResult};
+use vpnte_ui::maintenance::MaintenanceApi;
 use vpnte_ui::settings::*;
 
 use super::{SettingsService, Shared, actions, auto, rules, save, wizard};
@@ -100,7 +101,19 @@ impl SettingsApi for SettingsService {
     }
 
     async fn export_diagnostics(&self) -> AppResult<DiagnosticsExport> {
-        Err(unavailable("app.settings.diagnosticsUnavailable"))
+        let service = self
+            .0
+            .maintenance
+            .as_ref()
+            .ok_or_else(|| unavailable("app.settings.diagnosticsUnavailable"))?;
+        let done = service
+            .export_diagnostics(self.0.backend.shutdown.child_token())
+            .await?
+            .ok_or_else(AppError::cancelled)?;
+        Ok(DiagnosticsExport {
+            path: done.path,
+            cleanup_failed: done.cleanup_failed,
+        })
     }
 
     async fn clear_captures(&self) -> AppResult<()> {

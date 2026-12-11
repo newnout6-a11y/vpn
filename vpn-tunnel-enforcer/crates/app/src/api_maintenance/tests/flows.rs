@@ -441,6 +441,34 @@ async fn a_second_export_is_refused_while_the_first_asks_where_to_save() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_and_maintenance_share_progress_and_the_dialog_claim() {
+    use crate::api_maintenance::export::ExportClaim;
+    use vpnte_ui::settings::SettingsApi;
+    let r = rig("settings-zip");
+    let settings = crate::api_settings::test_support::with_maintenance(
+        r.shared.backend.clone(),
+        r.api.clone(),
+    );
+    let mut state = settings.state();
+    let _claim = ExportClaim::take(r.shared.clone()).expect("one shared Save dialog");
+    let err = settings
+        .export_diagnostics()
+        .await
+        .expect_err("must not open a second dialog");
+    assert_eq!(err.user_msg().key, "core.ops.busy");
+    for running in [true, false] {
+        r.shared.state.send_modify(|s| s.export.running = running);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            state.wait_for(|s| s.diagnostics_export_running == running),
+        )
+        .await
+        .expect("progress reached settings")
+        .expect("state still published");
+    }
+}
+
 /// The claim goes with the detached pack: a page that goes away mid-export (its future dropped)
 /// does not free it, since nothing else marks the export busy before the pack registers.
 #[tokio::test]

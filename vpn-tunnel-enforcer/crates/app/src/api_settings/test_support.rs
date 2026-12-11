@@ -324,3 +324,17 @@ impl AutostartOs for FakeAutostart {
         Ok(false)
     }
 }
+
+/// The real Settings dispatcher sharing the Maintenance page's exporter.
+/// No OS writes, and no call to the file picker when another export owns the claim.
+pub(crate) fn with_maintenance(
+    backend: Arc<Backend>,
+    maintenance: crate::api_maintenance::MaintenanceService,
+) -> super::SettingsService {
+    super::SettingsService(super::Shared::start(
+        backend,
+        Arc::new(FakeAutostart::default()),
+        None,
+        Some(maintenance),
+    ))
+}

@@ -151,8 +151,13 @@ fn contexts(wiring: Wiring, start: Start) -> Vec<Box<dyn RootContext>> {
     ));
     let mut out = api_dashboard::contexts(&backend, &built.automation);
     out.extend(api_servers::contexts(&backend));
-    out.extend(api_settings::contexts(&backend, &built.automation));
-    out.extend(api_maintenance::contexts(&backend, &built));
+    let maintenance = api_maintenance::MaintenanceService::start(&backend, &built);
+    out.extend(api_settings::contexts(
+        &backend,
+        &built.automation,
+        maintenance.clone(),
+    ));
+    out.push(maintenance.context());
     out.extend(api_tools::contexts(&backend));
     out.extend(api_lists::contexts(&backend, &built));
     out.extend(crate::svc_update::contexts(&backend));

@@ -7,7 +7,7 @@
 //! mid-call never leaves a half-done change behind. Privileged features exist only when the
 //! process is elevated (NOADMIN §0): browser hardening answers `Permission` otherwise. Rotation,
 //! adaptive bypass, location privacy and browser hardening act through the automation (`auto`);
-//! features this build does not wire (config transfer, packet capture, diagnostics export) answer
+//! diagnostics shares the Maintenance exporter. Features not wired in this build (packet capture, config transfer) answer
 //! with an honest "not available" error and never pretend to work.
 mod actions;
 mod auto;
@@ -42,6 +42,7 @@ use vpnte_ui::wizard::{WizardApi, WizardState};
 use vpnte_winnet::autostart::{AutostartOs, RunValue};
 
 use crate::api_helper::HelperService;
+use crate::api_maintenance::MaintenanceService;
 use crate::services::Backend;
 use crate::svc_auto::Automation;
 pub use wizard::WizardService;
@@ -50,7 +51,11 @@ pub use wizard::WizardService;
 /// `Rc<dyn WizardApi>`, `Rc<dyn LogsApi>` and the capability view `Rc<dyn HelperApi>`. Call it
 /// inside the tokio runtime (the projection tasks start here, stopped by `backend.shutdown`)
 /// after `backend.tunnel` was set.
-pub fn contexts(backend: &Arc<Backend>, automation: &Arc<Automation>) -> Vec<Box<dyn Any>> {
+pub fn contexts(
+    backend: &Arc<Backend>,
+    automation: &Arc<Automation>,
+    maintenance: MaintenanceService,
+) -> Vec<Box<dyn Any>> {
     // Here, not in `Shared::start`: page tests must not change the process-wide list.
     bypass::spawn(backend);
     // Never fails on Windows in practice; an unknown path makes the autostart read-back fail
@@ -60,7 +65,12 @@ pub fn contexts(backend: &Arc<Backend>, automation: &Arc<Automation>) -> Vec<Box
         std::path::PathBuf::new()
     });
     let autostart = Arc::new(RunValue { exe });
-    let shared = Shared::start(backend.clone(), autostart, Some(automation.clone()));
+    let shared = Shared::start(
+        backend.clone(),
+        autostart,
+        Some(automation.clone()),
+        Some(maintenance),
+    );
     let helper = HelperService::start(backend.clone());
     tokio::spawn(follow_helper(shared.clone(), helper.subscribe()));
     let settings: Rc<dyn SettingsApi> = Rc::new(SettingsService(shared.clone()));
@@ -102,6 +112,7 @@ pub(crate) struct Shared {
     pub autostart: Autostart,
     /// Rotation, adaptive bypass, location privacy, browser hardening (`None` in page tests).
     pub automation: Option<Arc<Automation>>,
+    pub maintenance: Option<MaintenanceService>,
     pub state: watch::Sender<SettingsState>,
     pub kill: watch::Sender<KillSwitchView>,
     pub rotation: watch::Sender<RotationView>,
@@ -140,11 +151,13 @@ impl Shared {
         backend: Arc<Backend>,
         autostart: Autostart,
         automation: Option<Arc<Automation>>,
+        maintenance: Option<MaintenanceService>,
     ) -> Arc<Self> {
         let shared = Arc::new(Self {
             backend,
             autostart,
             automation,
+            maintenance,
             state: watch::Sender::new(SettingsState::default()),
             kill: watch::Sender::new(KillSwitchView::default()),
             rotation: watch::Sender::new(RotationView::default()),

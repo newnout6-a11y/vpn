@@ -11,6 +11,7 @@ use vpnte_engine::routing::smart_ru::SmartRu;
 use vpnte_service::proto::{RuleSetSource, RuleSetsWire};
 use vpnte_tunnel::fsm::{TunnelSnapshot, TunnelState};
 use vpnte_tunnel::lifecycle::SessionView;
+use vpnte_ui::maintenance::MaintenanceApi;
 use vpnte_ui::settings as ui;
 
 use super::project::{self, dns_view, domains_view, kill_switch_view, notifications_view};
@@ -50,6 +51,7 @@ async fn run(shared: Arc<Shared>, tunnel: Option<Arc<dyn TunnelOps>>) {
     let mut rotation = auto.as_ref().map(|a| a.rotation.subscribe());
     let mut launch = (auto.as_ref()).and_then(|a| a.autopick.get().map(|p| p.subscribe()));
     let mut servers = backend.servers.subscribe();
+    let mut maintenance = shared.maintenance.as_ref().map(MaintenanceApi::state);
     // The rule notes read Smart RU's lists, which the keeper reads after a change (fixlists-a3).
     let mut lists = super::bypass::lists_changes();
 
@@ -91,6 +93,7 @@ async fn run(shared: Arc<Shared>, tunnel: Option<Arc<dyn TunnelOps>>) {
             () = shared.dirty.notified() => true,
             () = changed_opt(&mut adaptive) => false,
             () = changed_opt(&mut rotation) => false,
+            () = changed_opt(&mut maintenance) => false,
             () = changed_opt(&mut launch) => false,
             () = servers_changed(&mut servers) => false,
             () = changed(&mut lists) => false,
@@ -149,7 +152,10 @@ fn publish_stores(shared: &Shared, snap: &TunnelSnapshot, session: Option<&Sessi
             .unwrap_or_default(),
         rule_sets: rule_set_view(backend, &settings, refreshing, last_error),
         browser: browser.unwrap_or_default(),
-        diagnostics_export_running: false,
+        diagnostics_export_running: shared
+            .maintenance
+            .as_ref()
+            .is_some_and(|service| service.state().borrow().export.running),
         launch: super::launch::launch_view(shared.automation.as_deref(), &settings),
     };
     publish(&shared.state, state);

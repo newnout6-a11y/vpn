@@ -1,5 +1,5 @@
 //! The Maintenance page («Починка», advanced mode) over the backend (work package
-//! `app-maintenance`): [`MaintenanceApi`] and [`contexts`].
+//! `app-maintenance`): [`MaintenanceApi`] and [`MaintenanceService::start`].
 //!
 //! The page renders one pushed snapshot (`project`): tunnel phase, capture, the last caught
 //! error and the old version's leftovers are re-projected by a task; protection, repair and
@@ -48,25 +48,34 @@ pub(crate) use selftest::other_vpn;
 /// The UI context of this package for `vpnte_ui::launch`: `Rc<dyn MaintenanceApi>`. Call it
 /// inside the tokio runtime after `backend.tunnel` was set (the projection task starts here
 /// and stops with `backend.shutdown`).
-pub fn contexts(backend: &Arc<Backend>, built: &Built) -> Vec<Box<dyn Any>> {
-    let sources = ExportSources {
-        feed: built.feed.clone(),
-        journal: built.journal.clone(),
-    };
-    let verdicts = Some(built.automation.reactions.verdicts());
-    let shared = Shared::start(
-        backend.clone(),
-        Arc::new(WindowsHost),
-        Some(sources),
-        verdicts,
-        built.run_scope.clone(),
-    );
-    network::spawn(&shared);
-    let api: Rc<dyn MaintenanceApi> = Rc::new(MaintenanceService(shared));
-    vec![Box::new(api)]
+impl MaintenanceService {
+    pub fn start(backend: &Arc<Backend>, built: &Built) -> Self {
+        let sources = ExportSources {
+            feed: built.feed.clone(),
+            journal: built.journal.clone(),
+        };
+        let verdicts = Some(built.automation.reactions.verdicts());
+        let shared = Shared::start(
+            backend.clone(),
+            Arc::new(WindowsHost),
+            Some(sources),
+            verdicts,
+            built.run_scope.clone(),
+        );
+        network::spawn(&shared);
+        Self(shared)
+    }
+
+    /// Reuse this same service for both pages, including the claim on a
+    /// diagnostics export from the instant either Save dialog opens.
+    pub fn context(&self) -> Box<dyn Any> {
+        let api: Rc<dyn MaintenanceApi> = Rc::new(self.clone());
+        Box::new(api)
+    }
 }
 
 /// [`MaintenanceApi`] over the backend.
+#[derive(Clone)]
 pub struct MaintenanceService(Arc<Shared>);
 
 /// State shared by the actions and the projection task.
