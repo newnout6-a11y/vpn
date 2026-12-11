@@ -274,7 +274,10 @@ impl Actor {
             return None;
         }
         let e = self.evidence();
-        (!self.fsm.can_confirm_stop(e)).then_some(StopError {
+        // Process exit alone does not confirm the runtime's rollback. A full stop
+        // needs both its receipt and the current evidence, just like a native stop.
+        let clean = report.receipt.confirms_cleanup() && self.fsm.can_confirm_stop(e);
+        (!clean).then_some(StopError {
             kind: ErrorKind::Internal,
             msg: key::CLEANUP_UNCONFIRMED,
             warnings,

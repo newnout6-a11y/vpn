@@ -44,6 +44,28 @@ async fn connect_and_stop_publish_proven_states() {
     assert_eq!(h.rows().len(), 1);
 }
 
+/// A quiet status is not a substitute for a complete full-stop receipt.
+#[tokio::test]
+async fn incomplete_stop_receipt_with_clean_status_requires_a_retry() {
+    let h = Harness::new();
+    h.lc.connect(local(Owner::Manual)).await.unwrap();
+    h.rt.script.lock().stop_without_baseline = true;
+    let err = h.lc.disconnect(user_stop()).await.unwrap_err();
+    h.settle().await;
+    assert_eq!(
+        err.user_msg().key,
+        "tunnel.lifecycle.lane.cleanupUnconfirmed"
+    );
+    assert!(!h.rt.running());
+    assert!(h.snap().cleanup_required);
+    assert_ne!(h.snap().state, TunnelState::Disconnected);
+    h.lc.disconnect(user_stop()).await.expect("retry");
+    h.settle().await;
+    assert_eq!(h.snap().state, TunnelState::Disconnected);
+    assert!(!h.snap().cleanup_required);
+    assert_eq!(h.rows().len(), 1);
+}
+
 /// AT-00-002: a second connect is refused before any effect runs, the snapshot unchanged.
 #[tokio::test]
 async fn second_connect_is_refused_before_effects() {

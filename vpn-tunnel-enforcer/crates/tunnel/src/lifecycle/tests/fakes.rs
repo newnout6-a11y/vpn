@@ -53,6 +53,8 @@ pub struct RtScript {
     pub start_without_pid: bool,
     /// The next stop cannot prove the engine exit.
     pub stop_unproven: bool,
+    /// The next full stop reports an idle status but omits the baseline proof.
+    pub stop_without_baseline: bool,
     /// The next stop waits for this gate.
     pub stop_gate: Option<Gate>,
     /// `switch_upstream` answers with this receipt (otherwise "not possible in place").
@@ -415,7 +417,10 @@ impl Runtime for FakeRuntime {
         self.emit(TunnelEvent::Status(TunStatusKind::Stopping));
         self.bring_down();
         self.emit(TunnelEvent::Status(TunStatusKind::Stopped));
-        let receipt = Self::full_stop_receipt();
+        let mut receipt = Self::full_stop_receipt();
+        if std::mem::take(&mut self.script.lock().stop_without_baseline) {
+            receipt.baseline_restored = None;
+        }
         self.emit(TunnelEvent::StopFinished {
             generation,
             preserved: false,

@@ -310,3 +310,33 @@ async fn in_place_switch_on_xray_slots() {
     assert_eq!(j.world.cores.lock().len(), 1, "sing-box untouched");
     assert_eq!(j.state(), TunnelState::Connected);
 }
+
+/// The runtime exits but cannot release protection. Retrying cleanup must not
+/// create a second session row, leave a warning, or require another connect.
+#[tokio::test]
+async fn release_failure_is_not_a_clean_disconnect_and_can_be_retried() {
+    let j = Joint::new();
+    j.lc.connect(proxy()).await.expect("connect");
+    j.world.release_fail.store(true, Ordering::SeqCst);
+    let err =
+        j.lc.disconnect(user_stop())
+            .await
+            .expect_err("release failed");
+    j.lc.barrier().await;
+    assert_eq!(
+        err.user_msg().key,
+        "tunnel.lifecycle.lane.cleanupUnconfirmed"
+    );
+    assert_ne!(j.state(), TunnelState::Disconnected);
+    assert!(j.lc.snapshot().borrow().cleanup_required);
+    assert!(j.noticed("stopFailed"));
+    assert_eq!(j.kinds(), [OutcomeKind::UserStop]);
+
+    j.world.release_fail.store(false, Ordering::SeqCst);
+    j.lc.disconnect(user_stop()).await.expect("retry");
+    j.lc.barrier().await;
+    assert_eq!(j.state(), TunnelState::Disconnected);
+    assert!(!j.lc.snapshot().borrow().cleanup_required);
+    assert_eq!(j.kinds(), [OutcomeKind::UserStop]);
+    assert_eq!(j.world.log().iter().filter(|s| *s == "release").count(), 2);
+}

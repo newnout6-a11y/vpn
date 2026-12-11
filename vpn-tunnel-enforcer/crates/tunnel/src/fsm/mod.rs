@@ -160,6 +160,11 @@ impl Evidence {
         }
     }
 
+    /// No running engine, proxy tweaks or retained protection of ours.
+    fn fully_stopped(self) -> bool {
+        !self.running && self.pid.is_none() && !self.soft_applied && !self.held
+    }
+
     /// Our engine is up with a real process (either capture).
     fn native_ready(&self) -> bool {
         self.running && self.pid.is_some_and(|pid| pid > 0)
@@ -256,7 +261,7 @@ impl Fsm {
 
     /// `e` proves nothing of ours is left running or applied.
     pub fn can_confirm_stop(&self, e: Option<Evidence>) -> bool {
-        e.is_some_and(|e| !e.running && e.pid.is_none() && !e.soft_applied)
+        e.is_some_and(Evidence::fully_stopped)
     }
 
     fn running_op(&self) -> Option<&OpMeta> {
@@ -290,8 +295,7 @@ impl Fsm {
             Some(ErrorKind::Network | ErrorKind::Internal | ErrorKind::Conflict)
         );
         let owed = self.snap.state == TunnelState::Error;
-        let held = e.is_none_or(|e| e.held);
-        kind && !self.fault && !owed && !held && self.can_confirm_stop(e)
+        kind && !self.fault && !owed && self.can_confirm_stop(e)
     }
 
     /// Applies `patch`, then re-derives the evidence fields and fails closed on lost proof.
@@ -320,8 +324,7 @@ impl Fsm {
             Some(e) => {
                 s.transition.is_none()
                     && match s.state {
-                        // A live process or applied proxy we do not account for.
-                        TunnelState::Disconnected => e.running || e.pid.is_some() || e.soft_applied,
+                        TunnelState::Disconnected => !e.fully_stopped(),
                         TunnelState::Connected => {
                             !if s.mode == Some(TunnelMode::Soft) {
                                 e.soft_ready()

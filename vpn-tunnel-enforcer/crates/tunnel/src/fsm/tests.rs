@@ -1286,3 +1286,41 @@ fn a_status_naming_a_leftover_is_held() {
     assert!(!held("tunnel.runtime.tunSetup.adapter"));
     assert!(!Evidence::from_status(&TunStatus::default(), false).held);
 }
+
+/// A complete stop receipt cannot overrule the runtime's current held protection.
+/// A later, fully successful stop still clears the fault.
+#[test]
+fn held_protection_denies_an_otherwise_complete_stop() {
+    let mut h = H::new();
+    assert!(h.connect());
+    h.fsm.native_start_began(1).unwrap();
+    h.native_down();
+    h.os.held = true;
+    h.runtime(TunStatusKind::Stopped).unwrap();
+    let before = h.snap();
+    assert!(!h.fsm.can_confirm_stop(h.e()));
+    assert_eq!(
+        h.fsm.native_stop_finished(1, false, &receipt(), h.e()),
+        Err(Invalid)
+    );
+    assert_eq!(h.snap(), before);
+    let op = h.begin(OpKind::Disconnect);
+    h.end(&op, OpStatus::Success, None).unwrap();
+    assert_eq!(h.snap().state, TunnelState::Unknown);
+    assert!(h.snap().cleanup_required);
+    assert!(h.stop());
+    assert_eq!(h.snap().state, TunnelState::Disconnected);
+    assert!(!h.snap().cleanup_required);
+}
+
+/// Even an unrelated event must re-check a previously disconnected snapshot.
+#[test]
+fn held_protection_invalidates_a_stable_disconnected_snapshot() {
+    let mut h = H::new();
+    h.os.held = true;
+    h.runtime(TunStatusKind::CompetingTunCleared).unwrap();
+    assert_eq!(h.snap().state, TunnelState::Unknown);
+    assert!(h.snap().cleanup_required);
+    assert!(h.stop());
+    assert!(h.connect());
+}
