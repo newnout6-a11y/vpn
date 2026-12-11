@@ -359,3 +359,19 @@ fn guid_forms() {
     assert_eq!(parse_guid("1111111g-2222-3333-4444-555555555555"), None);
     assert_eq!(parse_guid("+1111111-2222-3333-4444-555555555555"), None);
 }
+
+#[test]
+fn timestamps_respect_both_safe_integer_bounds() {
+    const LIMIT: i64 = (1 << 53) - 1;
+    for n in [-LIMIT, 0, LIMIT] {
+        assert_eq!(safe_int(Some(&json!(n))), Some(n));
+    }
+    for n in [i64::MIN, -LIMIT - 1, LIMIT + 1, i64::MAX] {
+        assert_eq!(safe_int(Some(&json!(n))), None);
+        let receipt = lockdown(json!([adapter(GUID_A)]), json!({"appliedAt": n}));
+        assert_eq!(
+            read_lockdown(&receipt),
+            Slot::Rejected("invalid appliedAt".into())
+        );
+    }
+}

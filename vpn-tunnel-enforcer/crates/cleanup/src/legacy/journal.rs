@@ -195,7 +195,8 @@ fn str_field<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
 /// JavaScript `Number.isSafeInteger`.
 fn safe_int(v: Option<&Value>) -> Option<i64> {
     const MAX_SAFE: i64 = (1 << 53) - 1;
-    v.and_then(Value::as_i64).filter(|n| n.abs() <= MAX_SAFE)
+    v.and_then(Value::as_i64)
+        .filter(|n| (-MAX_SAFE..=MAX_SAFE).contains(n))
 }
 
 fn has_control(s: &str) -> bool {
