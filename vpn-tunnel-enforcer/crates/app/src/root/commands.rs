@@ -130,6 +130,12 @@ impl Effects for Live {
 /// on the backend's runtime: `Hub::quit` is reached only through the UI thread's `TrayApi`. A
 /// failed Proxy-mode rollback does not stop it; the tweak journal finishes it at the next start.
 async fn exit_cleanup(backend: Arc<Backend>) {
+    // The tray may already be rolling back the same tunnel. Do not lose one of the
+    // shutdown receipts or tear down its guard concurrently.
+    let _exit = backend.exit_gate.lock().await;
+    if backend.shutdown.is_cancelled() {
+        return;
+    }
     backend.shutdown.cancel();
     if let Ok(tunnel) = backend.tunnel() {
         let report = tunnel.shutdown(TUNNEL_BUDGET).await;

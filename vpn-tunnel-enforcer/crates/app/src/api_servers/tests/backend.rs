@@ -191,7 +191,8 @@ impl TunnelOps for FakeTunnel {
     fn tun_available(&self) -> bool {
         false
     }
-    async fn shutdown(&self, _budget: Duration) -> ShutdownReport {
+    async fn finish_shutdown(&self, _budget: Duration) {}
+    async fn prepare_shutdown(&self, _budget: Duration) -> ShutdownReport {
         ShutdownReport::default()
     }
 }
@@ -255,6 +256,7 @@ impl Env {
             servers,
             import: None,
             shutdown: CancellationToken::new(),
+            exit_gate: Default::default(),
             clipboard: OnceLock::new(),
             tunnel: OnceLock::new(),
             dirs,

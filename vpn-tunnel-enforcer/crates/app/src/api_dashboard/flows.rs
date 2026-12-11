@@ -91,6 +91,7 @@ fn backend(dir: &TempDir, tunnel: Arc<dyn TunnelOps>) -> Arc<Backend> {
         settings,
         import: None,
         shutdown: CancellationToken::new(),
+        exit_gate: Default::default(),
         clipboard: OnceLock::new(),
         tunnel: OnceLock::new(),
         dirs,
@@ -112,6 +113,8 @@ pub(super) struct FakeTunnel {
     pub disconnect_warnings: Vec<Msg>,
     pub leak: Mutex<Option<CheckReport>>,
     pub shutdown: Mutex<ShutdownReport>,
+    prepared: std::sync::atomic::AtomicUsize,
+    finished: std::sync::atomic::AtomicUsize,
     /// The saved kill-switch level `kill_switch` reports.
     pub level: Mutex<KillSwitchLevel>,
     /// Another program holds the system proxy (ks-b); `reclaim_proxy` clears it.
@@ -130,6 +133,8 @@ impl FakeTunnel {
             disconnect_warnings: vec![Msg::new("w.one"), Msg::new("w.two")],
             leak: Mutex::new(None),
             shutdown: Mutex::new(ShutdownReport::default()),
+            prepared: Default::default(),
+            finished: Default::default(),
             level: Mutex::new(KillSwitchLevel::Off),
             proxy_taken: watch::Sender::new(false),
         })
@@ -258,7 +263,16 @@ impl TunnelOps for FakeTunnel {
         self.proxy_taken.send_replace(false);
         Ok(())
     }
-    async fn shutdown(&self, _budget: Duration) -> ShutdownReport {
+    async fn resume_after_refusal(&self) -> bool {
+        self.shutdown.lock().soft_restored
+    }
+    async fn finish_shutdown(&self, _budget: Duration) {
+        self.finished
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    async fn prepare_shutdown(&self, _budget: Duration) -> ShutdownReport {
+        self.prepared
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         *self.shutdown.lock()
     }
 }
@@ -358,12 +372,28 @@ mod cases {
             engines_stopped: true,
             ..ShutdownReport::default()
         };
-        let refused = within(tray.quit(QuitMode::Restore)).await.unwrap_err();
-        assert_eq!(refused.user_msg().key, "app.dashboard.restoreFailed");
-        assert!(hub.backend.shutdown.is_cancelled());
+        use std::sync::atomic::Ordering::SeqCst;
+        let observers = hub.backend.shutdown.child_token();
+        for attempt in 1..=2 {
+            let refused = within(tray.quit(QuitMode::Restore)).await.unwrap_err();
+            assert_eq!(refused.user_msg().key, "app.dashboard.restoreFailed");
+            assert!(
+                !observers.is_cancelled(),
+                "refusal must not kill existing feeds"
+            );
+            assert_eq!(fake.prepared.load(SeqCst), attempt);
+            assert_eq!(
+                fake.finished.load(SeqCst),
+                0,
+                "no permanent slot/guard shutdown"
+            );
+        }
         within(tray.quit(QuitMode::SkipRestore))
             .await
             .expect("exit allowed");
+        assert!(observers.is_cancelled());
+        assert_eq!(fake.prepared.load(SeqCst), 3);
+        assert_eq!(fake.finished.load(SeqCst), 1);
         let late = hub
             .backend
             .ops
@@ -372,6 +402,42 @@ mod cases {
             })
             .await;
         assert_eq!(late.unwrap_err().kind, ErrorKind::Conflict, "ops closed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refusal_is_cleared_only_when_the_lane_accepts() {
+        let (hub, fake, _dir) = setup("quit-resume");
+        within(Tray(hub.clone()).quit(QuitMode::Restore))
+            .await
+            .unwrap_err();
+        hub.resume_after_refusal(&*fake).await;
+        assert!(*hub.backend.exit_gate.lock().await);
+        fake.shutdown.lock().soft_restored = true;
+        within(Dashboard(hub.clone()).disconnect()).await.unwrap();
+        assert!(!*hub.backend.exit_gate.lock().await);
+        assert!(!hub.backend.shutdown.is_cancelled());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quit_commits_once_after_successful_restore() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (hub, fake, _dir) = setup("quit-success");
+        let observers = hub.backend.shutdown.child_token();
+        *fake.shutdown.lock() = ShutdownReport {
+            engines_stopped: true,
+            soft_restored: true,
+            ..ShutdownReport::default()
+        };
+        let tray = Tray(hub);
+        let (a, b) = tokio::join!(
+            within(tray.quit(QuitMode::Restore)),
+            within(tray.quit(QuitMode::Restore)),
+        );
+        a.expect("first exit");
+        b.expect("concurrent exit");
+        assert!(observers.is_cancelled());
+        assert_eq!(fake.prepared.load(SeqCst), 1);
+        assert_eq!(fake.finished.load(SeqCst), 1);
     }
 
     /// The leak fact holds the last check's verdict; every transition clears it, and a failed

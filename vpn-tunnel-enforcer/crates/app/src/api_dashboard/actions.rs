@@ -68,7 +68,13 @@ impl Hub {
         detached(async move {
             let counted = InFlight::new(&hub);
             hub.publish_all();
-            let res = call(tunnel).await;
+            // The previous rollback may have completed after the tray's deadline.
+            // A manual disconnect can also finish it. Never re-open under a new quit.
+            hub.resume_after_refusal(&*tunnel).await;
+            let res = call(tunnel.clone()).await;
+            if res.is_ok() {
+                hub.resume_after_refusal(&*tunnel).await;
+            }
             hub.lane_ended(&res, shows);
             drop(counted);
             hub.publish_all();
@@ -394,22 +400,46 @@ impl Hub {
         .await
     }
 
+    pub(super) async fn resume_after_refusal(&self, tunnel: &dyn TunnelOps) {
+        if let Ok(mut refused) = self.backend.exit_gate.try_lock()
+            && *refused
+            && !self.backend.shutdown.is_cancelled()
+            && tunnel.resume_after_refusal().await
+        {
+            *refused = false;
+        }
+    }
+
     /// The bounded app-exit cleanup (SERVICES.md order). `Err` refuses the exit: under
     /// [`QuitMode::Restore`] when Soft's system proxy could not be rolled back.
     pub(super) async fn quit(self: &Arc<Self>, mode: QuitMode) -> AppResult<()> {
         let hub = self.clone();
         detached(async move {
             let backend = &hub.backend;
-            backend.shutdown.cancel();
-            if let Ok(tunnel) = backend.tunnel() {
-                let report = tunnel.shutdown(QUIT_TUNNEL_BUDGET).await;
+            let mut refused = backend.exit_gate.lock().await;
+            if backend.shutdown.is_cancelled() {
+                return Ok(());
+            }
+            let started = tokio::time::Instant::now();
+            let tunnel = backend.tunnel().ok();
+            if let Some(tunnel) = &tunnel {
+                let report = tunnel.prepare_shutdown(QUIT_TUNNEL_BUDGET).await;
                 tracing::info!(?report, ?mode, "app-exit cleanup of the tunnel");
                 if mode == QuitMode::Restore && !report.soft_restored {
+                    *refused = true;
                     return Err(AppError::msg(
                         ErrorKind::Internal,
                         Msg::new("app.dashboard.restoreFailed"),
                     ));
                 }
+            }
+            // Refusal keeps observers and the guard alive, not tunnel admission. Its
+            // previous proxy ownership was not proven safe, so do not reopen the lane.
+            backend.shutdown.cancel();
+            if let Some(tunnel) = &tunnel {
+                tunnel
+                    .finish_shutdown(QUIT_TUNNEL_BUDGET.saturating_sub(started.elapsed()))
+                    .await;
             }
             if timeout(QUIT_OPS_BUDGET, backend.ops.close()).await.is_err() {
                 tracing::warn!("feature operations still draining at exit");

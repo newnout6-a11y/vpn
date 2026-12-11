@@ -77,6 +77,7 @@ fn backend(root: &TempDir) -> Arc<Backend> {
         settings,
         import: None,
         shutdown: CancellationToken::new(),
+        exit_gate: Default::default(),
         clipboard: OnceLock::new(),
         tunnel: OnceLock::new(),
         dirs,

@@ -451,13 +451,17 @@ impl TunnelOps for TunnelService {
         self.domains.clear().await
     }
 
-    async fn shutdown(&self, budget: Duration) -> ShutdownReport {
+    async fn prepare_shutdown(&self, budget: Duration) -> ShutdownReport {
         let deadline = Instant::now() + budget;
         let left = || {
             deadline
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(500))
         };
+        // An upstream detection may not have reached the lifecycle yet.
+        if let Some(token) = self.pending.lock().take() {
+            token.cancel();
+        }
         let mut report = self.lifecycle.shutdown(budget).await;
         if tokio::time::timeout(left(), self.automation.privacy.session_down())
             .await
@@ -473,6 +477,27 @@ impl TunnelOps for TunnelService {
                 Ok(Ok(()))
             );
         }
+        report
+    }
+
+    async fn resume_after_refusal(&self) -> bool {
+        // A completed stop needs its receipt as well as clean current evidence.
+        // The actor checks the evidence again when it handles Reopen.
+        let snapshot = self.lifecycle.snapshot().borrow().clone();
+        snapshot.state == vpnte_tunnel::fsm::TunnelState::Disconnected
+            && snapshot.transition.is_none()
+            && tokio::time::timeout(Duration::from_millis(500), self.lifecycle.reopen())
+                .await
+                .unwrap_or(false)
+    }
+
+    async fn finish_shutdown(&self, budget: Duration) {
+        let deadline = Instant::now() + budget;
+        let left = || {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(500))
+        };
         if tokio::time::timeout(left(), self.forensics.flush())
             .await
             .is_err()
@@ -497,7 +522,6 @@ impl TunnelOps for TunnelService {
         if tokio::time::timeout(left(), closing).await.is_err() {
             tracing::warn!("protection shutdown timed out");
         }
-        report
     }
 }
 

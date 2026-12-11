@@ -41,7 +41,14 @@ working.
    (`backend.servers.spawn_scheduler(backend.refresh.clone(), backend.shutdown.child_token())`,
    app-main), the rule-set auto refresh and every tunnel-side monitor (app-tunnel).
 
-Shutdown (app-main, bounded): `backend.shutdown.cancel()`; `tunnel.shutdown(budget).await`;
+The tray and updater serialize their exits on `Backend::exit_gate`. The tray calls
+`tunnel.prepare_shutdown(budget)` first: it stops the session and dependent proxy
+slots but keeps their control API, observers and guard alive. A refused rollback
+leaves the app able to retry. Only a proven full stop allows the next manual action
+to reopen admission. On acceptance the tray cancels `backend.shutdown` and calls
+`tunnel.finish_shutdown(remaining)`; then both paths close the feature operations.
+
+Unconditional updater shutdown (app-main, bounded): `backend.shutdown.cancel()`; `tunnel.shutdown(budget).await`;
 `tokio::time::timeout(.., backend.ops.close())`; `if let Some(c) = backend.clipboard.get() {
 c.shutdown() }`; last, `drop(backend.log.lock().take())` drains the app log (the process exits
 without running destructors of the `Arc<Backend>`). The tunnel's own transport (the helper
@@ -109,7 +116,8 @@ every other one (all of a failed call's, all of a connect's or switch's) into a 
 | `service_losses()` | p-noadmin-ui: `api_helper`: a link lost without the app asking (the service restarted, e.g. to update itself): the view re-reads the protocol after the re-link (default `None`) |
 | `service_outdated()` | p-lab13 (wire5-a1): the helper service refused this app's Hello for its version (two protocol versions back): `api_helper` shows `Service::Outdated` with «Обновить службу-помощник», a Tunnel connect says `app.service.outdated` (default `false`) |
 | `service_starting()` | p-live-fix: the SCM reports the helper service START_PENDING / RUNNING while its pipe does not answer yet (after a Windows restart): a view says «Служба-помощник запускается…», not «не установлена» (default `false`); p-live2: `api_helper` folds it (and its own SCM read: stopped) into `Service::{Starting, Stopped}` for the helper line, the start-page strip and the tray |
-| `shutdown(budget)` | app-main (Tray `quit`) |
+| `prepare_shutdown / resume_after_refusal / finish_shutdown` | Tray quit, manual actions after refusal |
+| `shutdown(budget)` | app-main updater |
 | `proxies()` | Panels proxy column and actions (`api_dashboard/proxies.rs`), Servers `start_proxies`; `None` = the column stays empty, actions answer `Conflict` |
 | `live_checks()` | Servers `live_check` / `live_history` / `live_batch` (`api_servers/live.rs`); `None` = `Conflict` `app.servers.liveUnavailable` |
 | `kill_switch_view()` | ks-a: Dashboard `pause` / `no_pause_vpn` strips, Tray `paused` (default: never paused) |

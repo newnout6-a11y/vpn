@@ -93,6 +93,7 @@ pub(crate) fn build_in(args: &Args, dirs: DataDirs) -> AppResult<Arc<Backend>> {
         settings,
         import,
         shutdown: CancellationToken::new(),
+        exit_gate: Default::default(),
         clipboard: OnceLock::new(),
         tunnel: OnceLock::new(),
         dirs,

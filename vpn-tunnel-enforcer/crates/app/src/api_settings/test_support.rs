@@ -99,6 +99,7 @@ pub fn backend(dir: &TempDir, tunnel: Arc<dyn TunnelOps>) -> Arc<Backend> {
         settings,
         import: None,
         shutdown: CancellationToken::new(),
+        exit_gate: Default::default(),
         clipboard: OnceLock::new(),
         tunnel: OnceLock::new(),
         dirs,
@@ -288,7 +289,8 @@ impl TunnelOps for FakeTunnel {
     fn service_losses(&self) -> Option<watch::Receiver<u64>> {
         Some(self.losses.subscribe())
     }
-    async fn shutdown(&self, _budget: Duration) -> ShutdownReport {
+    async fn finish_shutdown(&self, _budget: Duration) {}
+    async fn prepare_shutdown(&self, _budget: Duration) -> ShutdownReport {
         ShutdownReport::default()
     }
 }

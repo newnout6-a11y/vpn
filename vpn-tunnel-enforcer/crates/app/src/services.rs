@@ -92,6 +92,9 @@ pub struct Backend {
     pub import: Option<ImportReport>,
     /// Cancelled once at app exit: background tasks run under child tokens.
     pub shutdown: CancellationToken,
+    /// Serializes the tray and installer exits. True while the last exit was refused:
+    /// the next manual action may ask the lifecycle to resume admission if rollback finished.
+    pub exit_gate: tokio::sync::Mutex<bool>,
     /// Secret clipboard, started on first use by `Backend::clipboard` (needs the tokio runtime).
     pub clipboard: OnceLock<SecretClipboard>,
     /// The tunnel, set once by the caller of `svc_tunnel::build` right after `svc_core::build`;
@@ -203,9 +206,24 @@ pub trait TunnelOps: Send + Sync + 'static {
     fn probe_ctx(&self, device: ClientDevice) -> ProbeCtx;
     /// Whether this process can capture traffic with the TUN (Hard mode): elevated, this phase.
     fn tun_available(&self) -> bool;
-    /// Bounded app-exit cleanup: stops the tunnel as app-quit, rolls Soft back and closes the
-    /// dynamic WFP session (strict filters stay).
-    async fn shutdown(&self, budget: Duration) -> ShutdownReport;
+    /// Close tunnel admission, drain the active session and try to roll Soft back. No
+    /// permanent app-resource shutdown here: the caller may still refuse the exit.
+    async fn prepare_shutdown(&self, budget: Duration) -> ShutdownReport;
+    /// Resume admission only after a refused exit and a proven full rollback.
+    async fn resume_after_refusal(&self) -> bool {
+        false
+    }
+    /// Only after exit is accepted: stop the unrelated app services and close the dynamic
+    /// protection session (strict filters stay).
+    async fn finish_shutdown(&self, budget: Duration);
+    /// Unconditional exit, e.g. updater shutdown.
+    async fn shutdown(&self, budget: Duration) -> ShutdownReport {
+        let started = tokio::time::Instant::now();
+        let report = self.prepare_shutdown(budget).await;
+        self.finish_shutdown(budget.saturating_sub(started.elapsed()))
+            .await;
+        report
+    }
     /// Clears the traffic (domain) history and its site-name cache, which the tunnel side owns
     /// (`forensics::domains::HistoryService::clear`, `Enricher::clear`); the Logs page's «clear
     /// all» calls it (added by app-settings). The default reports it as not available, so an
