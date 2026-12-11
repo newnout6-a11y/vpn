@@ -230,10 +230,18 @@ impl<'a> DirectVpnCache<'a> {
         // (cache index, row id): the old selected index counts cache entries, not imported rows.
         let mut added = Vec::new();
         for (index, entry) in self.entries.iter().enumerate() {
+            let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
+            if is_locked(entry) || entry.get("outbound").is_some_and(is_locked) {
+                report.locked += 1;
+                continue;
+            }
             let Some(outbound) = entry.get("outbound").filter(|o| o.is_object()) else {
+                report.skipped.push(LegacySkip {
+                    name: name.trim().to_owned(),
+                    reason: Msg::new("servers.legacy.noOutbound"),
+                });
                 continue;
             };
-            let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
             let protocol = entry
                 .get("protocol")
                 .and_then(Value::as_str)

@@ -4,7 +4,7 @@
 //! kept; nothing under the old data directory is touched. The app adopts the result with
 //! [`crate::store::Servers::import_legacy`], then passes [`LegacyReport::direct`] (if any) to
 //! `Servers::import_legacy_direct` of the `refresh` module (it may have to fetch a subscription).
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
 use vpnte_base::Msg;
@@ -13,7 +13,7 @@ use vpnte_core::legacy::is_locked;
 use vpnte_core::secret::Secret;
 use vpnte_profiles::model::SubscriptionMeta;
 
-use crate::common::canonical_source;
+use crate::common::source_with_origin;
 use crate::model::{
     FetchOutcome, FetchState, GROUP_NAME_MAX_CHARS, GroupId, GroupKind, NetFail, Origin, ProfileId,
     REFRESH_OVERRIDE_MIN, ServerGroup, ServersDoc, clean_group_name, host_name,
@@ -66,6 +66,16 @@ struct OldGroup {
     url: Option<url::Url>,
     /// Stored as `source: 'manual'` (not a subscription demoted for its URL).
     was_manual: bool,
+    /// The stored source was an app deep link before URL normalisation.
+    linked: bool,
+}
+
+/// One canonical subscription in original order. Preserve the strongest provenance
+/// across equivalent old URLs, including all their device-specific copies.
+struct Subscription<'a> {
+    first: &'a OldGroup,
+    linked: bool,
+    rows: BTreeMap<ClientDevice, Vec<usize>>,
 }
 
 /// Builds the new document from the opened old documents (`None`: the file does not exist).
@@ -92,16 +102,40 @@ pub fn from_legacy(
     }
     // The old app kept `…/sub` and `…/sub#name` apart; with canonical URLs they are one group key
     // (S-05), so the rows of every such group go to the first one.
-    let subscriptions: HashMap<&str, &OldGroup> = old_groups
-        .iter()
-        .filter(|g| g.url.is_some())
-        .map(|g| (g.group.id.as_str(), first_of_url(&old_groups, g)))
-        .collect();
+    let mut subscriptions = Vec::new();
+    let mut by_url = HashMap::new();
+    let mut by_id = HashMap::new();
+    for old in &old_groups {
+        let Some(url) = &old.url else { continue };
+        let index = *by_url.entry(url).or_insert_with(|| {
+            subscriptions.push(Subscription {
+                first: old,
+                linked: false,
+                rows: BTreeMap::new(),
+            });
+            subscriptions.len() - 1
+        });
+        subscriptions[index].linked |= old.linked;
+        by_id.insert(old.group.id.as_str(), index);
+    }
 
     let rows = array(picker, "profiles");
     let cache = DirectVpnCache::read(settings);
-    // (old subscription id, device) of each imported feed row, to split mixed-device groups.
-    let mut feed: Vec<(usize, GroupId, ClientDevice)> = Vec::new();
+    // Neither malformed lists nor malformed groups should look like a lossless import.
+    for (doc, key, reason) in [
+        (picker, "profiles", "servers.legacy.rowUnreadable"),
+        (groups, "groups", "servers.legacy.groupUnreadable"),
+    ] {
+        if doc
+            .and_then(|d| d.get(key))
+            .is_some_and(|v| !v.is_null() && !v.is_array())
+        {
+            report.skipped.push(LegacySkip {
+                name: String::new(),
+                reason: Msg::new(reason),
+            });
+        }
+    }
     let mut used_ids = HashSet::new();
     for old in rows {
         let Some(mut row) = import_row(old, &cache, now, &mut report) else {
@@ -112,10 +146,14 @@ pub fn from_legacy(
             used_ids.insert(row.id.clone());
         }
         let group = old.get("groupId").and_then(Value::as_str);
-        match group.and_then(|id| subscriptions.get(id)) {
-            Some(sub) => {
+        match group.and_then(|id| by_id.get(id)) {
+            Some(&index) => {
                 row.origin = Origin::Feed;
-                feed.push((doc.profiles.len(), sub.group.id.clone(), row.device));
+                subscriptions[index]
+                    .rows
+                    .entry(row.device)
+                    .or_default()
+                    .push(doc.profiles.len());
             }
             None => row.group_id = doc.ensure_manual_group(now),
         }
@@ -134,7 +172,7 @@ pub fn from_legacy(
             .map(ProfileId::from)
             .filter(|id| doc.row(id).is_some());
     }
-    split_by_device(&mut doc, &old_groups, &feed);
+    split_by_device(&mut doc, subscriptions);
     report.imported = doc.profiles.len();
     report.groups = doc.groups.len();
     (doc, report)
@@ -151,6 +189,7 @@ pub(super) fn array<'a>(doc: Option<&'a Value>, key: &str) -> &'a [Value] {
 /// redacted config import, the old "bogus SNI" groups) is imported as manual (S-41).
 fn read_groups(doc: Option<&Value>, now: UnixMs, report: &mut LegacyReport) -> Vec<OldGroup> {
     let mut out: Vec<OldGroup> = Vec::new();
+    let mut seen = HashSet::new();
     for item in array(doc, "groups") {
         if is_locked(item) {
             report.locked += 1;
@@ -167,18 +206,21 @@ fn read_groups(doc: Option<&Value>, now: UnixMs, report: &mut LegacyReport) -> V
             });
             continue;
         };
-        if out.iter().any(|g| g.group.id.as_str() == id) {
+        if !seen.insert(id) {
+            report.skipped.push(LegacySkip {
+                name: String::new(),
+                reason: Msg::new("servers.legacy.groupUnreadable"),
+            });
             continue;
         }
         let name = clean_group_name(item.get("name").and_then(Value::as_str).unwrap_or(""));
         let was_manual = item.get("source").and_then(Value::as_str) == Some("manual");
-        let url = (!was_manual)
-            .then(|| {
-                item.get("sourceUrl")
-                    .and_then(Value::as_str)
-                    .and_then(canonical_source)
-            })
-            .flatten();
+        let (url, linked) = item
+            .get("sourceUrl")
+            .filter(|_| !was_manual)
+            .and_then(Value::as_str)
+            .and_then(|input| source_with_origin(input).ok().flatten())
+            .map_or((None, false), |(url, linked)| (Some(url), linked));
         let mut group =
             ServerGroup::manual(GroupId::from(id), num(item, "importedAt").unwrap_or(now));
         match &url {
@@ -210,6 +252,7 @@ fn read_groups(doc: Option<&Value>, now: UnixMs, report: &mut LegacyReport) -> V
             group,
             url,
             was_manual,
+            linked,
         });
     }
     out
@@ -266,39 +309,22 @@ pub(super) fn num(item: &Value, key: &str) -> Option<i64> {
     })
 }
 
-/// The first old group with `group`'s canonical URL (`group` itself when it is the first).
-fn first_of_url<'a>(old: &'a [OldGroup], group: &'a OldGroup) -> &'a OldGroup {
-    old.iter()
-        .find(|g| g.url.is_some() && g.url == group.url)
-        .unwrap_or(group)
-}
-
 /// Places feed rows into their subscription group. A group whose rows carry several devices
 /// becomes one group per device (same URL and metadata, ` · android` etc. on the non-pc copies):
 /// the old app fetched each device with its own headers, and one shared device would archive the
 /// other devices' keys at the first refresh.
-fn split_by_device(
-    doc: &mut ServersDoc,
-    old: &[OldGroup],
-    feed: &[(usize, GroupId, ClientDevice)],
-) {
-    let firsts = old
-        .iter()
-        .filter(|g| g.url.is_some() && first_of_url(old, g).group.id == g.group.id);
-    for sub in firsts {
-        let mut devices: BTreeSet<ClientDevice> = feed
-            .iter()
-            .filter(|(_, g, _)| *g == sub.group.id)
-            .map(|(_, _, d)| *d)
-            .collect();
+fn split_by_device(doc: &mut ServersDoc, subscriptions: Vec<Subscription<'_>>) {
+    for subscription in subscriptions {
+        let sub = subscription.first;
+        let mut devices = subscription.rows;
         if devices.is_empty() {
-            devices.insert(ClientDevice::Pc);
+            devices.insert(ClientDevice::Pc, Vec::new());
         }
         let base = match (&sub.group.name, &sub.url) {
             (name, Some(url)) if name.is_empty() => host_name(url.as_str()).unwrap_or_default(),
             (name, _) => name.clone(),
         };
-        for (n, &device) in devices.iter().enumerate() {
+        for (n, (&device, indices)) in devices.iter().enumerate() {
             let mut group = sub.group.clone();
             if n > 0 {
                 group.id = GroupId::random();
@@ -309,11 +335,11 @@ fn split_by_device(
             if devices.len() > 1 && device != ClientDevice::Pc {
                 group.name = suffixed(&base, device);
             }
-            for (index, _, _) in feed
-                .iter()
-                .filter(|(_, g, d)| *g == sub.group.id && *d == device)
-            {
+            for index in indices {
                 doc.profiles[*index].group_id = group.id.clone();
+            }
+            if subscription.linked {
+                doc.linked.insert(group.id.clone());
             }
             doc.groups.push(group);
         }

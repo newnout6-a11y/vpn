@@ -143,6 +143,38 @@ fn groups_with_one_canonical_url_merge() {
     }
 }
 
+#[test]
+fn wrapped_alias_marks_every_device_of_the_merged_subscription() {
+    let picker = json!({ "profiles": [
+        row("a", "A", "a.example", UUID_A, Some("typed"), None),
+        row("b", "B", "b.example", UUID_B, Some("wrapped"), Some("Android")),
+    ] });
+    let groups = json!({ "groups": [
+        subscription("typed", "First", "https://sub.example/feed"),
+        subscription("wrapped", "Second", "happ://add/https://sub.example/feed"),
+        subscription("independent", "Independent", "https://other.example/feed"),
+    ] });
+    let (doc, report) = from_legacy(Some(&picker), Some(&groups), None, NOW);
+    assert_eq!((report.imported, report.groups), (2, 3));
+    assert_eq!(doc.linked.len(), 2);
+    assert!(doc.profiles.iter().all(|row| doc.linked(&row.group_id)));
+    assert!(!doc.linked(&GroupId::from("independent")));
+    assert_eq!(doc.groups[0].name, "First");
+}
+
+#[test]
+fn an_unreadable_list_or_duplicate_group_is_reported() {
+    let picker = json!({ "profiles": {"not": "an array"} });
+    let groups = json!({ "groups": [
+        subscription("same", "First", "https://one.example/feed"),
+        subscription("same", "Second", "https://other.example/feed"),
+    ] });
+    let (doc, report) = from_legacy(Some(&picker), Some(&groups), None, NOW);
+    assert_eq!(doc.groups.len(), 1);
+    assert_eq!(doc.groups[0].name, "First");
+    assert_eq!(report.skipped.len(), 2);
+}
+
 /// Servers spec §7 #15b / §2.1: the feed URL JSON / Clash rows carried is dropped; a per-line
 /// link is kept (the row is re-read from it).
 #[test]
@@ -427,6 +459,10 @@ fn direct_vpn_cache_fills_an_empty_list() {
     let picker = json!({ "profiles": [], "activeProfileId": null });
     let (doc, report) = from_legacy(Some(&picker), None, Some(&settings("key")), NOW);
     assert_eq!((report.imported, report.groups), (2, 1));
+    assert_eq!(
+        reasons(&report),
+        [("No outbound", "servers.legacy.noOutbound")]
+    );
     assert!(doc.profiles.iter().all(|r| r.origin == Origin::Manual));
     assert_eq!(doc.active_profile_id.as_ref(), Some(&doc.profiles[1].id));
     assert_eq!(
