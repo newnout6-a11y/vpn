@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 
+use futures_util::{StreamExt, stream};
 use parking_lot::Mutex;
 use reqwest::header::{ACCEPT, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 use tokio_util::sync::CancellationToken;
@@ -24,7 +25,7 @@ use super::hwid;
 use super::{DOH_MAX_IPS, FetchError, ProviderFailure, ProviderFetch, SubscriptionFetcher, policy};
 use crate::common::http_url;
 use crate::model::{BodyKind, FetchOutcome, NetFail, is_placeholder_profile, provider_words};
-use crate::parse::{self, MAX_PROFILES};
+use crate::parse::{self, MAX_PROFILES, MAX_SKIPPED};
 
 /// One User-Agent, with or without the device headers.
 pub(super) struct Variant {
@@ -272,13 +273,25 @@ fn evaluate_now(headers: &[(String, String)], body: &[u8]) -> Result<Evaluated, 
 /// A bounded or unreadable list is never evidence of deletion. The report (and any
 /// logs derived from it) must not include provider URLs, names or response fragments.
 fn mark_provider_gap(report: &mut ParseReport) {
-    report.skipped.push(Skipped {
-        excerpt: "proxy-providers".to_owned(),
-        reason: SkipReason::Invalid {
-            scheme: "clash".to_owned(),
-            detail: "not all HTTP providers could be read".to_owned(),
+    merge_skip(
+        report,
+        Skipped {
+            excerpt: "proxy-providers".to_owned(),
+            reason: SkipReason::Invalid {
+                scheme: "clash".to_owned(),
+                detail: "not all HTTP providers could be read".to_owned(),
+            },
         },
-    });
+    );
+}
+
+/// One diagnostics budget for the merged answer, not a budget per provider. Keep a
+/// non-duplicate marker past the limit even when all preceding skips were duplicates.
+fn merge_skip(report: &mut ParseReport, entry: Skipped) {
+    let listed = report.skipped.len();
+    if listed < MAX_SKIPPED || (listed == MAX_SKIPPED && entry.reason != SkipReason::Duplicate) {
+        report.skipped.push(entry);
+    }
 }
 
 impl SubscriptionFetcher {
@@ -540,40 +553,41 @@ impl<'a> Ctx<'a> {
         // Speed audit ops7: fetched [`PROVIDER_WIDTH`] at a time and one per host (each panel
         // sees the load it saw before), then merged in the providers' order, so the cut at
         // MAX_PROFILES falls where it fell one after another.
-        let width = tokio::sync::Semaphore::new(PROVIDER_WIDTH);
         let hosts: HashMap<String, tokio::sync::Mutex<()>> = (refs.iter())
             .filter_map(|p| Some(host_key(&http_url(&p.url)?)))
             .map(|host| (host, tokio::sync::Mutex::new(())))
             .collect();
-        let fetches = refs.iter().map(|provider| async {
-            let url = http_url(&provider.url)?;
-            let allowed = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Some(Err(FetchError::Cancelled)),
-                allowed = http::vet_relocation(base, &url, routes.local_dns) => allowed,
-            };
-            if !allowed {
-                tracing::info!("subscription: provider URL refused");
-                return Some(Err(FetchError::LocalTarget));
-            }
-            let _host = match hosts.get(&host_key(&url)) {
-                Some(lock) => Some(lock.lock().await),
-                None => None,
-            };
-            let Ok(_turn) = width.acquire().await else {
-                return Some(Err(FetchError::Cancelled));
-            };
-            let ours = own.iter().any(|o| o.host() == url.host());
-            let variants = if ours { &self.own } else { &self.public };
-            Some(
-                self.fetch_url(&url, variants, &routes.order, routes.doh, cancel)
-                    .await,
-            )
-        });
-        let fetched_all = futures_util::future::join_all(fetches).await;
+        let fetches: Vec<_> = refs
+            .iter()
+            .map(|provider| async {
+                let url = http_url(&provider.url)?;
+                let allowed = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Some(Err(FetchError::Cancelled)),
+                    allowed = http::vet_relocation(base, &url, routes.local_dns) => allowed,
+                };
+                if !allowed {
+                    tracing::info!("subscription: provider URL refused");
+                    return Some(Err(FetchError::LocalTarget));
+                }
+                let _host = match hosts.get(&host_key(&url)) {
+                    Some(lock) => Some(lock.lock().await),
+                    None => None,
+                };
+                let ours = own.iter().any(|o| o.host() == url.host());
+                let variants = if ours { &self.own } else { &self.public };
+                Some(
+                    self.fetch_url(&url, variants, &routes.order, routes.doh, cancel)
+                        .await,
+                )
+            })
+            .collect();
+        // Keep only a window of decoded answers resident. The former join_all retained
+        // up to 16 full reports (and began every DNS lookup before applying its limit).
+        let mut ordered = stream::iter(refs).zip(stream::iter(fetches).buffered(PROVIDER_WIDTH));
         let mut seen: HashSet<[u8; 16]> = report.profiles.iter().map(|p| p.identity()).collect();
         let mut out = Vec::with_capacity(refs.len());
-        for (provider, fetched) in refs.iter().zip(fetched_all) {
+        while let Some((provider, fetched)) = ordered.next().await {
             let Some(fetched) = fetched else {
                 mark_provider_gap(report);
                 continue;
@@ -614,17 +628,18 @@ fn host_key(url: &Url) -> String {
 fn merge(report: &mut ParseReport, seen: &mut HashSet<[u8; 16]>, fetched: ParseReport) -> usize {
     let before = report.profiles.len();
     for profile in fetched.profiles {
-        if seen.contains(&profile.identity()) {
+        if !seen.insert(profile.identity()) {
             continue;
         }
         if report.profiles.len() == MAX_PROFILES {
-            report.skipped.push(parse::cut_marker(&profile));
+            merge_skip(report, parse::cut_marker(&profile));
             break;
         }
-        seen.insert(profile.identity());
         report.profiles.push(profile);
     }
-    report.skipped.extend(fetched.skipped);
+    for skipped in fetched.skipped {
+        merge_skip(report, skipped);
+    }
     report.profiles.len() - before
 }
 

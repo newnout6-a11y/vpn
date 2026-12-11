@@ -694,6 +694,39 @@ async fn a_merge_cut_at_the_cap_is_incomplete() {
     assert!(!got.complete(), "one provider key was left out");
 }
 
+#[tokio::test]
+async fn merged_providers_share_a_skip_budget_without_losing_completeness() {
+    use crate::parse::MAX_SKIPPED;
+    let repeated = format!("{KEY_A}\n").repeat(MAX_SKIPPED / 2 + 3);
+    let server = Server::start(move |seen| {
+        let host = seen.header("host").unwrap_or_default();
+        match seen.path.as_str() {
+            "/one" | "/two" => reply("200 OK", &[], repeated.as_bytes()),
+            "/three" => reply("200 OK", &[], format!("{KEY_B}\nvless://broken\n").as_bytes()),
+            other => {
+                let mut doc = format!(
+                    "proxies: []\nproxy-providers:\n  One: {{type: http, url: 'http://{host}/one'}}\n  Two: {{type: http, url: 'http://{host}/two'}}\n"
+                );
+                if other == "/partial" {
+                    doc.push_str(&format!("  Three: {{type: http, url: 'http://{host}/three'}}\n"));
+                }
+                reply("200 OK", &[], doc.as_bytes())
+            }
+        }
+    }).await;
+    let fetcher = plan_fetcher(vec![Route::Direct], false);
+    for (path, complete, expected) in [
+        ("/duplicate", true, MAX_SKIPPED),
+        ("/partial", false, MAX_SKIPPED + 1),
+    ] {
+        let req = FetchRequest::new(server.url(path), ClientDevice::Pc);
+        let got = run(&fetcher, &req).await.unwrap();
+        assert_eq!(got.report.skipped.len(), expected);
+        assert_eq!(got.complete(), complete);
+        assert_eq!(got.report.profiles.len(), if complete { 1 } else { 2 });
+    }
+}
+
 /// subs-b10: a provider URL the redirect rules refuse (`http` under an `https` subscription) is
 /// reported as refused, not as an unusable answer it never gave.
 #[tokio::test]
