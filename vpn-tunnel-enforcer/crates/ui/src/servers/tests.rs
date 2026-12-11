@@ -59,6 +59,7 @@ pub(super) struct FakeApi {
     pending_history: RefCell<Option<Reply<Vec<LiveCheck>>>>,
     history: RefCell<VecDeque<AppResult<Vec<LiveCheck>>>>,
     batch: RefCell<VecDeque<Reply<BatchResult>>>,
+    batch_ids: RefCell<Vec<String>>,
     batch_token: RefCell<Option<CancellationToken>>,
     batch_progress: RefCell<Option<mpsc::UnboundedSender<BatchProgress>>>,
     dropped: Rc<Cell<u32>>,
@@ -288,10 +289,11 @@ impl ServersApi for FakeApi {
     }
     async fn live_batch(
         &self,
-        _: Vec<String>,
+        ids: Vec<String>,
         stop: CancellationToken,
         progress: mpsc::UnboundedSender<BatchProgress>,
     ) -> AppResult<BatchResult> {
+        self.batch_ids.replace(ids);
         self.batch_token.replace(Some(stop));
         self.batch_progress.replace(Some(progress));
         let reply = self.batch.borrow_mut().pop_front();
@@ -348,6 +350,7 @@ pub(super) fn fake() -> Rc<FakeApi> {
         pending_history: RefCell::default(),
         history: RefCell::default(),
         batch: RefCell::default(),
+        batch_ids: RefCell::default(),
         batch_token: RefCell::default(),
         batch_progress: RefCell::default(),
         dropped: Rc::default(),

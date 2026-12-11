@@ -17,7 +17,8 @@ use super::live_present::{
     BATCH_MAX, RouteSummary, batch_bar, batch_filter, batch_label, batch_sort, batch_toggle,
     format_mbps, route_summary, throughput_route_key,
 };
-use super::model::ServerView;
+use super::model::{ServerView, ServersView};
+use super::present::batch_eligible;
 use crate::lang::tr;
 use crate::t;
 use crate::widgets::{
@@ -66,6 +67,24 @@ impl BatchCtl {
         progress.set(None);
         result.set(None);
         error.set(None);
+    }
+
+    /// Reconcile a pending selection only. An in-progress or finished run keeps
+    /// its own denominator, and newly available servers are never auto-selected.
+    fn prune(&self, view: &ServersView) {
+        if !view.loaded || self.run.peek().is_some() || self.result.peek().is_some() {
+            return;
+        }
+        let mut keep = self.selected.peek().clone();
+        keep.retain(|id| {
+            view.servers
+                .iter()
+                .any(|s| &s.id == id && batch_eligible(s))
+        });
+        if keep.len() != self.selected.peek().len() {
+            let mut selected = self.selected;
+            selected.set(keep);
+        }
     }
 
     /// Starts the comparison of the ticked servers unless one runs.
@@ -154,7 +173,7 @@ pub(crate) fn BatchDialog() -> Element {
         .read()
         .servers
         .iter()
-        .filter(|s| s.enabled && s.archived.is_none())
+        .filter(|s| batch_eligible(s))
         .cloned()
         .collect();
     // Each opening starts fresh with the first 12 enabled servers ticked.
@@ -169,12 +188,24 @@ pub(crate) fn BatchDialog() -> Element {
             ctl.reset(fresh.clone());
         }
     });
+    use_effect(move || {
+        if open() && run.read().is_none() && result.read().is_none() {
+            ctl.prune(&store.view.read());
+        }
+    });
     let mut close = move || {
         ctl.abort();
         open.set(false);
     };
     let api = actions.api.clone();
-    let start = move |_| ctl.start(api.clone());
+    let start = move |_| {
+        // A watch update can arrive between painting and handling the click.
+        let view = store.view.peek();
+        if view.loaded {
+            ctl.prune(&view);
+            ctl.start(api.clone());
+        }
+    };
     let stop = move |_| ctl.stop();
     let running = run.read().is_some();
     let done = result();

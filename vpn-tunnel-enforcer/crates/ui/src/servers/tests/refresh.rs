@@ -334,3 +334,57 @@ async fn reopening_does_not_race_two_header_writes_for_one_group() {
         assert!(!f.busy && f.error.is_none());
     });
 }
+
+fn batch_root() -> Element {
+    let api = use_context::<Rc<dyn ServersApi>>();
+    let toasts = crate::widgets::Toasts::use_provider();
+    let mut store = crate::servers::page::use_store(api.as_ref());
+    use_hook(|| store.batch_open.set(true));
+    use_context_provider(|| Actions { store, api, toasts });
+    rsx! { crate::servers::batch::BatchDialog {} }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_open_comparison_discards_gone_disabled_and_placeholder_rows_before_start() {
+    use crate::test_support::click;
+    use dioxus::core::{AttributeValue, Mutation, Mutations};
+
+    crate::test_locales::init_locales();
+    dioxus::html::set_event_converter(Box::new(dioxus::html::SerializedHtmlEventConverter));
+    let api = fake();
+    list_of(&api, &["s1", "s2", "s3", "s4", "s5"]);
+    api.state.send_modify(|v| v.loaded = true);
+    let _hold = hold_batch(&api);
+    let mut dom = VirtualDom::new(batch_root).with_root_context(api.clone() as Rc<dyn ServersApi>);
+    let mut mount = Mutations::default();
+    dom.rebuild(&mut mount);
+    let start = mount
+        .edits
+        .iter()
+        .find_map(|m| match m {
+            Mutation::SetAttribute {
+                id,
+                name: "class",
+                value: AttributeValue::Text(v),
+                ..
+            } if v.contains("is-primary") => Some(*id),
+            _ => None,
+        })
+        .expect("start button");
+    settle(&mut dom, 6, 20).await;
+    api.state.send_modify(|v| {
+        v.servers[1].enabled = false;
+        v.servers[2].placeholder = true;
+        v.servers[3].archived = Some(Archive {
+            reason: ArchiveReason::User,
+            at: 100,
+            purge_at: 200,
+        });
+        v.servers.pop();
+    });
+    settle(&mut dom, 6, 20).await;
+    click(&dom, start);
+    settle(&mut dom, 6, 20).await;
+    assert_eq!(&*api.batch_ids.borrow(), &["s1"]);
+    assert_eq!(crate::servers::present::counts(&api.state.borrow()), (1, 4));
+}

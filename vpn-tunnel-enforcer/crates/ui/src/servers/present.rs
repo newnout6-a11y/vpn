@@ -469,13 +469,14 @@ pub fn safe_http_url(url: &str) -> Option<&str> {
     (ok && !url.chars().any(char::is_whitespace)).then_some(url)
 }
 
-/// Header counters: servers that can be used (enabled, not removed) and all of them.
+/// A provider placeholder may be enabled but isn't a server to measure.
+pub(super) fn batch_eligible(s: &ServerView) -> bool {
+    s.enabled && s.archived.is_none() && !s.placeholder
+}
+
+/// Header counters: servers that can be used and all of them.
 pub fn counts(view: &ServersView) -> (usize, usize) {
-    let usable = view
-        .servers
-        .iter()
-        .filter(|s| s.enabled && s.archived.is_none())
-        .count();
+    let usable = view.servers.iter().filter(|s| batch_eligible(s)).count();
     (usable, view.servers.len())
 }
 
