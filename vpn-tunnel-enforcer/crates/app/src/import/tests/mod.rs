@@ -734,3 +734,42 @@ fn an_unreadable_input_directory_is_pending_not_an_empty_install() {
     assert!(note(&result, "app.import.retry").is_some());
     assert!(!fx.new.0.join(MARKER).exists());
 }
+
+impl vpnte_automation::hardening::System for OldEnv {
+    fn dir_exists(&self, _: &std::path::Path) -> bool {
+        false
+    }
+    fn elevated(&self) -> bool {
+        false
+    }
+    fn check_user(&self) -> Result<(), tweaks::journal::TweakError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn global_receipt_waits_for_the_hardening_marker_then_retries() {
+    use vpnte_automation::hardening::legacy::LegacySources as OldPolicy;
+    let fx = Fixture::new("pending-policy");
+    fx.store("settings", &json!({"settings":{"minimizeToTray":false}}));
+    let blocked = fx.new.0.join("hardening.json");
+    std::fs::create_dir(&blocked).unwrap();
+    let policy = OldPolicy {
+        browser_manifest: None,
+        location_manifest: None,
+    };
+    let isolated = Host {
+        hardening: Some((&policy, &OldEnv)),
+        ..host(false)
+    };
+    let report = run(&fx.dirs(), &isolated).unwrap();
+    assert!(keys(&report).contains(&"app.import.retry"));
+    assert!(!fx.new.0.join(MARKER).exists());
+    assert!(!fx.new.0.join("settings.json").exists());
+    std::fs::remove_dir(blocked).unwrap();
+    let report = run(&fx.dirs(), &isolated).unwrap();
+    assert!(!keys(&report).contains(&"app.import.retry"));
+    assert!(fx.new.0.join("hardening.json").is_file());
+    assert!(fx.new.0.join(MARKER).is_file());
+    assert_eq!(rows(&report, "settings.json"), Some(1));
+}

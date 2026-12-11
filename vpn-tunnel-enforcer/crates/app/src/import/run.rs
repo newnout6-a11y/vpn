@@ -79,8 +79,15 @@ pub(super) fn run(dirs: &DataDirs, host: &Host<'_>) -> Option<ImportReport> {
             .push(Msg::new("app.import.retry").arg("files", "tweaks.json"));
         return Some(adopted);
     }
-    if let Some((sources, system)) = host.hardening {
-        steps::hardening(&mut adopted, &dirs.root, sources, system);
+    if let Some((sources, system)) = host.hardening
+        && !steps::hardening(&mut adopted, &dirs.root, sources, system)
+    {
+        // The global receipt would suppress the next attempt. As for soft
+        // recovery, finish adoption before materializing any preferences.
+        adopted
+            .notes
+            .push(Msg::new("app.import.retry").arg("files", "hardening.json"));
+        return Some(adopted);
     }
     let present = match legacy.stores_present() {
         Ok(present) => present,

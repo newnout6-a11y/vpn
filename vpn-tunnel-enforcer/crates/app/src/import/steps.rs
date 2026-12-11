@@ -268,7 +268,7 @@ pub(super) fn hardening(
     root: &Path,
     sources: &hardening::legacy::LegacySources,
     system: &dyn hardening::System,
-) {
+) -> bool {
     let journal = Journal::open(root, hardening::admit);
     let done = hardening::legacy::import(&journal, root, system, sources);
     if done.adopted > 0 {
@@ -277,6 +277,7 @@ pub(super) fn hardening(
             .push((TweakDoc::FILE.to_owned(), done.adopted));
     }
     report.notes.extend(done.notices);
+    !done.retry
 }
 
 /// The `count` argument of an owning crate's "n entries dropped" warning.

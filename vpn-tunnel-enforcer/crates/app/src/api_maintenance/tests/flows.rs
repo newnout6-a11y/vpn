@@ -394,6 +394,16 @@ fn old_data_directory_is_removed_only_when_safe() {
     );
     previous["unresolvedTweaks"] = serde_json::json!(0);
     write(&previous.to_string());
+    let folder = dirs.legacy_electron.join("browser-hardening");
+    std::fs::create_dir(&folder).unwrap();
+    let manifest = folder.join("latest-browser-hardening.json");
+    std::fs::write(&manifest, "{}").unwrap();
+    assert!(
+        remove_old_dir(&dirs).is_err(),
+        "unverified browser recovery data"
+    );
+    assert!(manifest.is_file());
+    std::fs::remove_file(manifest).unwrap();
     remove_old_dir(&dirs).expect("removed");
     assert!(!dirs.legacy_electron.exists());
     remove_old_dir(&dirs).expect("already gone is fine");

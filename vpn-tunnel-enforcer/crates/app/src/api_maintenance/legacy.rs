@@ -143,6 +143,7 @@ pub(crate) fn remove_old_dir(dirs: &DataDirs) -> AppResult<()> {
         )));
     }
     if !marker.covers(&OldDir::at(dir), &dirs.root)
+        || !vpnte_automation::hardening::legacy::can_retire_browser(&dirs.root, dir)
         || (marker.unresolved_tweaks > 0
             && !legacy_proxy_resolved(&dirs.root, marker.unresolved_tweaks))
     {
