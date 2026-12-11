@@ -18,7 +18,9 @@ use super::super::run::Ctx;
 pub(super) fn import(cx: &mut Ctx<'_>, settings: Option<&Value>) {
     let picker = cx.open("server-picker");
     let groups = cx.open("server-groups");
-    if picker.is_none() && groups.is_none() && settings.is_none() {
+    if !cx.inputs_settled(&["settings", "server-picker", "server-groups"])
+        || (picker.is_none() && groups.is_none() && settings.is_none())
+    {
         return;
     }
     let (mut doc, report) =

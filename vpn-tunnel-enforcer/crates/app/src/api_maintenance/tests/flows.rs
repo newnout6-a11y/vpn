@@ -337,10 +337,15 @@ fn old_data_directory_is_removed_only_when_safe() {
         pending.user_msg().key,
         "app.maintenance.legacy.importPending"
     );
-    std::fs::write(dirs.root.join("migration.json"), r#"{"locked":2}"#).expect("marker");
+    for broken in [br#"{"locked":0}"#.as_slice(),b"{",br#"{"schemaVersion":2,"importedAt":1,"source":"electron","imported":{},"locked":0,"dropped":0}"#]{
+       std::fs::write(dirs.root.join("migration.json"),broken).unwrap();
+       assert_eq!(remove_old_dir(&dirs).unwrap_err().user_msg().key,"app.maintenance.legacy.importPending");
+       assert!(dirs.legacy_electron.join("notes.txt").is_file());
+    }
+    std::fs::write(dirs.root.join("migration.json"), r#"{"schemaVersion":1,"importedAt":1,"source":"electron","imported":{},"locked":2,"dropped":0}"#).expect("marker");
     let keys = remove_old_dir(&dirs).expect_err("keys still in the old files");
     assert_eq!(keys.user_msg().key, "app.maintenance.legacy.keysPending");
-    std::fs::write(dirs.root.join("migration.json"), r#"{"locked":0}"#).expect("marker");
+    std::fs::write(dirs.root.join("migration.json"), r#"{"schemaVersion":1,"importedAt":1,"source":"electron","imported":{},"locked":0,"dropped":0}"#).expect("marker");
     let foreign = remove_old_dir(&dirs).expect_err("not the old app's folder");
     assert_eq!(foreign.kind, ErrorKind::Validation);
     assert!(

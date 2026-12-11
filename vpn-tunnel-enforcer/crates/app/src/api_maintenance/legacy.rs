@@ -18,6 +18,8 @@ use crate::support::blocking;
 /// The import's commit marker in the data root (written last by `app-import`): the old data is
 /// no longer needed once it exists.
 const MIGRATION_MARKER: &str = "migration.json";
+mod migration_receipt;
+use migration_receipt::{Receipt, Source};
 /// Id of the server list in [`CorruptStore::id`] (the only document holding secrets).
 const PROFILES: &str = "profiles";
 /// The size walk gives up after this many entries (the size is then shown as unknown).
@@ -35,7 +37,9 @@ fn read_view(shared: &Shared) -> LegacyView {
     let backend = &shared.backend;
     let data_dir = old_dir(&backend.dirs.legacy_electron);
     LegacyView {
-        secrets_pending: data_dir.is_some() && locked_at_import(&backend.dirs.root) > 0,
+        secrets_pending: data_dir.is_some()
+            && Receipt::read(&backend.dirs.root.join(MIGRATION_MARKER))
+                .is_some_and(|r| r.locked > 0),
         data_dir,
         corrupt: corrupt_stores(backend.servers.mode()),
         cleanup_failures: cleanup_failures(&shared.backend.cleanup.snapshot()),
@@ -77,15 +81,6 @@ fn dir_size(dir: &Path) -> Option<u64> {
         }
     }
     Some(total)
-}
-
-/// Encrypted values the import could not open (`locked` of the import marker).
-fn locked_at_import(root: &Path) -> u64 {
-    std::fs::read(root.join(MIGRATION_MARKER))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|marker| marker.get("locked")?.as_u64())
-        .unwrap_or(0)
 }
 
 /// The server list opened read-only because its file is damaged (it holds keys, so the store
@@ -130,11 +125,11 @@ pub(crate) async fn delete(shared: Arc<Shared>) -> AppResult<()> {
 /// Removes `dirs.legacy_electron` when it is recognisably the old app's own folder: a plain
 /// directory (no link), apart from the new data dir, with the old app's files in it.
 pub(crate) fn remove_old_dir(dirs: &DataDirs) -> AppResult<()> {
-    if !dirs.root.join(MIGRATION_MARKER).is_file() {
-        return Err(refused("app.maintenance.legacy.importPending"));
-    }
-    // Keys the import could not open live only in the old files: they would go with the folder.
-    if locked_at_import(&dirs.root) > 0 {
+    // An existing filename is not a completed import. Read one bounded, typed receipt:
+    // malformed, unreadable, unknown-version or wrong-kind evidence never authorizes removal.
+    let receipt = Receipt::read(&dirs.root.join(MIGRATION_MARKER))
+        .ok_or_else(|| refused("app.maintenance.legacy.importPending"))?;
+    if receipt.locked > 0 {
         return Err(refused("app.maintenance.legacy.keysPending"));
     }
     let dir = &dirs.legacy_electron;
@@ -151,6 +146,14 @@ pub(crate) fn remove_old_dir(dirs: &DataDirs) -> AppResult<()> {
         return Err(AppError::validation(Msg::new(
             "app.maintenance.legacy.notOldData",
         )));
+    }
+    if receipt.source == Source::None
+        && !OldDir::at(dir)
+            .stores_present()
+            .is_ok_and(|stores| stores.is_empty())
+    {
+        // These documents were not present in the import which issued this receipt.
+        return Err(refused("app.maintenance.legacy.importPending"));
     }
     std::fs::remove_dir_all(dir).map_err(io_failure)
 }

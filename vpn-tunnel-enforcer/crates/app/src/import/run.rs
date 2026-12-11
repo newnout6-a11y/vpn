@@ -1,5 +1,5 @@
 //! The orchestration: marker, old directory, key, the steps, notes, marker.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::Serialize;
@@ -105,6 +105,8 @@ pub(super) struct Ctx<'a> {
     /// Old files that could not be read and new documents that could not be written right now:
     /// no marker, the next start imports again.
     retry: Vec<String>,
+    // Old inputs, distinct from output write failures even if both files share a name.
+    pending_legacy: BTreeSet<&'static str>,
 }
 
 impl<'a> Ctx<'a> {
@@ -126,22 +128,31 @@ impl<'a> Ctx<'a> {
             key,
             key_transient,
             retry: Vec::new(),
+            pending_legacy: BTreeSet::new(),
         }
     }
 
     /// The old `store` with its secrets opened; `None` when absent or not importable (noted).
-    pub fn open(&mut self, store: &str) -> Option<Value> {
+    pub fn open(&mut self, store: &'static str) -> Option<Value> {
         let file = format!("{store}.json");
         match self.legacy.read(store) {
             Ok(None) => None,
             Ok(Some(doc)) => {
                 let opened = doc.open(self.key.as_ref());
                 self.report.locked += opened.locked.len() + opened.invalid.len();
-                Some(opened.value)
+                if self.key_transient && !opened.locked.is_empty() {
+                    // Local State is reported by finish; this input must not contribute a
+                    // permanently incomplete document before the key can be read again.
+                    self.pending_legacy.insert(store);
+                    None
+                } else {
+                    Some(opened.value)
+                }
             }
             // Held by another program, or a permission problem: worth another try.
             Err(DocError::Io(err)) => {
                 tracing::warn!(%err, store, "old file not readable");
+                self.pending_legacy.insert(store);
                 self.retry.push(file);
                 None
             }
@@ -157,6 +168,12 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// Every dependency has reached a final read outcome for this run. Missing and invalid
+    /// inputs keep their existing import semantics; only retryable reads defer the document.
+    pub fn inputs_settled(&self, stores: &[&str]) -> bool {
+        stores.iter().all(|s| !self.pending_legacy.contains(s))
+    }
+
     /// Adds a note for the user.
     pub fn note(&mut self, msg: Msg) {
         self.report.notes.push(msg);
@@ -166,12 +183,16 @@ impl<'a> Ctx<'a> {
     /// absent or not importable, and while the main file waits for a retry (held by another
     /// program: the next start imports the main file itself). Plain JSON: nothing is sealed.
     pub fn open_backup(&mut self, store: &str) -> Option<Value> {
-        let main = format!("{store}.json");
-        if self.retry.contains(&main) {
+        if !self.inputs_settled(&[store]) {
             return None;
         }
         match self.legacy.read_backup(store) {
             Ok(doc) => doc.map(|doc| doc.open(self.key.as_ref()).value),
+            Err(DocError::Io(err)) => {
+                tracing::warn!(%err, store, "old backup not readable");
+                self.retry.push(format!("{store}.json.bak"));
+                None
+            }
             Err(err) => {
                 tracing::warn!(%err, store, "old backup not imported");
                 None

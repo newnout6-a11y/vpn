@@ -165,12 +165,23 @@ fn uninstall(dir: &std::path::Path) -> End {
         );
     }
     let elevated = vpnte_winnet::elevation::is_elevated();
+    let (tweaks, _custody_lock) = match vpnte_core::paths::DataDirs::resolve() {
+        Ok(dirs) => system::tweaks_for_uninstall(&dirs, elevated),
+        Err(err) => (system::Tweaks::unverified(app_err(&err)), None),
+    };
+    if tweaks.proxy != system::ProxyCustody::Clear {
+        return End::Failed(
+            vec![tweaks.step.to_string()],
+            "The system proxy could not be restored; uninstall stopped so that the app can retry at its next start.".to_owned(),
+        );
+    }
     let network = system::network(&dir.join("resources"), elevated);
     let mut lines: Vec<String> = network.iter().map(ToString::to_string).collect();
     if let Some(step) = network
         .iter()
         .find(|s| matches!(s.outcome, Outcome::Failed(_)))
     {
+        lines.push(tweaks.step.to_string());
         return End::Failed(lines, format!("Network protection cleanup failed: {step}."));
     }
     let warn = |step: Step| {
@@ -180,24 +191,7 @@ fn uninstall(dir: &std::path::Path) -> End {
             format!("warning: {step}")
         }
     };
-    match vpnte_core::paths::DataDirs::resolve() {
-        Ok(dirs) => {
-            let tweaks = system::tweaks(&dirs, elevated);
-            if tweaks.proxy_stuck {
-                lines.push(tweaks.step.to_string());
-                return End::Failed(
-                    lines,
-                    "The system proxy could not be restored; uninstall stopped so that the app can retry at its next start.".to_owned(),
-                );
-            }
-            lines.push(warn(tweaks.step));
-        }
-        Err(err) => lines.push(format!(
-            "warning: {}: FAILED ({})",
-            system::AREA_TWEAKS,
-            app_err(&err)
-        )),
-    }
+    lines.push(warn(tweaks.step));
     // The exe goes: a logon restore value left behind would start a removed program.
     let logon = crate::restore::LogonValue::current();
     lines.push(warn(system::logon_value(logon.as_ref())));

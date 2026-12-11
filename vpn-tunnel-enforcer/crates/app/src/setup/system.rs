@@ -184,37 +184,189 @@ fn gone(removed: bool) -> &'static str {
     if removed { "removed" } else { "absent" }
 }
 
-/// This user's tweak rollback: the step, and whether the system proxy is still the app's.
+/// Whether removing the app would discard a pending or unverified proxy rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyCustody {
+    Clear,
+    Residual,
+    Unverified,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tweaks {
     pub step: Step,
-    /// The journalled system proxy could not be restored: it may still point at the engine's
-    /// dead port, which cuts every program that honours it off. The journal keeps the record, so
-    /// the app's next start retries it.
-    pub proxy_stuck: bool,
+    pub proxy: ProxyCustody,
 }
 
-/// Rolls back the journalled tweaks of this user: the Soft session (system proxy, variables,
-/// Git / Gradle / Android Studio), browser policies and location privacy. A value someone changed
-/// since is kept; what fails stays journalled for the next attempt. Runs under the data-dir lock
-/// (a running app owns its journal); a missing data dir means nothing was ever applied.
-pub fn tweaks(dirs: &DataDirs, elevated: bool) -> Tweaks {
-    let only = |outcome| Tweaks {
-        step: Step::new(AREA_TWEAKS, outcome),
-        proxy_stuck: false,
-    };
-    if !dirs.root.is_dir() {
-        return only(Outcome::Done("nothing applied".into()));
+impl Tweaks {
+    pub fn unverified(detail: impl Into<String>) -> Self {
+        Self {
+            step: Step::new(AREA_TWEAKS, Outcome::Failed(detail.into())),
+            proxy: ProxyCustody::Unverified,
+        }
     }
-    let _lock = match dirs.lock() {
+}
+
+fn plain(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
+}
+
+/// Check the path, not a reparse target or a failed metadata request. In the missing case
+/// require a readable, non-reparse directory ancestor and no ambiguous ancestor in between.
+fn data_present(root: &Path) -> std::io::Result<bool> {
+    use std::io::{Error, ErrorKind};
+    for (n, ancestor) in root
+        .ancestors()
+        .filter(|p| !p.as_os_str().is_empty())
+        .enumerate()
+    {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) if meta.is_dir() && plain(&meta) => {
+                // A normal-looking directory may still live under a reparse point.
+                for parent in ancestor
+                    .ancestors()
+                    .skip(1)
+                    .filter(|p| !p.as_os_str().is_empty())
+                {
+                    let meta = std::fs::symlink_metadata(parent)?;
+                    if !meta.is_dir() || !plain(&meta) {
+                        return Err(ErrorKind::InvalidData.into());
+                    }
+                }
+                return Ok(n == 0);
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(_) => return Err(Error::from(ErrorKind::InvalidData)),
+        }
+    }
+    Err(ErrorKind::NotFound.into())
+}
+
+fn regular_or_absent(path: &Path) -> std::io::Result<bool> {
+    use std::io::ErrorKind;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && plain(&meta) => Ok(true),
+        Ok(_) => Err(ErrorKind::InvalidData.into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Do not let the forgiving runtime loader quarantine unreadable evidence and then treat its
+/// absence as success on the next uninstall. Also reject records its lenient list would drop.
+fn journal_preflight(root: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    use vpnte_automation::tweaks::journal::{LOCK_FILE, Record, TweakDoc};
+    use vpnte_core::store::{Document, SCHEMA_KEY};
+    for entry in std::fs::read_dir(root)? {
+        let name = entry?.file_name().to_string_lossy().to_ascii_lowercase();
+        if (name.starts_with("tweaks.corrupt-") && name.ends_with(".json"))
+            || name == "tweaks.json.notice"
+        {
+            return Err(ErrorKind::InvalidData.into());
+        }
+    }
+    regular_or_absent(&root.join("lock"))?;
+    let journal_lock = root.join(LOCK_FILE);
+    if regular_or_absent(&journal_lock)? {
+        let probe = std::fs::OpenOptions::new().write(true).open(journal_lock)?;
+        // Journal::open/rollback acquire their own lock; holding this handle across them would
+        // deadlock. Refuse known contention and probe again after rollback.
+        match probe.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Err(ErrorKind::WouldBlock.into()),
+            Err(std::fs::TryLockError::Error(err)) => return Err(err),
+        }
+    }
+    let path = root.join(TweakDoc::FILE);
+    if !regular_or_absent(&path)? {
+        return Ok(());
+    }
+    let bytes = std::fs::read(path)?;
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let doc: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(bytes).map_err(std::io::Error::other)?;
+    if doc
+        .get(SCHEMA_KEY)
+        .is_some_and(|v| v.as_u64() != Some(u64::from(TweakDoc::VERSION)))
+    {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let records = doc.get("records").ok_or(ErrorKind::InvalidData)?;
+    let records =
+        serde_json::from_value::<Vec<Record>>(records.clone()).map_err(std::io::Error::other)?;
+    let decode = vpnte_automation::tweaks::sysproxy::decode;
+    for record in records {
+        let proxy_target = record.target == Target::SystemProxy;
+        let proxy_feature = record.feature == Feature::SoftProxy;
+        if (proxy_target || proxy_feature)
+            && (!proxy_target
+                || !proxy_feature
+                || decode(&record.baseline).is_none()
+                || decode(&record.applied).is_none())
+        {
+            return Err(ErrorKind::InvalidData.into());
+        }
+    }
+    serde_json::from_value::<TweakDoc>(serde_json::Value::Object(doc))
+        .map_err(std::io::Error::other)?;
+    Ok(())
+}
+
+/// Rolls back this user's journalled values under the app data lock. Runs only from setup.
+pub fn tweaks(dirs: &DataDirs, elevated: bool) -> Tweaks {
+    tweaks_for_uninstall(dirs, elevated).0
+}
+
+pub(super) fn tweaks_for_uninstall(
+    dirs: &DataDirs,
+    elevated: bool,
+) -> (Tweaks, Option<vpnte_core::paths::DataLock>) {
+    let mut lock = None;
+    let result = tweaks_held(dirs, elevated, &mut lock);
+    (result, lock)
+}
+
+fn tweaks_held(
+    dirs: &DataDirs,
+    elevated: bool,
+    held: &mut Option<vpnte_core::paths::DataLock>,
+) -> Tweaks {
+    let unreadable = || Tweaks::unverified("journal unreadable; check proxy settings by hand");
+    match data_present(&dirs.root) {
+        Ok(false) => {
+            return Tweaks {
+                step: Step::new(AREA_TWEAKS, Outcome::Done("nothing applied".into())),
+                proxy: ProxyCustody::Clear,
+            };
+        }
+        Err(e) => return Tweaks::unverified(format!("data folder unreadable ({:?})", e.kind())),
+        Ok(true) => {}
+    }
+    // Before opening any lock path (which may itself be an unexpected reparse point).
+    if journal_preflight(&dirs.root).is_err() {
+        return unreadable();
+    }
+    *held = Some(match dirs.lock() {
         Ok(lock) => lock,
         Err(err) if err.kind == ErrorKind::Conflict => {
-            return only(Outcome::Failed("the app is running".into()));
+            return Tweaks::unverified("the app is running");
         }
-        Err(err) => return only(Outcome::Failed(app_err(&err))),
-    };
+        Err(err) => return Tweaks::unverified(app_err(&err)),
+    });
+    if !matches!(data_present(&dirs.root), Ok(true)) || journal_preflight(&dirs.root).is_err() {
+        return unreadable();
+    }
     let journal = Journal::open(&dirs.root, hardening::admit);
-    let lost = journal.notice().map(|notice| notice.key);
+    if let Some(notice) = journal.notice() {
+        return Tweaks::unverified(format!(
+            "journal unreadable [{}]; check proxy settings by hand",
+            notice.key
+        ));
+    }
     let applied = SOFT_FEATURES
         .iter()
         .chain(&HARDENING)
@@ -224,9 +376,17 @@ pub fn tweaks(dirs: &DataDirs, elevated: bool) -> Tweaks {
         report = journal.rollback(&SoftSystem::current_user(), &SOFT_FEATURES);
         report.merge(journal.rollback(&WinSystem::new(), &HARDENING));
     }
+    let lost = journal.notice().map(|notice| notice.key);
+    let proxy = if lost.is_some() || journal_preflight(&dirs.root).is_err() {
+        return unreadable();
+    } else if report.failed.contains(&Target::SystemProxy) {
+        ProxyCustody::Residual
+    } else {
+        ProxyCustody::Clear
+    };
     Tweaks {
-        step: Step::new(AREA_TWEAKS, judge(&report, lost.as_deref(), elevated)),
-        proxy_stuck: report.failed.contains(&Target::SystemProxy),
+        step: Step::new(AREA_TWEAKS, judge(&report, None, elevated)),
+        proxy,
     }
 }
 
@@ -352,12 +512,69 @@ mod tests {
         let dirs = DataDirs::new(base.join("data"), base.join("legacy"), base.join("res"));
         let none = tweaks(&dirs, false);
         assert_eq!(none.step.outcome, Outcome::Done("nothing applied".into()));
-        assert!(!none.proxy_stuck);
+        assert_eq!(none.proxy, ProxyCustody::Clear);
         assert!(!dirs.root.exists(), "no data folder is created");
         std::fs::create_dir_all(&dirs.root).expect("temp data dir");
         let empty = tweaks(&dirs, false);
-        assert!(empty.step.is_done() && !empty.proxy_stuck, "{}", empty.step);
+        assert!(
+            empty.step.is_done() && empty.proxy == ProxyCustody::Clear,
+            "{}",
+            empty.step
+        );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ambiguous_rollback_custody_is_not_cleared_on_a_retry() {
+        let root =
+            std::env::temp_dir().join(format!("vpnte-uninstall-custody-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        struct Temp(std::path::PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let temp = Temp(root);
+        let dirs = DataDirs::new(
+            temp.0.join("data"),
+            temp.0.join("legacy"),
+            temp.0.join("res"),
+        );
+        std::fs::write(&dirs.root, b"not a directory").unwrap();
+        assert_eq!(tweaks(&dirs, false).proxy, ProxyCustody::Unverified);
+        std::fs::remove_file(&dirs.root).unwrap();
+        std::fs::create_dir(&dirs.root).unwrap();
+
+        let lease = dirs.lock().unwrap();
+        assert_eq!(tweaks(&dirs, false).proxy, ProxyCustody::Unverified);
+        drop(lease);
+
+        let file = dirs.root.join("tweaks.json");
+        for bytes in [
+            b"not JSON".as_slice(),
+            br#"{"schemaVersion":1,"records":[{}]}"#,
+        ] {
+            std::fs::write(&file, bytes).unwrap();
+            for _ in 0..2 {
+                assert_eq!(tweaks(&dirs, false).proxy, ProxyCustody::Unverified);
+                assert_eq!(std::fs::read(&file).unwrap(), bytes);
+            }
+        }
+        let aside = dirs.root.join("tweaks.corrupt-12345.json");
+        std::fs::rename(&file, &aside).unwrap();
+        for _ in 0..2 {
+            assert_eq!(tweaks(&dirs, false).proxy, ProxyCustody::Unverified);
+            assert!(aside.exists() && !file.exists());
+        }
+        std::fs::remove_file(&aside).unwrap();
+        std::fs::write(&file, br#"{"schemaVersion":1,"records":[]}"#).unwrap();
+        let (clear, lease) = tweaks_for_uninstall(&dirs, false);
+        assert_eq!(clear.proxy, ProxyCustody::Clear);
+        assert!(
+            lease.is_some(),
+            "uninstall can retain the app lock until its last helper step"
+        );
     }
 
     /// p-follow: `--setup uninstall` and `--cleanup` remove the logon restore value after the

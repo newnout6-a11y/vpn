@@ -337,6 +337,76 @@ fn a_held_old_file_is_retried_at_the_next_start() {
     assert!(fx.new.0.join(MARKER).exists());
 }
 
+/// A failing composed input must not freeze the other inputs into a partial new document.
+#[test]
+fn composed_preferences_wait_for_their_missing_reads_and_keep_existing_files() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    for keep_settings in [false, true] {
+        let fx = Fixture::new(&format!("composed-retry-{keep_settings}"));
+        fx.store(
+            "settings",
+            &json!({"settings": {"routingMode": "soft", "autoStart": true}}),
+        );
+        fx.store(
+            "granular-kill-switch",
+            &json!({"killSwitchLevel": "standard"}),
+        );
+        fx.store("i18n", &json!({"locale": "en"}));
+        fx.store(
+            "themes",
+            &json!({"activeThemeId": "builtin-dark", "customThemes": []}),
+        );
+        fx.store(
+            "domain-routing",
+            &json!({"domainRules":[{"pattern":"synthetic", "action":"block"}]}),
+        );
+        fx.store(
+            "split-tunnel",
+            &json!({"splitTunnelApps": [
+            {"kind":"process", "path":"sample.exe", "rule":"direct"}]}),
+        );
+        let before = fx.old_files();
+        let held = |name| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(fx.old.0.join(name))
+                .unwrap()
+        };
+
+        let user_settings = b"{\n  \"schemaVersion\": 1,\n  \"locale\": \"ru\"\n}\n";
+        let settings_path = fx.new.0.join("settings.json");
+        if keep_settings {
+            std::fs::write(&settings_path, user_settings).unwrap();
+        }
+        let (lang, split) = (held("i18n.json"), held("split-tunnel.json"));
+        let report = run(&fx.dirs(), &host(false)).unwrap();
+        assert!(note(&report, "app.import.retry").is_some(), "{report:?}");
+        assert!(!fx.new.0.join(MARKER).exists());
+        assert_eq!(settings_path.exists(), keep_settings, "no partial settings");
+        assert!(!fx.new.0.join("rules.json").exists(), "no partial rules");
+        assert_eq!(
+            fx.doc("protection.json")["level"],
+            "standard",
+            "independent"
+        );
+
+        drop((lang, split));
+        let report = run(&fx.dirs(), &host(false)).unwrap();
+        assert_eq!(rows(&report, "rules.json"), Some(2));
+        if keep_settings {
+            assert_eq!(std::fs::read(&settings_path).unwrap(), user_settings);
+        } else {
+            assert_eq!(fx.doc("settings.json")["locale"], "en");
+            assert_eq!(fx.doc("settings.json")["routingMode"], "soft");
+            assert_eq!(fx.doc("settings.json")["activeThemeId"], "builtin-dark");
+        }
+        assert!(fx.new.0.join(MARKER).exists());
+        assert_eq!(fx.old_files(), before);
+    }
+}
+
 /// Storage §7.3 "legacy direct path", offline: an empty old list with a direct input that the
 /// settings cache does not cover. Keys are added for `pc` with the old index clamped; a
 /// subscription becomes an empty subscription group (URL sealed) that the first refresh fills.
