@@ -207,3 +207,23 @@ fn an_unknown_state_and_outcome_show_without_a_claim() {
     assert_eq!(shown.steps[0].state, view::StepState::Stopped);
     assert_eq!(shown.end, None);
 }
+
+#[test]
+fn proxy_write_time_is_counted_across_extreme_timestamps() {
+    let connected = snap(TunnelState::Connected, None, None);
+    for (start, write, ms, expected) in [
+        (0, 500, u64::MAX, u64::MAX),
+        (i64::MIN, i64::MAX, 300, u64::MAX),
+        (i64::MAX - 500, i64::MAX, 10_000, 10_500),
+    ] {
+        let mut done = status(Vec::new(), Some(OpOutcome::Ok), Some(CaptureKind::Proxy));
+        done.steps.as_mut().unwrap().started_at = start;
+        let written = ProxyStep {
+            started_at: write,
+            ms: Some(ms),
+            ok: true,
+        };
+        let shown = project::steps_view(&connected, &done, None, Some(written)).expect("shown");
+        assert_eq!(shown.end.map(|e| e.ms), Some(expected));
+    }
+}

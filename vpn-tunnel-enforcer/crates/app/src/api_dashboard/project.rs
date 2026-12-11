@@ -610,10 +610,10 @@ pub(super) fn steps_view(
     if let Some(p) = sys_proxy {
         steps.push(proxy_step(p));
         if let (Some(end), Some(ms)) = (end.as_mut(), p.ms) {
-            let done_at = p.started_at.saturating_add(i64::try_from(ms).unwrap_or(0));
-            end.ms = end
-                .ms
-                .max(u64::try_from(done_at - op.started_at).unwrap_or(0));
+            // The write began at or after this operation (filtered above).
+            // Stay in elapsed time: its end need not fit a signed wall timestamp.
+            let total = p.started_at.abs_diff(op.started_at).saturating_add(ms);
+            end.ms = end.ms.max(total);
         }
     }
     let open = steps.iter().any(|s| s.state.is_open());
