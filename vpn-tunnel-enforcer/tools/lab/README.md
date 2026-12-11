@@ -56,7 +56,9 @@ plus deterministic fallback timing. Network diagnostics use scripted answers
 and real localhost UDP (STUN and QUIC test responders), not the external
 reference hosts. The exact app canary ownership guard is exercised with
 status changes, shutdown and fake resolver answers. No Win32 echo, system
-DNS or adapter lookup runs here.
+DNS or adapter lookup runs here. Own-listener exclusions are checked on
+synthetic rows and proxy hints only, never on a host process table or real
+configuration files.
 The tunnel projection includes API, outcome, state machine, switch
 coordinator, bounded switch proof, crash policy, pause policy, capture plan, ProxyCapture,
 wait_passing, and the original egress proof with its loopback echo tests.

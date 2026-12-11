@@ -233,7 +233,17 @@ def project(root, dest):
                    "pub mod discipline;\npub mod ping;\npub mod speedtest;\n"
                    "mod ip_echo;\npub mod public_ip;\npub mod ip_monitor;\npub mod diagnostics;\n"
                    "pub mod geo;\npub mod live_stages;\n"
-                   "pub mod local_proxy { pub mod candidates; pub mod handshake; }\n")
+                   "pub mod local_proxy;\n")
+    # Pure grouping and exclusion of own endpoints, never scan the host.
+    proxy = probes / "local_proxy/mod.rs"
+    proxy.write_text("pub mod candidates;\npub mod handshake;\n"
+                     "use candidates::*;\n"
+                     + between(proxy, "/// What the real scan must leave out", "/// One full scan of the system, budget")
+                     + "#[cfg(test)] mod tests;\n")
+    proxy_tests = proxy.with_name("tests.rs")
+    proxy_tests.write_text("use super::*;\nuse std::net::{Ipv4Addr, SocketAddr};\n"
+                           + between(proxy_tests, "fn lo(port:", "#[derive(Clone, Copy)]")
+                           + between(proxy_tests, "/// A Soft session sets WinINet", "#[test]\nfn listeners_are_filtered"))
     # Keep the actual country/ASN request logic and its injected transport
     # tests. Exclude the Windows settings-bound route builder and system DNS.
     geo = probes / "geo/mod.rs"
