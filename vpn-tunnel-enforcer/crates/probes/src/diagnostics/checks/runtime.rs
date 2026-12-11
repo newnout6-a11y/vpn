@@ -121,10 +121,9 @@ pub const FRESH_PROBLEM_MS: i64 = 15 * 60_000;
 /// `app-log`: warnings / errors of this run within the last 15 minutes. Findings of this report
 /// are logged at info level, so they never feed back into the next run.
 pub fn app_log_item(problems: &[vpnte_core::logging::Problem], now: i64) -> CheckItem {
-    let fresh: Vec<&vpnte_core::logging::Problem> = problems
-        .iter()
-        .filter(|p| now - p.at <= FRESH_PROBLEM_MS)
-        .collect();
+    let window = now.saturating_sub(FRESH_PROBLEM_MS)..=now;
+    let fresh: Vec<&vpnte_core::logging::Problem> =
+        problems.iter().filter(|p| window.contains(&p.at)).collect();
     let rows: Vec<String> = fresh
         .iter()
         .map(|p| {

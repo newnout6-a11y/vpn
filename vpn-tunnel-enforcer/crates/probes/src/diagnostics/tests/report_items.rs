@@ -82,6 +82,36 @@ fn app_log_counts_only_fresh_problems() {
     assert_eq!(checks::app_log_item(&[], now).verdict, Some(Verdict::Ok));
 }
 
+#[test]
+fn app_log_window_excludes_future_or_extreme_times() {
+    use vpnte_core::logging::Problem;
+    let at = |at| Problem {
+        at,
+        level: tracing::Level::WARN,
+        target: "app".into(),
+        msg: "fixture".into(),
+    };
+    let now = 10_000_000;
+    for ts in [
+        now + 1,
+        i64::MAX,
+        i64::MIN,
+        now - checks::FRESH_PROBLEM_MS - 1,
+    ] {
+        let item = checks::app_log_item(&[at(ts)], now);
+        assert_eq!(
+            item.verdict,
+            Some(Verdict::Ok),
+            "unexpected fresh time {ts}"
+        );
+        assert!(item.details.is_empty());
+    }
+    let boundary = [at(now - checks::FRESH_PROBLEM_MS), at(now)];
+    let item = checks::app_log_item(&boundary, now);
+    assert_eq!(item.verdict, Some(Verdict::Warn));
+    assert_eq!(item.details.len(), 2);
+}
+
 fn bulk(n: usize) -> Vec<CheckItem> {
     (0..n)
         .map(|i| {
