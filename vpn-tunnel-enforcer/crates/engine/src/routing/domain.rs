@@ -103,16 +103,23 @@ impl DomainPattern {
 
     /// True when `host` matches, exactly as the sing-box matcher emitted for this pattern.
     pub fn matches(&self, host: &str) -> bool {
-        let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        self.matches_normalized(&normalize_host(host))
+    }
+
+    fn matches_normalized(&self, h: &str) -> bool {
         if h.is_empty() {
             return false;
         }
         match self {
-            DomainPattern::Exact(p) => h == *p || is_subdomain(&h, p),
-            DomainPattern::Subdomains(b) => is_subdomain(&h, b),
+            DomainPattern::Exact(p) => h == p || is_subdomain(h, p),
+            DomainPattern::Subdomains(b) => is_subdomain(h, b),
             DomainPattern::Keyword(k) => h.contains(k.as_str()),
         }
     }
+}
+
+fn normalize_host(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
 fn is_subdomain(host: &str, base: &str) -> bool {
@@ -239,7 +246,8 @@ impl DomainRule {
 /// first (`plan` hoists them above everything), then the others in list order.
 pub fn first_match<'a>(rules: &'a [DomainRule], host: &str) -> Option<&'a DomainRule> {
     let block = |r: &&DomainRule| r.action == DomainAction::Block;
-    let hit = |r: &&DomainRule| r.pattern.matches(host);
+    let host = normalize_host(host);
+    let hit = |r: &&DomainRule| r.pattern.matches_normalized(&host);
     (rules.iter().filter(block).find(hit)).or_else(|| rules.iter().filter(|r| !block(r)).find(hit))
 }
 

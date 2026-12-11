@@ -1,7 +1,7 @@
 //! The persisted rules document `rules.json`: split-tunnel apps, DNS profiles and the active
 //! choice, domain rules and their hit counters. Every mutation is a method here, called inside
 //! `Store::update`; the tunnel watches the store and regenerates the fragments.
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -152,13 +152,26 @@ impl RulesDoc {
     /// New priority order: the listed ids first (repeats and unknown ids ignored), then the
     /// unlisted rules in their current order.
     pub fn reorder_domain_rules(&mut self, ids: &[Uuid]) {
-        let mut rest = std::mem::take(&mut self.domain_rules);
+        // Called with up to 10,000 rows under the store lock. Index the existing
+        // IDs once, then move each row at most twice, preserving unlisted order.
+        let mut positions = HashMap::with_capacity(self.domain_rules.len());
+        let mut rest: Vec<_> = self
+            .domain_rules
+            .drain(..)
+            .enumerate()
+            .map(|(i, r)| {
+                positions.entry(r.id).or_insert(i);
+                Some(r)
+            })
+            .collect();
         for id in ids {
-            if let Some(i) = rest.iter().position(|r| r.id == *id) {
-                self.domain_rules.push(rest.remove(i));
+            if let Some(i) = positions.remove(id)
+                && let Some(rule) = rest[i].take()
+            {
+                self.domain_rules.push(rule);
             }
         }
-        self.domain_rules.extend(rest);
+        self.domain_rules.extend(rest.into_iter().flatten());
     }
 
     /// Appends imported patterns with one action, skipping duplicates, up to [`MAX_RULES`].
@@ -197,7 +210,8 @@ impl RulesDoc {
     /// [`MAX_HIT_ENTRIES`] the counters of rules that no longer exist are dropped.
     pub fn add_hits(&mut self, hits: &BTreeMap<Uuid, u64>) {
         for (id, n) in hits {
-            *self.rule_hits.entry(*id).or_default() += n;
+            let total = self.rule_hits.entry(*id).or_default();
+            *total = total.saturating_add(*n);
         }
         if self.rule_hits.len() > MAX_HIT_ENTRIES {
             let live: BTreeSet<Uuid> = self.domain_rules.iter().map(|r| r.id).collect();
@@ -371,16 +385,20 @@ impl RulesDoc {
     /// returns how many were added.
     pub fn merge_discovered(&mut self, found: &[crate::apps::InstalledApp]) -> usize {
         let mut added = 0;
+        // Match AppPath's Unicode case-folding without lowercasing each existing
+        // path again for every candidate. A command never claims a full path.
+        let mut known: HashSet<_> = self
+            .split_tunnel
+            .apps
+            .iter()
+            .filter_map(|app| match &app.target {
+                SplitTarget::App(p) => Some(p.as_str().to_lowercase()),
+                SplitTarget::Command(_) => None,
+            })
+            .collect();
         for app in found {
-            let removed = self
-                .split_tunnel
-                .removed_paths
-                .contains(&app.path.as_str().to_lowercase());
-            if !removed
-                && self
-                    .find_target(&SplitTarget::App(app.path.clone()))
-                    .is_none()
-            {
+            let path = app.path.as_str().to_lowercase();
+            if !self.split_tunnel.removed_paths.contains(&path) && known.insert(path) {
                 self.push_app(
                     app.name.clone(),
                     SplitTarget::App(app.path.clone()),

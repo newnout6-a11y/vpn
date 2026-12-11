@@ -660,11 +660,14 @@ impl RulesDoc {   // mutate inside Store::update(|d| ..); AppResult errors carry
     pub fn remove_app(&mut self, id: Uuid) -> bool;   pub fn set_app_rule(&mut self, id: Uuid, rule: AppRule) -> bool;
     pub fn merge_discovered(&mut self, found: &[apps::InstalledApp]) -> usize;
     pub fn resolve_split(&self, probe: impl Fn(&AppPath) -> Probe) -> ResolvedSplit;
-    // legacy electron-store sections (already decrypted); messages = what was dropped
+    // Legacy electron-store sections (already decrypted); counts include partial field loss.
+    // Previously disabled split rules become inactive individually; keep the source on warnings.
     pub fn from_legacy(domain: Option<&Value>, dns: Option<&Value>, split: Option<&Value>) -> (RulesDoc, Vec<Msg>);
 }
 
-// routing::hits — per-rule hit counters from Clash /connections polls
+// routing::hits — per-rule hit counters from Clash /connections polls.
+// Empty IDs, missing decisions, final routes and duplicate IDs cannot earn extra hits.
+// Supply successful snapshots, including empty ones, not errors represented as empty polls.
 pub struct ConnSample<'a> { pub id: &'a str, pub host: &'a str, pub rule: &'a str, pub chains: &'a [String] }
 pub fn attribute(rules: &[DomainRule], conn: &ConnSample) -> Option<Uuid>;
 #[derive(Default)] pub struct HitTracker;

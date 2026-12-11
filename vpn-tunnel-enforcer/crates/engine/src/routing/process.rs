@@ -4,6 +4,7 @@
 //! Names and paths are both emitted as `process_path_regex`, never `process_name`: sing-box
 //! 1.14 matches `process_name` case-sensitively against the on-disk spelling, so `Telegram.exe`
 //! added as `telegram.exe` silently never matched in the old app.
+use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::path::Path;
@@ -389,8 +390,9 @@ pub fn resolve_split(apps: &[SplitApp], probe: impl Fn(&AppPath) -> Probe) -> Re
     let mut out = ResolvedSplit::default();
     for rule in [AppRule::Direct, AppRule::Vpn] {
         let mut regexes: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
         let mut push = |r: String| {
-            if !regexes.iter().any(|x| x.eq_ignore_ascii_case(&r)) {
+            if seen.insert(r.to_ascii_lowercase()) {
                 regexes.push(r);
             }
         };

@@ -342,6 +342,7 @@ fn legacy_import() {
             ("engine.routing.legacy.domainDropped", "4"),
             ("engine.routing.legacy.dnsDropped", "2"),
             ("engine.routing.legacy.splitDropped", "1"),
+            ("engine.routing.legacy.partial", "3"),
         ]
     );
     let (empty, none) = RulesDoc::from_legacy(None, None, None);
@@ -355,4 +356,99 @@ fn legacy_import() {
             .as_deref(),
         Some("builtin-adguard")
     );
+}
+
+/// Electron's splitTunnelEnabled switch suppressed both Direct and VPN rules.
+/// Never activate disabled entries just because the Rust format has no such switch.
+#[test]
+fn legacy_disabled_split_stays_inactive() {
+    let split = json!({
+        "splitTunnelEnabled": false,
+        "splitTunnelApps": [
+            {"kind":"app", "name":"Test", "path":"C:/Apps/Test.exe", "rule":"direct"},
+            {"kind":"process", "path":"tool", "rule":"vpn"},
+            {"kind":"process", "path":"idle", "rule":"none"}
+        ]
+    });
+    let (doc, notices) = RulesDoc::from_legacy(None, None, Some(&split));
+    assert_eq!(doc.split_tunnel.apps.len(), 3);
+    assert_eq!(
+        doc.resolve_split(|_| panic!("disabled app must not be probed")),
+        ResolvedSplit::default()
+    );
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].key, "engine.routing.legacy.disabledSplit");
+    assert_eq!(notices[0].args[0].1.as_str(), "2");
+
+    let mut enabled = split;
+    enabled
+        .as_object_mut()
+        .unwrap()
+        .remove("splitTunnelEnabled");
+    let (doc, notices) = RulesDoc::from_legacy(None, None, Some(&enabled));
+    assert!(notices.is_empty());
+    assert_eq!(doc.split_tunnel.apps[0].rule, AppRule::Direct);
+    assert_eq!(doc.split_tunnel.apps[1].rule, AppRule::Vpn);
+}
+
+#[test]
+fn legacy_partial_settings_are_counted_without_losing_valid_rows() {
+    let bad_domain = json!({"domainRules":{"unexpected":"shape"}});
+    let dns = json!({"activeProfileId":"gone", "customProfiles":[
+        {"id":"p","name":"Local","primary":"10.0.0.1","secondary":"not valid"}
+    ]});
+    let split = json!({
+        "splitTunnelApps":[{"kind":"process", "path":"utility", "rule":"unknown"}],
+        "splitTunnelRemovedPaths":["C:/Games/X.exe", 3]
+    });
+    let (doc, notices) = RulesDoc::from_legacy(Some(&bad_domain), Some(&dns), Some(&split));
+    assert_eq!(doc.dns.custom.len(), 1);
+    assert_eq!(doc.dns.active_id, None);
+    assert_eq!(doc.split_tunnel.apps[0].rule, AppRule::None);
+    assert!(doc.split_tunnel.removed_paths.contains(r"c:\games\x.exe"));
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].key, "engine.routing.legacy.partial");
+    assert_eq!(notices[0].args[0].1.as_str(), "5");
+    let optional = json!({"activeProfileId":null,"customProfiles":[{
+        "id":"p","name":"Local","primary":"10.0.0.1","secondary":""
+    }]});
+    assert!(
+        RulesDoc::from_legacy(None, Some(&optional), None)
+            .1
+            .is_empty()
+    );
+}
+
+#[test]
+fn hit_count_saturates_instead_of_wrapping_or_panicking() {
+    let mut doc = RulesDoc::default();
+    let id = Uuid::new_v4();
+    doc.rule_hits.insert(id, u64::MAX - 2);
+    doc.add_hits(&BTreeMap::from([(id, 3)]));
+    assert_eq!(doc.hit_count(id), u64::MAX);
+}
+
+#[test]
+fn path_merge_keeps_first_match_and_removed_tombstones() {
+    let mut doc = RulesDoc::default();
+    doc.add_command(ProcessName::parse("tool").unwrap());
+    let original = doc.add_app(path(r"C:\Apps\Known.exe"), "Known");
+    let removed = doc.add_app(path(r"C:\Apps\Gone.exe"), "Gone");
+    assert!(doc.remove_app(removed));
+    let found = [
+        ("Old", r"c:\apps\known.EXE"),
+        ("Gone", r"C:\APPS\Gone.exe"),
+        ("First", r"C:\Игры\Tool.exe"),
+        ("Second", r"c:\игры\tool.EXE"),
+        ("Other", r"D:\Other\Tool.exe"),
+    ]
+    .map(|(name, raw)| InstalledApp {
+        name: name.into(),
+        path: path(raw),
+    });
+    assert_eq!(doc.merge_discovered(&found), 2);
+    assert_eq!(doc.merge_discovered(&found), 0);
+    assert_eq!(doc.split_tunnel.apps[1].id, original);
+    assert_eq!(doc.split_tunnel.apps[2].name, "First");
+    assert_eq!(doc.split_tunnel.apps[3].name, "Other");
 }

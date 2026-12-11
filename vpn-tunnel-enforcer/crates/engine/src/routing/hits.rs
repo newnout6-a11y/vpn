@@ -27,7 +27,8 @@ pub struct ConnSample<'a> {
 /// The rule a connection is counted for: the first user rule matching its host, when the
 /// engine's decision agrees with that rule's action.
 pub fn attribute(rules: &[DomainRule], conn: &ConnSample) -> Option<Uuid> {
-    if conn.rule == "final" {
+    let decision = conn.rule.trim();
+    if conn.id.trim().is_empty() || decision.is_empty() || decision.eq_ignore_ascii_case("final") {
         return None;
     }
     let rule = first_match(rules, conn.host)?;
@@ -36,7 +37,12 @@ pub fn attribute(rules: &[DomainRule], conn: &ConnSample) -> Option<Uuid> {
         DomainAction::Direct => outbound == Some(DIRECT_OUT),
         DomainAction::Vpn => outbound == Some(PROXY_OUT),
         // A rejected connection is probably never listed; if it is, it has no outbound.
-        DomainAction::Block => conn.rule.contains("reject"),
+        DomainAction::Block => {
+            let action = decision
+                .rsplit_once("=>")
+                .map_or(decision, |(_, action)| action.trim());
+            outbound.is_none() && (action == "reject" || action.starts_with("reject("))
+        }
     };
     agrees.then_some(rule.id)
 }
@@ -59,12 +65,20 @@ impl HitTracker {
     ) {
         let mut live = HashSet::new();
         for conn in poll {
-            live.insert(conn.id.to_owned());
-            if self.seen.contains(conn.id) || rules.is_empty() {
+            let known = self.seen.contains(conn.id);
+            // An incomplete snapshot may fill in the host or rule on a later
+            // tick. Don't claim a new ID from it, or forget an existing one.
+            if conn.id.trim().is_empty()
+                || (!known && (conn.rule.trim().is_empty() || conn.host.trim().is_empty()))
+                || !live.insert(conn.id.to_owned())
+                || known
+                || rules.is_empty()
+            {
                 continue;
             }
             if let Some(id) = attribute(rules, &conn) {
-                *self.pending.entry(id).or_default() += 1;
+                let count = self.pending.entry(id).or_default();
+                *count = count.saturating_add(1);
             }
         }
         self.seen = live;
@@ -155,5 +169,50 @@ mod tests {
             attribute(std::slice::from_ref(&blocked), &rej),
             Some(blocked.id)
         );
+    }
+
+    #[test]
+    fn missing_rule_is_not_a_decision_or_a_new_id() {
+        let rule = rule("example.com", DomainAction::Vpn);
+        let rules = std::slice::from_ref(&rule);
+        let chain = [PROXY_OUT.to_owned()];
+        let good = conn("id", "example.com", &chain);
+        let unknown = ConnSample { rule: " ", ..good };
+        let mut tracker = HitTracker::default();
+        for item in [unknown, good, unknown, good] {
+            tracker.observe(rules, [item]);
+        }
+        assert_eq!(tracker.take(), BTreeMap::from([(rule.id, 1)]));
+        assert_eq!(attribute(rules, &unknown), None);
+        let blocked = [DomainRule::new(
+            DomainPattern::parse("example.com").unwrap(),
+            DomainAction::Block,
+        )];
+        let routed = ConnSample {
+            rule: "domain=reject.example.com => route(proxy-out)",
+            ..good
+        };
+        assert_eq!(attribute(&blocked, &routed), None);
+    }
+
+    #[test]
+    fn one_hit_per_nonempty_id_even_with_duplicates_in_one_poll() {
+        let rule = DomainRule::new(
+            DomainPattern::parse("example.com").unwrap(),
+            DomainAction::Vpn,
+        );
+        let mut tracker = HitTracker::default();
+        let chain = [PROXY_OUT.to_owned()];
+        let sample = |id| ConnSample {
+            id,
+            host: "cdn.example.com",
+            rule: "domain",
+            chains: &chain,
+        };
+        let rules = std::slice::from_ref(&rule);
+        tracker.observe(rules, [sample("a"), sample("a"), sample(""), sample("b")]);
+        assert_eq!(tracker.take(), BTreeMap::from([(rule.id, 2)]));
+        tracker.observe(rules, [sample("b"), sample("b")]);
+        assert!(tracker.take().is_empty());
     }
 }

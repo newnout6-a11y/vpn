@@ -64,6 +64,8 @@
         }
       },
       "legacy": {
+        "partial": "Routing settings not fully imported: {{count}}. Check the original settings.",
+        "disabledSplit": "Split tunneling was off. App rules kept inactive: {{count}}.",
         "domainDropped_one": "{{count}} domain rule was not imported (invalid or duplicate).",
         "domainDropped_few": "{{count}} domain rules were not imported (invalid or duplicates).",
         "domainDropped_many": "{{count}} domain rules were not imported (invalid or duplicates).",
