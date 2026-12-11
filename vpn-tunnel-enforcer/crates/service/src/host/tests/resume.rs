@@ -181,3 +181,58 @@ async fn forget_me_takes_the_users_recent_names() {
     h.host.forget(&leaving).await.expect("forgotten");
     assert!(!vpnte_core::resolve::remembers(name));
 }
+
+/// A receipt can mean "previous upstream preserved". A failed attempt must not become
+/// the next crash resume, even when it did return a receipt.
+#[tokio::test]
+async fn only_a_committed_switch_updates_takeover_and_resume() {
+    use vpnte_tunnel::api::SwitchOutcome;
+
+    let h = harness();
+    let mut c = connect(&h).await;
+    c.hello("2.0.0").await.expect("hello");
+    let original = start_of(local_start(KillSwitchLevel::Off));
+    c.call(Request::Start(Box::new(original.clone())))
+        .await
+        .expect("start");
+    let mut candidate = original.clone();
+    candidate.upstream = Upstream::LocalProxy {
+        addr: "127.0.0.1:10809".parse().expect("local"),
+        kind: ProxyKind::Socks5,
+    };
+    for receipt in [
+        None,
+        Some(SwitchReceipt {
+            previous_preserved: true,
+            ..SwitchReceipt::default()
+        }),
+        Some(SwitchReceipt {
+            outcome: SwitchOutcome::Cancelled,
+            ownership_lost: true,
+            ..SwitchReceipt::default()
+        }),
+        Some(SwitchReceipt {
+            outcome: SwitchOutcome::Success,
+            committed: true,
+            ..SwitchReceipt::default()
+        }),
+    ] {
+        let expected = if receipt.as_ref().is_some_and(|r| r.committed) {
+            &candidate
+        } else {
+            &original
+        };
+        *h.runtime.switched.lock() = receipt;
+        c.call(Request::Switch(Box::new(candidate.clone())))
+            .await
+            .expect("switch");
+        assert_eq!(&kept(&h).expect("resume").start, expected);
+        let Reply::Status(reply) = c.call(Request::Status).await.expect("status") else {
+            panic!("expected status");
+        };
+        assert_eq!(
+            reply.kept.expect("takeover").local_proxy,
+            crate::host::resume::upstream_of(expected).1,
+        );
+    }
+}

@@ -39,6 +39,7 @@ struct FakeRuntime {
     events: broadcast::Sender<TunnelEvent>,
     stops: Mutex<Vec<StopOptions>>,
     stop_unconfirmed: AtomicBool,
+    switched: Mutex<Option<SwitchReceipt>>,
     last_exit: Mutex<Option<ExitInfo>>,
     starts: Mutex<Vec<StartRequest>>,
 }
@@ -50,6 +51,7 @@ impl FakeRuntime {
             events: broadcast::channel(64).0,
             stops: Mutex::new(Vec::new()),
             stop_unconfirmed: AtomicBool::new(false),
+            switched: Mutex::new(None),
             last_exit: Mutex::new(None),
             starts: Mutex::new(Vec::new()),
         })
@@ -149,7 +151,7 @@ impl Runtime for FakeRuntime {
         _: CancellationToken,
         _: OwnerCheck,
     ) -> Option<SwitchReceipt> {
-        None
+        self.switched.lock().take()
     }
 
     fn status(&self) -> watch::Receiver<TunStatus> {

@@ -150,7 +150,7 @@ impl Host {
             )),
             Request::Start(start) => {
                 let (req, _offer) = self.prepare(client, &start).await?;
-                self.owns_session(client, &start);
+                *self.session_user.lock() = Some(client.user.clone());
                 let receipt = runtime.start(req, cancel.clone()).await;
                 let receipt = receipt.map_err(tunnel_failed)?;
                 self.remember(client, &start);
@@ -158,7 +158,7 @@ impl Host {
             }
             Request::Restart(start) => {
                 let (req, _offer) = self.prepare(client, &start).await?;
-                self.owns_session(client, &start);
+                *self.session_user.lock() = Some(client.user.clone());
                 let reason = "restart requested by the app".to_owned();
                 let opts = RestartOptions {
                     cancel: cancel.child_token(),
@@ -192,11 +192,15 @@ impl Host {
             }
             Request::Switch(start) => {
                 let (req, _offer) = self.prepare(client, &start).await?;
-                self.owns_session(client, &start);
                 let owner = cancel.clone();
                 let is_owner = Arc::new(move || !owner.is_cancelled());
                 let receipt = runtime.switch_upstream(req, cancel.clone(), is_owner).await;
-                if receipt.is_some() {
+                // Some also covers cancelled and rolled-back switches. Only publication
+                // of a new active upstream changes the takeover key and crash resume.
+                if receipt
+                    .as_ref()
+                    .is_some_and(|r| r.committed && !r.ownership_lost)
+                {
                     self.remember(client, &start);
                 }
                 Ok(Reply::Switched(
@@ -373,12 +377,6 @@ impl Host {
             server_id,
             local_proxy,
         })
-    }
-
-    /// `client` now owns what the runtime reports about its session, started for `start`.
-    fn owns_session(&self, client: &ClientInfo, start: &TunnelStart) {
-        *self.session_user.lock() = Some(client.user.clone());
-        *self.upstream.lock() = Some(super::resume::upstream_of(start));
     }
 }
 

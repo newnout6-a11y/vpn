@@ -238,7 +238,15 @@ replaces the routing inputs. The capture is always `Tun`. State changes (kill-sw
 routing inputs, cleanup) run one at a time in arrival order, each to its end even when its
 request is dropped. A `Stop` cancels every start-like request sent before it, also one still
 applying its settings. The controller has at most 32 requests in flight; its further frames are
-not read until one finishes. Events of an operation are sent before its reply; a changed status
+not read until one finishes. Only a committed switch that retained ownership changes the
+takeover key and resume file. A refused start or a rolled-back switch cannot relabel a live run.
+Controller admission waits for another owner's engines to be proven stopped: otherwise it
+returns the existing Busy response and leaves the slot free for retry. ForgetMe similarly
+preserves the service and its protection on an unproven last-user exit. Requested and pushed
+statuses expose session endpoints, profile name, local upstream, exit diagnostics, addresses,
+steps and tests only to the session owner. A previous owner's exit and a test older than the
+current session are not reused. No new fields, verbs or protocol version.
+Events of an operation are sent before its reply; a changed status
 is sent before the tunnel event that goes with it; a lagged stream resends the status.
 
 ## The app's side (phase 2 builds on this)

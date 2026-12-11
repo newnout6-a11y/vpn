@@ -32,6 +32,9 @@ impl Host {
 
     /// `client` started `start`: kept for a resume.
     pub(super) fn remember(&self, client: &ClientInfo, start: &TunnelStart) {
+        // Publish the live takeover key only once the runtime committed this upstream.
+        *self.session_user.lock() = Some(client.user.clone());
+        *self.upstream.lock() = Some(upstream_of(start));
         if let Some(path) = self.memory.get() {
             let mut start = start.clone();
             if let Upstream::Server(server) = &mut start.upstream {
