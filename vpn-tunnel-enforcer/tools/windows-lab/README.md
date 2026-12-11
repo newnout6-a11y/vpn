@@ -116,3 +116,66 @@ pwsh -NoProfile -File tools/windows-lab/guest.ps1 -DisposableIsolatedGuest -Revi
 Проверить саму заглушку отдельно без установки (Rust, Linux или Windows):
 `rustc --edition 2024 --test tools/windows-lab/sink.rs -o sink-tests`, затем
 `./sink-tests --test-threads=1`. Только петля; это не подтверждает работу TUN.
+
+### Автоматическая проверка Windows PE в изолированной Linux ВМ
+
+`wine_guest.py` загружает **Linux**, а не Windows. Windows x64 тестовые программы
+исполняются внутри ВМ с помощью Wine 11, не на хосте. Это дополняет стенд
+`tools/lab`, который проверяет нативный Linux-движок. Эти два уровня не заменяют
+нативную проверку Windows выше.
+
+Для сборочной машины Debian x86-64: непривилегированный пользователь, Python
+3.11+, curl, dpkg-deb, ldd, стандартные библиотеки Debian (включая GnuTLS,
+FreeType, Fontconfig, zlib, libgcc, libnss_files), DejaVu Sans, MinGW-w64 и Rust
+с целью `x86_64-pc-windows-gnu`. ВМ получает 3072 МиБ ОЗУ, использует TCG, без
+KVM, дисков, общей папки, сети и буфера обмена с хостом. Загрузочные пакеты и
+исходники Cargo нужны только на этапе подготовки. Подготовка на проверенном
+исходном дереве, из `vpn-tunnel-enforcer`:
+
+```bash
+lab=tools/windows-lab
+cache="$HOME/.cache/vpnte-wine"
+python3 "$lab/wine_guest.py" "$cache" --fetch
+cargo fetch --locked --target x86_64-pc-windows-gnu
+```
+
+Первая команда проверяет SHA-256 пакетов Debian из `tools/lab/pins.json` и
+`wine-pins.json`, без установки в систему и без скачивания VPN-движков.
+Уже скачанные файлы проверяются заново при каждом прогоне. Это Wine из
+Debian forky, 64-битные модули без WoW64. При создании нового префикса Wine
+может сообщить о недоступном `syswow64/rundll32.exe`: 32-битных тестов тут нет.
+Для типового прогона без сети:
+
+```bash
+set -eo pipefail
+out=$(mktemp -d)
+git rev-parse HEAD | tee "$out/revision"
+rustc --edition 2024 --target x86_64-pc-windows-gnu --test "$lab/sink.rs" -o "$out/sink.exe"
+python3 "$lab/wine_guest.py" "$cache" --pe sink="$out/sink.exe" \
+  --build vpnte-update --build vpnte-probes --log "$out/network.log" | tee "$out/network.sha"
+python3 "$lab/wine_guest.py" "$cache" --build vpnte-app \
+  --log "$out/app.log" | tee "$out/app.sha"
+```
+
+* `--build` берёт конкретный тестовый бинарник из JSON-вывода
+  `cargo test --locked --offline --lib --no-run -j1`, не из списка старых
+  файлов в target. Можно передать и проверенный `--pe vpnte-app=/…/test.exe`.
+  Нужны **только собственные проверенные сборки**. Общий предел PE за один
+  запуск 380 МиБ. Гостевой тайм-аут одного PE 170 секунд, ВМ целиком 720 секунд.
+* Наборы перечислены по полным именам в `wine-cases.json`, без выборки по
+  подстроке и без игнорируемых тестов. Для приложения загрузчик WebView2 x64
+  извлекается из уже закэшированного `webview2-com-sys` по хешам архива и DLL.
+  Отрисовки или запуска WebView2 здесь нет. Используются синтетические данные,
+  временные каталоги и тестовые ключи реестра одноразового профиля.
+* Проверяются uid 1000, единственный интерфейс `lo` до и после, коды процессов,
+  точные списки запущенных и успешных тестов, отсутствие пропусков. Для
+  сетевых наборов дополнительно нужен рост счётчика принятых пакетов на петле.
+  Это подтверждает локальный обмен, а не доступность интернета или работу TUN.
+  Успех требует нулевого кода скрипта и `EXACTLY …`. Хеши PE и библиотек нужны
+  вместе с журналом. Сырые журналы не следует публиковать автоматически.
+* Самопроверка парсеров без сборки продукта:
+  `python3 tools/windows-lab/test_wine_guest.py` и
+  `pwsh -NoProfile -File tools/windows-lab/test-hosted.ps1`.
+
+Ни Wine, ни факт линковки PE не доказывают работу драйвера, системной службы,
+фильтров BFE, NTFS ACL, UAC, интерфейса или изоляции настоящих учётных записей.

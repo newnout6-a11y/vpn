@@ -1,0 +1,104 @@
+"""Receipt checks only. These tests do not invoke the VM or network."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from wine_guest import CASES, TARGET, collect_artifacts, prepare, selectors, verify
+
+OK = """LAB_NETWORK_BEFORE=lo
+LAB_UID=1000
+wine-11.0 (debian 11.0~repack-1)
+LAB_READY
+LAB_BEGIN=sink
+running 2 tests
+test tests::empty_readiness_is_not_a_witness ... ok
+test tests::loopback_confirmation_only_after_the_right_marker ... ok
+successes:
+
+successes:
+    tests::empty_readiness_is_not_a_witness
+    tests::loopback_confirmation_only_after_the_right_marker
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0s
+LAB_RX=sink/6
+LAB_DONE=sink/0
+LAB_NETWORK_AFTER=lo
+LAB_EXIT=0
+"""
+
+
+class TestReceipts(unittest.TestCase):
+    def test_cargo_output_requires_one_current_test_executable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            exe = root / TARGET / "debug" / "build" / "test.exe"
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b"fixture")
+            package = "vpnte-update"
+            obj = {"reason": "compiler-artifact", "profile": {"test": True},
+                   "target": {"kind": ["lib"], "name": "vpnte_update"},
+                   "executable": str(exe)}
+            finish = {"reason": "build-finished", "success": True}
+
+            def collect(*records):
+                text = "\n".join(map(json.dumps, records))
+                return collect_artifacts([package], text, root)
+
+            self.assertEqual(collect(obj, finish), {package: exe})
+            elsewhere = root / "other.exe"
+            elsewhere.write_bytes(b"stale")
+            for bad in [(obj,), (finish,), (obj, obj, finish),
+                        (obj, finish | {"success": False}),
+                        (obj | {"profile": {"test": False}}, finish),
+                        (obj | {"executable": str(elsewhere)}, finish)]:
+                with self.assertRaises(ValueError):
+                    collect(*bad)
+
+    def test_exact_cases(self):
+        self.assertEqual(verify(OK.replace("\n", "\r\n"), ["sink"]), 2)
+        for package in CASES:
+            self.assertTrue(selectors(package))
+
+    def test_direct_stdout_is_not_lost(self):
+        noisy = OK.replace(" ... ok", " ... ordinary output\nsecond line\nok")
+        self.assertEqual(verify(noisy, ["sink"]), 2)
+        for bad in (noisy.replace("line\nok","line\nFAILED"),
+                    noisy.replace("    tests::empty", "    tests::wrong"),
+                    noisy.replace("successes:", "missing:"),
+                    noisy.replace("running 2", "running 0 tests\nrunning 2")):
+            with self.assertRaises(ValueError):
+                verify(bad, ["sink"])
+
+    def test_refuse_ambiguous_receipts(self):
+        for before, after in (
+            ("=lo", "=eth0 lo"), ("LAB_UID=1000", "LAB_UID=0"), ("wine-11", "wine-10"),
+            ("2 passed", "0 passed"), ("0 ignored", "1 ignored"), ("0 failed", "1 failed"),
+            ("=sink/0", "=sink/1"), ("LAB_RX=sink/6", "LAB_RX=sink/0"),
+            ("LAB_EXIT=0", "LAB_EXIT=1"), ("tests::empty", "another::empty"),
+            (" ... ok", " ... FAILED"), ("LAB_READY", "LAB_READY\nLAB_READY"),
+            ("running 2", "skipped: unavailable\nrunning 2"), ("running 2", "running 0"),
+            ("LAB_RX", "unimplemented function\nLAB_RX"),
+        ):
+            with self.subTest(before=before, after=after), self.assertRaises(ValueError):
+                verify(OK.replace(before, after), ["sink"])
+        for bad in ("", OK + OK, OK.split("LAB_DONE")[0]):
+            with self.assertRaises(ValueError):
+                verify(bad, ["sink"])
+
+    def test_no_freeform_guest_arguments(self):
+        for bad in ([], ["one::x", "one::x"], ["--ignored"], ["one::x;echo"], ["x::ok\n"]):
+            with patch.dict(CASES, sink=bad), self.assertRaises(ValueError):
+                selectors("sink")
+        with self.assertRaises(ValueError):
+            selectors("unknown")
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "not-a-pe.exe"
+            binary.write_bytes(b"not-a-PE")
+            with self.assertRaises(ValueError):
+                prepare(None, {"sink": binary})
+
+
+if __name__ == "__main__":
+    unittest.main()
