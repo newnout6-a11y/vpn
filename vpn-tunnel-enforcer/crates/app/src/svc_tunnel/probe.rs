@@ -84,14 +84,17 @@ pub(super) async fn ping(
     let mut targets = Vec::with_capacity(ids.len());
     for id in ids {
         match servers.get(&id).map(|row| row.profile()) {
-            Some(Ok(profile)) => targets.push((id, PingTarget::of(&profile))),
+            Some(Ok(profile)) => targets.push(((id, profile.identity()), PingTarget::of(&profile))),
             _ => results.push((id, None)),
         }
     }
     let mut answers = std::pin::pin!(ping_all(targets, net, cancel.clone()));
-    while let Some((id, sample)) = answers.next().await {
-        servers.record_ping(&id, sample.as_ref().map(|s| s.ms));
-        results.push((id, sample));
+    while let Some(((id, identity), sample)) = answers.next().await {
+        if cancel.is_cancelled() {
+            return Err(AppError::cancelled());
+        }
+        let current = servers.record_ping_if_current(&id, identity, sample.as_ref().map(|s| s.ms));
+        results.push((id, if current { sample } else { None }));
     }
     if cancel.is_cancelled() {
         return Err(AppError::cancelled());

@@ -180,7 +180,7 @@ every other one (all of a failed call's, all of a connect's or switch's) into a 
   lifecycle stop, within the same budget.
 - Hard without TUN capture: `connect` fails with `Permission` and a message that offers Soft;
   never falls back to Soft silently.
-- `ping` records every result with `backend.servers.record_ping` (memory only).
+- `ping` records only current, uncancelled results with `backend.servers.record_ping_if_current` (memory only).
 - WP-12 lab build only (feature `lab`, package w7-mihomo; a production build has none of it):
   `svc_tunnel::lab::with_lab_engine` reads the lab record `<data>\lab\at-12.json` once
   (`vpnte_engine::lab::activate`, logged; the gate decides every engine choice from then on) and
