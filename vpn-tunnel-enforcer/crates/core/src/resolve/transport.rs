@@ -1,6 +1,6 @@
 //! The real transport of the chain: DoH through reqwest (rustls; HTTP/2 when the server offers
 //! it, which Quad9 requires) and DNS over TCP with the RFC 1035 §4.2.2 length prefix. Both go
-//! direct, never through the system proxy (contract §3.9).
+//! direct by default or through the requested loopback; never use the system proxy (§3.9).
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -9,11 +9,10 @@ use anyhow::Context as _;
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use vpnte_base::http;
-use vpnte_base::types::Loopback;
+use vpnte_base::types::{Loopback, ProxyKind};
 
 use super::chain::{Transport, UPSTREAM_LIMIT, Upstream};
-use crate::net::HostPort;
+use crate::net::{HostPort, Route, builder_for};
 use crate::socks5;
 
 const MESSAGE: &str = "application/dns-message";
@@ -26,7 +25,7 @@ const POOL_IDLE: Duration = Duration::from_secs(30);
 
 /// DoH and TCP/53 over the network.
 pub(super) struct Net {
-    /// `None` only when the TLS client cannot be built: TCP/53 is then all that is left.
+    /// `None` if the requested route or TLS client cannot be built. Never try direct instead.
     client: Option<reqwest::Client>,
     /// Through this loopback SOCKS5 inbound instead of direct (the network-mode check while our
     /// TUN runs: the app's own sockets would otherwise enter the tunnel).
@@ -44,18 +43,9 @@ impl Net {
     }
 
     fn build(via: Option<Loopback>) -> Net {
-        let mut builder = http::client_builder(UPSTREAM_LIMIT)
-            .connect_timeout(CONNECT_LIMIT)
-            .pool_idle_timeout(POOL_IDLE);
-        if let Some(proxy) = &via {
-            match socks_proxy(proxy) {
-                Ok(p) => builder = builder.proxy(p),
-                Err(err) => tracing::warn!(error = %err, "DoH proxy route not usable"),
-            }
-        }
-        let client = builder.build();
+        let client = doh_client(via.as_ref());
         if let Err(err) = &client {
-            tracing::warn!(error = %err, "DoH client could not be built; only DNS over TCP is left");
+            tracing::warn!(error = %err, "DoH client unavailable; only DNS over TCP is left");
         }
         Net {
             client: client.ok(),
@@ -64,15 +54,22 @@ impl Net {
     }
 }
 
-/// `socks5h://user:pass@127.0.0.1:port` (credentials percent-encoded by `Url`).
-fn socks_proxy(proxy: &Loopback) -> anyhow::Result<reqwest::Proxy> {
-    let mut url = url::Url::parse(&format!("socks5h://127.0.0.1:{}", proxy.port))?;
-    if let Some(creds) = &proxy.creds {
-        url.set_username(&creds.user)
-            .and_then(|()| url.set_password(Some(&creds.pass)))
-            .map_err(|()| anyhow::anyhow!("credentials do not fit a proxy URL"))?;
-    }
-    Ok(reqwest::Proxy::all(url.as_str())?)
+/// Use the same userinfo encoding as other requests through this inbound.
+/// A rejected loopback address is never permission to send the request direct.
+fn doh_client(via: Option<&Loopback>) -> anyhow::Result<reqwest::Client> {
+    let route = match via {
+        None => Route::Direct,
+        Some(proxy) => Route::proxy(
+            ProxyKind::Socks5,
+            &HostPort::new("127.0.0.1", proxy.port)?,
+            proxy.creds.as_ref(),
+        ),
+    };
+    Ok(builder_for(&route, UPSTREAM_LIMIT)?
+        .connect_timeout(CONNECT_LIMIT)
+        .pool_idle_timeout(POOL_IDLE)
+        .build()
+        .map_err(reqwest::Error::without_url)?)
 }
 
 impl Transport for Net {

@@ -44,6 +44,13 @@ struct Entry {
     verified: bool,
 }
 
+/// Each source has different precedence under the cache's writer lock.
+enum Source {
+    Chain,
+    OperatingSystem,
+    Seed(UnixMs),
+}
+
 /// The last good addresses per server name. Process memory first; `resolve::memory` writes the
 /// chain-verified ones to a sealed document and seeds them back at the next start, so a cold
 /// start in a DNS-blocked network still has something to dial. Nothing older than
@@ -57,21 +64,39 @@ pub(super) struct LastKnown {
 impl LastKnown {
     /// The chain's answer for `name`: replaces whatever was known.
     pub(super) fn remember(&self, name: &str, addrs: &[IpAddr]) {
-        self.insert(name, addrs.to_vec(), now_ms(), true);
+        self.insert(name, addrs.to_vec(), Source::Chain);
     }
 
     /// An OS-resolver answer taken while the chain failed: kept for this run only, and never
     /// over a chain-verified address (a forged answer must not replace a good one).
     pub(super) fn remember_unverified(&self, name: &str, addrs: &[IpAddr]) {
-        if self.names.lock().get(name).is_some_and(|e| e.verified) {
-            return;
-        }
-        self.insert(name, addrs.to_vec(), now_ms(), false);
+        self.insert(name, addrs.to_vec(), Source::OperatingSystem);
     }
 
-    fn insert(&self, name: &str, addrs: Vec<IpAddr>, at: UnixMs, verified: bool) {
-        let order = self.stamp.fetch_add(1, Ordering::Relaxed);
+    fn insert(&self, name: &str, addrs: Vec<IpAddr>, source: Source) {
         let mut names = self.names.lock();
+        // Keep the precedence decision atomic with insertion. A chain answer can
+        // arrive while a seed or OS resolver is waiting to publish its own answer.
+        let now = now_ms();
+        let (at, verified) = match source {
+            Source::Chain => (now, true),
+            Source::OperatingSystem => {
+                if names
+                    .get(name)
+                    .is_some_and(|e| e.verified && fresh(e.at, now))
+                {
+                    return;
+                }
+                (now, false)
+            }
+            Source::Seed(at) => {
+                if names.contains_key(name) {
+                    return;
+                }
+                (at, true)
+            }
+        };
+        let order = self.stamp.fetch_add(1, Ordering::Relaxed);
         if names.len() >= CAPACITY && !names.contains_key(name) {
             let oldest = names
                 .iter()
@@ -118,8 +143,8 @@ impl LastKnown {
     /// Takes stored entries in (oldest first); a name already learned in this run is kept.
     pub(super) fn seed(&self, entries: Vec<(String, Vec<IpAddr>, UnixMs)>) {
         for (name, addrs, at) in entries {
-            if !self.names.lock().contains_key(&name) && !addrs.is_empty() {
-                self.insert(&name, addrs, at, true);
+            if !addrs.is_empty() {
+                self.insert(&name, addrs, Source::Seed(at));
             }
         }
     }
@@ -128,7 +153,7 @@ impl LastKnown {
 /// `at` is within [`MEMORY_TTL`] of `now`.
 pub(super) fn fresh(at: UnixMs, now: UnixMs) -> bool {
     let ttl = UnixMs::try_from(MEMORY_TTL.as_millis()).unwrap_or(UnixMs::MAX);
-    now.saturating_sub(at) <= ttl
+    at <= now && now.saturating_sub(at) <= ttl
 }
 
 /// `resolve_server` with its parts passed in. `name` is a parsed host name; `system` is the

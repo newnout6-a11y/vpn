@@ -230,3 +230,35 @@ fn recall_applies_the_week() {
     assert!(fresh(now_ms() - 7 * day + 1000, now_ms()));
     assert!(!fresh(now_ms() - 7 * day - 1000, now_ms()));
 }
+
+/// A verified answer that has aged out no longer protects a valid address.
+/// A later OS answer can bridge an outage in this process only.
+#[tokio::test]
+async fn expired_verified_memory_does_not_shadow_an_os_answer() {
+    let cache = LastKnown::default();
+    let name = "turnover.example";
+    let stale = now_ms() - 8 * 24 * 60 * 60 * 1000;
+    cache.seed(vec![(name.into(), addrs_of(&["203.0.113.1"]), stale)]);
+    let dead = chain(Act::Fail);
+    let addrs = addrs_of(&["198.51.100.9"]);
+    let found = server(name, &any, &dead, &cache, || os(Ok(addrs.clone())))
+        .await
+        .unwrap();
+    assert!(!found.last_known);
+    let retry = server(name, &any, &dead, &cache, || os(Err(ResolveError::Failed)))
+        .await
+        .unwrap();
+    assert!(retry.last_known);
+    assert_eq!(retry.addrs, addrs);
+    assert!(cache.entries().is_empty(), "OS answers are never persisted");
+}
+
+#[test]
+fn resolver_stamps_do_not_survive_future_or_overflow() {
+    assert!(!fresh(101, 100));
+    assert!(!fresh(UnixMs::MIN, UnixMs::MAX));
+    let now = now_ms();
+    let ttl = UnixMs::try_from(MEMORY_TTL.as_millis()).unwrap();
+    assert!(fresh(now - ttl, now));
+    assert!(!fresh(now - ttl - 1, now));
+}

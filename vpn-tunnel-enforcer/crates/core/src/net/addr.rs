@@ -176,7 +176,20 @@ fn parse_unbracketed(s: &str) -> Result<Host, AddrError> {
 
 /// RFC 1123 host name; `_` is accepted too because Go's resolver (used by both engines) does.
 fn parse_name(s: &str) -> Result<String, AddrError> {
-    let name = s.strip_suffix('.').unwrap_or(s);
+    // Importers accept IDNs. Canonicalize once here so a DNS query, a cache key and
+    // either proxy URL use the same ASCII labels. Raw host input is not a URL: do
+    // not let the URL parser percent-decode, strip controls, or reinterpret IPv4.
+    if s.bytes()
+        .any(|b| b.is_ascii() && !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+    {
+        return Err(AddrError::BadHost);
+    }
+    let Ok(url::Host::Domain(mut name)) = url::Host::parse(s) else {
+        return Err(AddrError::BadHost);
+    };
+    if name.ends_with('.') {
+        name.pop();
+    }
     let label_ok = |label: &str| {
         (1..=63).contains(&label.len())
             && !label.starts_with('-')
@@ -185,14 +198,11 @@ fn parse_name(s: &str) -> Result<String, AddrError> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     };
-    if name.is_empty() || name.len() > 253 || !name.split('.').all(label_ok) || ends_in_number(name)
+    if name.is_empty()
+        || name.len() > 253
+        || !name.split('.').all(label_ok)
+        || ends_in_number(&name)
     {
-        return Err(AddrError::BadHost);
-    }
-    let name = name.to_ascii_lowercase();
-    // A punycode label that does not decode (`xn--zz`) names nothing, and the URL parser refuses
-    // it: proxy and request URLs are built from these names and must always parse.
-    if url::Host::parse(&name).is_err() {
         return Err(AddrError::BadHost);
     }
     Ok(name)
@@ -347,6 +357,30 @@ mod tests {
             Host::parse("WWW.Example.com.").unwrap(),
             Host::Name("www.example.com".into())
         );
+    }
+
+    #[test]
+    fn unicode_names_and_their_ascii_forms_share_one_address() {
+        let expected = "xn--e1afmkfd.xn--p1ai";
+        let host = Host::parse("ПРИМЕР.рф.").unwrap();
+        assert_eq!(host.to_string(), expected);
+        assert_eq!(host, Host::parse(expected).unwrap());
+        assert_eq!(hp("пример.рф:443"), (expected.to_owned(), 443));
+        for invalid in [
+            "a%41.example",
+            "a%2eb.test",
+            "％４１.example",
+            "a\tb.example",
+            "127.１",
+            "host.１２３",
+            "о..рф",
+            "a.рф..",
+            "域 名.example",
+        ] {
+            assert!(Host::parse(invalid).is_err(), "{invalid:?}");
+        }
+        let long = format!("{}.рф", "я".repeat(63));
+        assert!(Host::parse(&long).is_err(), "wire label exceeds 63 bytes");
     }
 
     #[test]

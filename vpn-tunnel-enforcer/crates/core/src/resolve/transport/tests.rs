@@ -126,3 +126,52 @@ async fn tcp_frames_the_question_and_the_reply() {
     };
     assert!(tcp(closed, None, b"question").await.is_err());
 }
+
+#[test]
+fn invalid_loopback_never_builds_a_default_doh_client() {
+    let proxy = Loopback {
+        port: 0,
+        creds: None,
+    };
+    assert!(Net::via(&proxy).client.is_none());
+}
+
+#[tokio::test]
+async fn doh_loopback_keeps_literal_percent_in_credentials() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = Loopback {
+        port: listener.local_addr().unwrap().port(),
+        creds: Some(vpnte_base::types::Creds {
+            user: "fixture%40".into(),
+            pass: "literal:%41%".into(),
+        }),
+    };
+    let received = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut header = [0; 2];
+        stream.read_exact(&mut header).await.unwrap();
+        let mut methods = vec![0; usize::from(header[1])];
+        stream.read_exact(&mut methods).await.unwrap();
+        assert_eq!(header[0], 5);
+        assert!(methods.contains(&2));
+        stream.write_all(&[5, 2]).await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), 1);
+        let mut user = vec![0; usize::from(stream.read_u8().await.unwrap())];
+        stream.read_exact(&mut user).await.unwrap();
+        let mut pass = vec![0; usize::from(stream.read_u8().await.unwrap())];
+        stream.read_exact(&mut pass).await.unwrap();
+        // This stand-in terminates at the handshake; it never dials a destination.
+        stream.write_all(&[1, 1]).await.unwrap();
+        (user, pass)
+    });
+    let result = Net::via(&proxy)
+        .exchange(Upstream::Doh("http://127.0.0.1:1/dns-query"), b"fixture")
+        .await;
+    assert!(result.is_err());
+    let (u, p) = tokio::time::timeout(Duration::from_secs(3), received)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(u, b"fixture%40");
+    assert_eq!(p, b"literal:%41%");
+}
