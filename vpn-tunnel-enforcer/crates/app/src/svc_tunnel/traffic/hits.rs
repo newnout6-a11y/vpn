@@ -9,7 +9,7 @@ use uuid::Uuid;
 use vpnte_base::{AppError, AppResult};
 use vpnte_core::store::Store;
 use vpnte_engine::routing::RulesDoc;
-use vpnte_engine::routing::hits::{ConnSample, HitTracker, rule_set_digest};
+use vpnte_engine::routing::hits::{ConnSample, HitTracker, RuleIndex, rule_set_digest};
 use vpnte_forensics::connections::ClashSnapshot;
 use vpnte_forensics::domains::SnapshotHook;
 use vpnte_tunnel::api::{RuleSetProof, TunStatus};
@@ -51,7 +51,8 @@ impl RuleHits {
     ) -> Option<SnapshotHook> {
         let proof = run.proof?;
         let rules = self.store.read(|doc| {
-            (rule_set_digest(&doc.domain_rules) == Some(proof.0)).then(|| doc.domain_rules.clone())
+            (rule_set_digest(&doc.domain_rules) == Some(proof.0))
+                .then(|| RuleIndex::new(&doc.domain_rules))
         })?;
         let tracker = Mutex::new(HitTracker::default());
         let target = self.clone();
@@ -62,7 +63,7 @@ impl RuleHits {
                 return;
             }
             let mut tracker = tracker.lock();
-            tracker.observe(
+            tracker.observe_indexed(
                 &rules,
                 snapshot.connections.iter().map(|c| ConnSample {
                     id: &c.id,
