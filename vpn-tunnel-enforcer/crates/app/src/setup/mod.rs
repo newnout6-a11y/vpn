@@ -13,6 +13,7 @@ use std::process::ExitCode;
 
 use crate::args::Args;
 
+mod custody;
 pub mod gate;
 pub(crate) mod links;
 mod procs;
@@ -154,7 +155,7 @@ fn installer(setup: &crate::args::Setup) -> End {
 /// objects and the old version's firewall leftovers only when this process happens to be
 /// elevated, else they are listed as not checked. Refused (exit 1) when an
 /// elevated network cleanup fails (strict filters would keep the PC offline) or the system proxy
-/// stays the app's (it would point at a dead port): the app stays installed and its next start
+/// stays the app's (it would point at a dead port) or cannot be verified: the app stays installed and its next start
 /// retries from the journal. Other failures are warnings. User data stays.
 fn uninstall(dir: &std::path::Path) -> End {
     use system::{Outcome, Step, app_err};
@@ -165,14 +166,21 @@ fn uninstall(dir: &std::path::Path) -> End {
         );
     }
     let elevated = vpnte_winnet::elevation::is_elevated();
-    let network = system::network(&dir.join("resources"), elevated);
-    let mut lines: Vec<String> = network.iter().map(ToString::to_string).collect();
-    if let Some(step) = network
-        .iter()
-        .find(|s| matches!(s.outcome, Outcome::Failed(_)))
-    {
-        return End::Failed(lines, format!("Network protection cleanup failed: {step}."));
-    }
+    let dirs = match vpnte_core::paths::DataDirs::resolve() {
+        Ok(dirs) => dirs,
+        Err(err) => {
+            return End::failed(format!(
+                "Cannot locate the data folder ({}); check access and retry. Uninstall stopped.",
+                app_err(&err)
+            ));
+        }
+    };
+    // Do not touch network protection, RunOnce or registration if the current
+    // journal cannot be checked. Keep the data-folder lock until we return.
+    let tweaks = match system::tweaks(&dirs, elevated) {
+        Ok(tweaks) => tweaks,
+        Err(step) => return End::failed(format!("Uninstall stopped: {step}.")),
+    };
     let warn = |step: Step| {
         if step.is_done() {
             step.to_string()
@@ -180,23 +188,17 @@ fn uninstall(dir: &std::path::Path) -> End {
             format!("warning: {step}")
         }
     };
-    match vpnte_core::paths::DataDirs::resolve() {
-        Ok(dirs) => {
-            let tweaks = system::tweaks(&dirs, elevated);
-            if tweaks.proxy_stuck {
-                lines.push(tweaks.step.to_string());
-                return End::Failed(
-                    lines,
-                    "The system proxy could not be restored; uninstall stopped so that the app can retry at its next start.".to_owned(),
-                );
-            }
-            lines.push(warn(tweaks.step));
-        }
-        Err(err) => lines.push(format!(
-            "warning: {}: FAILED ({})",
-            system::AREA_TWEAKS,
-            app_err(&err)
-        )),
+    let mut lines = vec![warn(tweaks.step)];
+    if let Some(warning) = tweaks.warning {
+        lines.push(format!("warning: {warning}"));
+    }
+    let network = system::network(&dir.join("resources"), elevated);
+    lines.extend(network.iter().map(ToString::to_string));
+    if let Some(step) = network
+        .iter()
+        .find(|s| matches!(s.outcome, Outcome::Failed(_)))
+    {
+        return End::Failed(lines, format!("Network protection cleanup failed: {step}."));
     }
     // The exe goes: a logon restore value left behind would start a removed program.
     let logon = crate::restore::LogonValue::current();
@@ -261,14 +263,22 @@ fn cleanup() -> End {
     let elevated = vpnte_winnet::elevation::is_elevated();
     let mut steps = system::network(&dirs.resources, elevated);
     let tweaks = system::tweaks(&dirs, elevated);
-    let logon_goes = logon_value_goes(&tweaks.step);
-    steps.push(tweaks.step);
+    let warning = tweaks.as_ref().ok().and_then(|t| t.warning.as_deref());
+    let step = match &tweaks {
+        Ok(t) => t.step.clone(),
+        Err(step) => step.clone(),
+    };
+    let logon_goes = logon_value_goes(&step);
+    steps.push(step);
     if logon_goes {
         let logon = crate::restore::LogonValue::current();
         steps.push(system::logon_value(logon.as_ref()));
     }
     steps.push(system::autostart_value(&exe));
-    let lines = steps.iter().map(ToString::to_string).collect();
+    let mut lines: Vec<_> = steps.iter().map(ToString::to_string).collect();
+    if let Some(warning) = warning {
+        lines.push(format!("warning: {warning}"));
+    }
     match steps.iter().find(|s| !s.is_done() && s.outcome != Outcome::NeedsAdmin) {
         Some(step) => End::Failed(lines, format!("Cleanup incomplete: {step}.")),
         None if steps.iter().all(system::Step::is_done) => End::Done(lines),

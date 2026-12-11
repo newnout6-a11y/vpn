@@ -7,9 +7,9 @@ use std::fmt;
 use std::path::Path;
 
 use vpnte_automation::hardening::{self, WinSystem};
-use vpnte_automation::tweaks::journal::RegHive;
+use vpnte_automation::tweaks::journal::{CheckedJournal, RegHive};
 use vpnte_automation::tweaks::soft::SOFT_FEATURES;
-use vpnte_automation::tweaks::{Feature, Journal, RollbackReport, SoftSystem, Target};
+use vpnte_automation::tweaks::{Feature, RollbackReport, SoftSystem, Target};
 use vpnte_base::types::KillSwitchLevel;
 use vpnte_base::{AppError, ErrorKind};
 use vpnte_cleanup::legacy;
@@ -184,61 +184,114 @@ fn gone(removed: bool) -> &'static str {
     if removed { "removed" } else { "absent" }
 }
 
-/// This user's tweak rollback: the step, and whether the system proxy is still the app's.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Tweaks {
+/// Keep the data-folder lock until the helper finishes. A failed or uncertain
+/// proxy rollback is an error, never a successful report with a false flag.
+#[derive(Debug)]
+pub(super) struct Tweaks {
     pub step: Step,
-    /// The journalled system proxy could not be restored: it may still point at the engine's
-    /// dead port, which cuts every program that honours it off. The journal keeps the record, so
-    /// the app's next start retries it.
-    pub proxy_stuck: bool,
+    pub warning: Option<String>,
+    _lock: Option<vpnte_core::paths::DataLock>,
 }
 
-/// Rolls back the journalled tweaks of this user: the Soft session (system proxy, variables,
-/// Git / Gradle / Android Studio), browser policies and location privacy. A value someone changed
-/// since is kept; what fails stays journalled for the next attempt. Runs under the data-dir lock
-/// (a running app owns its journal); a missing data dir means nothing was ever applied.
-pub fn tweaks(dirs: &DataDirs, elevated: bool) -> Tweaks {
-    let only = |outcome| Tweaks {
-        step: Step::new(AREA_TWEAKS, outcome),
-        proxy_stuck: false,
-    };
-    if !dirs.root.is_dir() {
-        return only(Outcome::Done("nothing applied".into()));
-    }
-    let _lock = match dirs.lock() {
-        Ok(lock) => lock,
-        Err(err) if err.kind == ErrorKind::Conflict => {
-            return only(Outcome::Failed("the app is running".into()));
+fn failed(reason: impl Into<String>) -> Step {
+    Step::new(AREA_TWEAKS, Outcome::Failed(reason.into()))
+}
+
+fn journal_error(error: std::io::Error) -> Step {
+    let action = match error.kind() {
+        std::io::ErrorKind::InvalidData => {
+            "invalid, unsupported or larger than 8 MiB; recover the original journal or start the app to review it"
         }
-        Err(err) => return only(Outcome::Failed(app_err(&err))),
+        std::io::ErrorKind::TimedOut => {
+            "journal busy; let the running app or its restore helper finish"
+        }
+        _ => "check file access and the data folder",
     };
-    let journal = Journal::open(&dirs.root, hardening::admit);
-    let lost = journal.notice().map(|notice| notice.key);
-    let applied = SOFT_FEATURES
-        .iter()
-        .chain(&HARDENING)
-        .any(|f| journal.is_applied(*f));
+    failed(format!(
+        "cannot verify tweaks.json / tweaks.lock ({:?}): {action}, then retry",
+        error.kind()
+    ))
+}
+
+/// Apply the same checked reader as the logon helper. An empty or missing
+/// journal is not a license to act on an unverified historical proxy.
+pub(super) fn tweaks(dirs: &DataDirs, elevated: bool) -> Result<Tweaks, Step> {
+    use vpnte_automation::tweaks::{SystemProxy, WinInet};
+    checked_tweaks(dirs, elevated, || WinInet.read())
+}
+
+fn checked_tweaks(
+    dirs: &DataDirs,
+    elevated: bool,
+    read_proxy: impl FnOnce() -> std::io::Result<vpnte_winnet::sysproxy::ProxyConfig>,
+) -> Result<Tweaks, Step> {
+    use std::io::ErrorKind as IoError;
+    match std::fs::symlink_metadata(&dirs.root) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(failed(
+                "data folder is not a directory; check the path and retry",
+            ));
+        }
+        Err(e) if e.kind() == IoError::NotFound => {
+            return Ok(Tweaks {
+                step: Step::new(AREA_TWEAKS, Outcome::Done("nothing applied".into())),
+                warning: None,
+                _lock: None,
+            });
+        }
+        Err(e) => {
+            return Err(failed(format!(
+                "cannot inspect the data folder ({:?}); check access and retry",
+                e.kind()
+            )));
+        }
+    }
+    let guard = dirs.lock().map_err(|err| {
+        if err.kind == ErrorKind::Conflict {
+            failed("the data folder is in use; quit the app and retry")
+        } else {
+            failed(format!(
+                "cannot lock the data folder ({}); check access and retry",
+                app_err(&err)
+            ))
+        }
+    })?;
+    let journal = CheckedJournal::open(&dirs.root, hardening::admit).map_err(journal_error)?;
+    let has_proxy = journal
+        .as_ref()
+        .is_some_and(|j| j.holds(&[Feature::SoftProxy]));
+    let warning = super::custody::check(&dirs.root, has_proxy, read_proxy).map_err(failed)?;
     let mut report = RollbackReport::default();
-    if applied {
-        report = journal.rollback(&SoftSystem::current_user(), &SOFT_FEATURES);
-        report.merge(journal.rollback(&WinSystem::new(), &HARDENING));
+    if let Some(journal) = journal {
+        if journal.holds(&SOFT_FEATURES) {
+            report = journal
+                .rollback(&SoftSystem::current_user(), &SOFT_FEATURES)
+                .map_err(journal_error)?;
+        }
+        if report.failed.contains(&Target::SystemProxy) {
+            return Err(failed(
+                "system proxy not restored; start the app to retry before uninstall",
+            ));
+        }
+        if journal.holds(&HARDENING) {
+            report.merge(
+                journal
+                    .rollback(&WinSystem::new(), &HARDENING)
+                    .map_err(journal_error)?,
+            );
+        }
     }
-    Tweaks {
-        step: Step::new(AREA_TWEAKS, judge(&report, lost.as_deref(), elevated)),
-        proxy_stuck: report.failed.contains(&Target::SystemProxy),
-    }
+    Ok(Tweaks {
+        step: Step::new(AREA_TWEAKS, judge(&report, elevated)),
+        warning,
+        _lock: Some(guard),
+    })
 }
 
 /// The outcome of a rollback. Unelevated, machine-wide policy values (HKLM) cannot be written:
 /// when only those are left the step needs administrator rights.
-fn judge(report: &RollbackReport, lost: Option<&str>, elevated: bool) -> Outcome {
-    if let Some(key) = lost {
-        // The journal was unreadable: obligations recorded in it are unknown.
-        return Outcome::Failed(format!(
-            "journal unreadable [{key}]; check proxy settings by hand"
-        ));
-    }
+fn judge(report: &RollbackReport, elevated: bool) -> Outcome {
     if report.failed.is_empty() {
         return Outcome::Done(format!(
             "{} restored, {} kept as changed since",
@@ -314,7 +367,7 @@ mod tests {
     fn rollback_reports_are_judged_honestly() {
         let empty = RollbackReport::default();
         assert_eq!(
-            judge(&empty, None, false),
+            judge(&empty, false),
             Outcome::Done("0 restored, 0 kept as changed since".into())
         );
         let hkcu = RollbackReport {
@@ -323,25 +376,23 @@ mod tests {
             ..RollbackReport::default()
         };
         assert_eq!(
-            judge(&hkcu, None, true),
+            judge(&hkcu, true),
             Outcome::Failed("1 value(s) not restored".into())
         );
         let hklm = RollbackReport {
             failed: vec![reg(RegHive::Hklm)],
             ..RollbackReport::default()
         };
-        assert_eq!(judge(&hklm, None, false), Outcome::NeedsAdmin);
-        assert!(matches!(judge(&hklm, None, true), Outcome::Failed(_)));
+        assert_eq!(judge(&hklm, false), Outcome::NeedsAdmin);
+        assert!(matches!(judge(&hklm, true), Outcome::Failed(_)));
         let proxy = RollbackReport {
             failed: vec![Target::SystemProxy, reg(RegHive::Hklm)],
             ..RollbackReport::default()
         };
         assert_eq!(
-            judge(&proxy, None, false),
+            judge(&proxy, false),
             Outcome::Failed("system proxy not restored, 2 value(s) in all".into())
         );
-        let lost = judge(&empty, Some("automation.tweaks.journalCorrupt"), true);
-        assert!(matches!(lost, Outcome::Failed(text) if text.contains("journalCorrupt")));
     }
 
     /// Without a data folder nothing was ever applied; an empty one has an empty journal. Both
@@ -350,14 +401,59 @@ mod tests {
     fn tweaks_without_a_journal_change_nothing() {
         let base = std::env::temp_dir().join(format!("vpnte-setup-tweaks-{}", std::process::id()));
         let dirs = DataDirs::new(base.join("data"), base.join("legacy"), base.join("res"));
-        let none = tweaks(&dirs, false);
+        let none = tweaks(&dirs, false).unwrap();
         assert_eq!(none.step.outcome, Outcome::Done("nothing applied".into()));
-        assert!(!none.proxy_stuck);
+        assert!(none.warning.is_none());
         assert!(!dirs.root.exists(), "no data folder is created");
         std::fs::create_dir_all(&dirs.root).expect("temp data dir");
-        let empty = tweaks(&dirs, false);
-        assert!(empty.step.is_done() && !empty.proxy_stuck, "{}", empty.step);
+        let empty = tweaks(&dirs, false).unwrap();
+        assert!(
+            empty.step.is_done() && empty.warning.is_none(),
+            "{}",
+            empty.step
+        );
+        drop(empty);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn active_journal_errors_and_contention_are_not_successful_absence() {
+        use vpnte_automation::tweaks::journal::LOCK_FILE;
+        let base =
+            std::env::temp_dir().join(format!("vpnte-setup-custody-{}", uuid::Uuid::new_v4()));
+        let dirs = DataDirs::new(base.join("data"), base.join("legacy"), base.join("res"));
+        std::fs::create_dir_all(&base).unwrap();
+        let run = || {
+            checked_tweaks(&dirs, false, || {
+                panic!("no archived journal or proxy access")
+            })
+        };
+        std::fs::write(&dirs.root, "not a directory").unwrap();
+        assert!(run().is_err());
+        std::fs::remove_file(&dirs.root).unwrap();
+        std::fs::create_dir_all(&dirs.root).unwrap();
+        let held = run().unwrap();
+        assert!(run().unwrap_err().to_string().contains("in use"));
+        drop(held);
+        let path = dirs.root.join("tweaks.json");
+        for bad in [
+            "{",
+            r#"{"records":[{}]}"#,
+            r#"{"records":[],"schemaVersion":99}"#,
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(run().unwrap_err().to_string().contains("tweaks.json"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+        }
+        let good = r#"{"schemaVersion":1,"records":[]}"#;
+        std::fs::write(&path, good).unwrap();
+        let lock = std::fs::File::create(dirs.root.join(LOCK_FILE)).unwrap();
+        lock.try_lock().unwrap();
+        assert!(run().unwrap_err().to_string().contains("busy"));
+        drop(lock);
+        assert!(run().unwrap().step.is_done());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), good);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     /// p-follow: `--setup uninstall` and `--cleanup` remove the logon restore value after the
