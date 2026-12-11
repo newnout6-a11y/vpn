@@ -29,17 +29,24 @@ fn passed_at(ev: &IpEvidence) -> Option<UnixMs> {
 /// never reuses a verdict (a failed read is no pass); a changed exit or the real address is
 /// never held.
 pub(super) fn held(ev: &IpEvidence, now: UnixMs, grace: Duration) -> bool {
-    let age = |at: UnixMs| Duration::from_millis(u64::try_from(now - at).unwrap_or(0));
     let unanswered = ev.verdict == IpVerdict::NotChecked && !ev.fresh;
-    unanswered && passed_at(ev).is_some_and(|at| age(at) <= grace)
+    // A clock rollback cannot establish how recent the previous pass was.
+    unanswered
+        && passed_at(ev)
+            .is_some_and(|at| at <= now && Duration::from_millis(now.abs_diff(at)) <= grace)
 }
 
 /// What the sub-line says about the reads: who answered the latest one and how fast, when the
 /// exit last passed, whether the latest read got no answer. `read`: the monitor's latest read.
 pub(super) fn check(ev: &IpEvidence, read: Option<ExitRead>) -> ExitCheck {
-    let answered = (ev.last.filter(|_| ev.fresh))
-        .zip(read.filter(|r| r.provider.is_some()))
-        .and_then(|(last, read)| Some((reader(last.provider)?, read.ms)));
+    // IpEvidence coalesces repeated answers for the same address. The provider
+    // and the elapsed time must both come from the corresponding timed read.
+    let answered = ev
+        .last
+        .filter(|_| ev.fresh)
+        .zip(read)
+        .filter(|(last, read)| read.at >= last.at)
+        .and_then(|(_, read)| Some((reader(read.provider?)?, read.ms)));
     ExitCheck {
         answered,
         passed_at: passed_at(ev),
@@ -140,5 +147,45 @@ mod tests {
         assert_eq!(reader(0).as_deref(), Some("1.1.1.1"));
         assert_eq!(reader(2).as_deref(), Some("icanhazip"));
         assert_eq!(reader(9), None);
+    }
+
+    #[test]
+    fn a_future_or_extremely_old_pass_does_not_hold() {
+        let g = grace(Duration::from_secs(30));
+        let mut stale = read_of("198.51.100.1", false, IpVerdict::NotChecked);
+        assert!(!held(&stale, T - 1, g), "the clock moved backwards");
+        assert!(held(&stale, T, g), "equal timestamps are still valid");
+        stale.last.as_mut().unwrap().at = UnixMs::MIN;
+        assert!(!held(&stale, UnixMs::MAX, g));
+    }
+
+    #[test]
+    fn repeated_exit_reads_keep_provider_and_latency_together() {
+        // IpEvidence subscribers get no push when only provider/time change.
+        let passed = read_of("198.51.100.1", true, IpVerdict::Passed);
+        let newer = ExitRead {
+            at: T + 30_000,
+            ms: 37,
+            provider: Some(2),
+        };
+        assert_eq!(
+            check(&passed, Some(newer)).answered,
+            Some(("icanhazip".to_owned(), 37))
+        );
+        for stale in [
+            ExitRead { at: T - 1, ..newer },
+            ExitRead {
+                provider: None,
+                ..newer
+            },
+            ExitRead {
+                provider: Some(99),
+                ..newer
+            },
+        ] {
+            assert_eq!(check(&passed, Some(stale)).answered, None);
+        }
+        let failed = read_of("198.51.100.1", false, IpVerdict::NotChecked);
+        assert_eq!(check(&failed, Some(newer)).answered, None);
     }
 }
