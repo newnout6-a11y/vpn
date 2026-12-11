@@ -716,3 +716,230 @@ async fn run_loop_first_pass_and_cancel() {
         .unwrap()
         .unwrap();
 }
+
+const EVERY_DAY: [u8; 7] = [0, 1, 2, 3, 4, 5, 6];
+
+#[tokio::test]
+async fn failed_run_end_retries_only_its_own_stop() {
+    for residual in [false, true] {
+        let fx = fixture(vec![hard("a", &[WED], "09:00", "17:00")]);
+        let mut task = Reconciler::new(&fx.sched);
+        task.pass(at(&fx.tz, 10, 9, 0), &fx.tz).await;
+        if residual {
+            fx.coord.stop(StopCause::Fault);
+            *fx.coord.left_by.lock() = Some(Owner::Schedule);
+        }
+        fx.coord
+            .disconnect_results
+            .lock()
+            .extend([Err(OpError::Conflict), Err(OpError::Timeout)]);
+        let end = at(&fx.tz, 10, 17, 0);
+        task.pass(end, &fx.tz).await;
+        assert_eq!(fx.coord.disconnects(), 1);
+        assert!(
+            !fx.coord
+                .notice_keys()
+                .iter()
+                .any(|k| k == "automation.scheduler.stopped")
+        );
+        task.pass(end + jiff::SignedDuration::from_secs(30), &fx.tz)
+            .await;
+        assert_eq!(fx.coord.disconnects(), 1, "no busy loop");
+        task.pass(at(&fx.tz, 10, 17, 1), &fx.tz).await;
+        assert_eq!(fx.coord.disconnects(), 2);
+        task.pass(at(&fx.tz, 10, 17, 2), &fx.tz).await;
+        assert_eq!(fx.coord.disconnects(), 2, "second failure backs off");
+        task.pass(at(&fx.tz, 10, 17, 3), &fx.tz).await;
+        task.pass(at(&fx.tz, 10, 17, 4), &fx.tz).await;
+        assert_eq!(fx.coord.disconnects(), 3);
+        assert_eq!(
+            fx.coord
+                .notice_keys()
+                .iter()
+                .filter(|k| *k == "automation.scheduler.stopFailed")
+                .count(),
+            1
+        );
+        assert_eq!(fx.coord.session(), None);
+        assert_eq!(fx.coord.left_by(), None);
+        assert_eq!(
+            fx.coord
+                .notice_keys()
+                .iter()
+                .filter(|k| *k == "automation.scheduler.stopped")
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn pending_stop_never_touches_a_new_owner_or_run() {
+    for owner in [Some(Owner::Manual), Some(Owner::Autopilot), None] {
+        let fx = fixture(vec![
+            hard("a", &[WED], "09:00", "17:00"),
+            hard("b", &[WED], "17:01", "18:00"),
+        ]);
+        let mut task = Reconciler::new(&fx.sched);
+        task.pass(at(&fx.tz, 10, 9, 0), &fx.tz).await;
+        fx.coord
+            .disconnect_results
+            .lock()
+            .push_back(Err(OpError::Timeout));
+        task.pass(at(&fx.tz, 10, 17, 0), &fx.tz).await;
+        if let Some(owner) = owner {
+            fx.coord
+                .set_session(SessionKind::Direct, owner, Some("other"));
+            fx.store.update(|d| d.schedules.truncate(1)).unwrap();
+        }
+        task.pass(at(&fx.tz, 10, 17, 1), &fx.tz).await;
+        task.pass(at(&fx.tz, 10, 17, 2), &fx.tz).await;
+        assert_eq!(fx.coord.disconnects(), 1);
+        assert_eq!(
+            fx.coord.session().unwrap().owner,
+            owner.unwrap_or(Owner::Schedule)
+        );
+    }
+}
+
+#[tokio::test]
+async fn continuous_run_keeps_manual_stop_past_the_search_horizon() {
+    let fx = fixture(vec![
+        hard("night", &EVERY_DAY, "22:00", "10:00"),
+        hard("day", &EVERY_DAY, "10:00", "22:00"),
+    ]);
+    let mut task = Reconciler::new(&fx.sched);
+    task.pass(at(&fx.tz, 10, 9, 0), &fx.tz).await;
+    task.pass(at(&fx.tz, 19, 9, 0), &fx.tz).await;
+    assert_eq!(fx.coord.connects(), 1, "a search cutoff is not a new run");
+    fx.coord.stop(StopCause::Requested(Owner::Manual));
+    task.pass(at(&fx.tz, 19, 9, 1), &fx.tz).await;
+    drop(task);
+    let mut task = Reconciler::new(&fx.sched);
+    task.pass(at(&fx.tz, 31, 9, 0), &fx.tz).await;
+    assert!(fx.sched.status().borrow().suppressed);
+    assert_eq!(fx.coord.connects(), 1);
+    // A one-minute gap really breaks continuity, even if nobody woke during the gap.
+    fx.store
+        .update(|d| d.schedules[0].start_time = "22:01".parse().unwrap())
+        .unwrap();
+    task.pass(at(&fx.tz, 31, 9, 1), &fx.tz).await;
+    assert!(
+        fx.sched.status().borrow().suppressed,
+        "the gap has not happened yet"
+    );
+    task.pass(at(&fx.tz, 31, 22, 1), &fx.tz).await;
+    assert!(!fx.sched.status().borrow().suppressed);
+    assert_eq!(fx.coord.connects(), 2);
+}
+
+#[test]
+fn no_op_edits_do_not_restart_an_active_schedule() {
+    let e = hard("x", &[WED], "09:00", "17:00");
+    let fx = fixture(vec![e.clone()]);
+    fx.sched.delete("unknown").unwrap();
+    fx.sched.update("x", e.into()).unwrap();
+    let mut inbox = fx.sched.wake_rx.lock();
+    assert!(matches!(
+        inbox.as_mut().unwrap().try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[test]
+fn dormant_legacy_window_stays_off_without_changing_new_windows() {
+    let legacy = json!({"schedules": [
+        {"id":"a", "name":"Imported", "enabled":true, "days":[3], "mode":"soft",
+         "startTime":"9:5", "endTime":"09:05"},
+        {"id":"b", "name":"Already off", "enabled":false, "days":[3], "mode":"hard",
+         "startTime":"12:00", "endTime":"12:00"}
+    ]});
+    let (doc, warnings) = Schedules::from_legacy(&legacy);
+    assert_eq!(doc.schedules.len(), 2);
+    assert!(doc.schedules.iter().all(|e| !e.enabled));
+    assert_eq!(
+        warnings,
+        [Msg::new("automation.scheduler.importDisabledDay").arg("name", "Imported")]
+    );
+    let fx = fixture(doc.schedules);
+    let mut edit = ScheduleDraft::from(fx.sched.list().remove(0));
+    edit.enabled = true;
+    fx.sched.update("a", edit).unwrap();
+    assert!(schedule::active_run(&fx.sched.list(), &fx.tz, at(&fx.tz, 10, 10, 0)).is_some());
+}
+
+#[test]
+fn legacy_rows_have_stable_distinct_ids_on_import_retry() {
+    let row = |id: &str| {
+        json!({"id":id, "name":"Same", "enabled":true, "days":[3],
+        "mode":"soft", "startTime":"9:00", "endTime":"15:00"})
+    };
+    let legacy = json!({"schedules":[row("x"), row("x"), row(""), row("")]});
+    let first = Schedules::from_legacy(&legacy);
+    let second = Schedules::from_legacy(&legacy);
+    assert_eq!(first, second);
+    let ids = first
+        .0
+        .schedules
+        .iter()
+        .map(|e| &e.id)
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(ids.len(), 4);
+    assert_eq!(first.0.schedules[0].id, "x");
+}
+
+#[test]
+fn unreadable_legacy_list_is_reported() {
+    for legacy in [
+        json!({"schedules":"broken"}),
+        json!({"schedules":null}),
+        json!([]),
+    ] {
+        assert_eq!(
+            Schedules::from_legacy(&legacy).1,
+            [Msg::new("automation.scheduler.importInvalidList")]
+        );
+    }
+    assert!(Schedules::from_legacy(&json!({})).1.is_empty());
+}
+
+#[test]
+fn repaired_ids_reserve_later_real_ids_and_survive_storage() {
+    let row = |id: &str| {
+        json!({"id":id, "name":"Same", "enabled":true, "days":[3],
+        "mode":"soft", "startTime":"9:00", "endTime":"15:00"})
+    };
+    let generated = Schedules::from_legacy(&json!({"schedules":[row("")]}))
+        .0
+        .schedules
+        .remove(0)
+        .id;
+    let legacy = json!({"schedules":[row(""),row(&generated),row(&generated)]});
+    let (doc, _) = Schedules::from_legacy(&legacy);
+    assert_eq!(doc.schedules[1].id, generated);
+    assert_ne!(doc.schedules[0].id, generated);
+    assert_ne!(doc.schedules[2].id, generated);
+    assert_ne!(doc.schedules[0].id, doc.schedules[2].id);
+    let reopened: Schedules = serde_json::from_value(serde_json::to_value(&doc).unwrap()).unwrap();
+    assert_eq!(reopened, doc);
+    let repaired: Schedules = serde_json::from_value(legacy).unwrap();
+    assert_eq!(repaired, doc);
+}
+
+#[tokio::test]
+async fn restarted_scheduler_cannot_reconnect_after_a_continuous_manual_stop() {
+    let fx = fixture(vec![hard("all", &EVERY_DAY, "09:30", "09:30")]);
+    let mut task = Reconciler::new(&fx.sched);
+    task.pass(at(&fx.tz, 10, 10, 0), &fx.tz).await;
+    fx.coord.stop(StopCause::Requested(Owner::Manual));
+    task.pass(at(&fx.tz, 10, 11, 0), &fx.tz).await;
+    drop(task);
+    let reopened = Arc::new(Store::<Schedules>::open(fx._dir.path()));
+    let restarted = Scheduler::new(reopened, fx.coord.clone());
+    Reconciler::new(&restarted)
+        .pass(at(&fx.tz, 23, 12, 0), &fx.tz)
+        .await;
+    assert_eq!(fx.coord.connects(), 1);
+    assert!(fx.coord.session().is_none());
+    assert!(restarted.status().borrow().suppressed);
+}

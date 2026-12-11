@@ -158,7 +158,8 @@ use vpnte_automation::scheduler::*;
 
 pub struct Schedules { pub schedules: Vec<ScheduleEntry>, pub suppressed_at: Option<UnixMs> } // Document v1
 impl Schedules { pub fn from_legacy(legacy: &Value) -> (Schedules, Vec<Msg>); } // old scheduler.json;
-                                                       // Msg = automation.scheduler.importSkipped {name}
+                                                       // Msg = automation.scheduler.importSkipped {name},
+                                                       // .importInvalidList, .importDisabledDay {name}
 pub struct ScheduleDraft { pub name: String, pub enabled: bool, pub days: Vec<u8>, pub start_time: HhMm,
                            pub end_time: HhMm, pub profile_id: String, pub capture: Capture, pub upstream: Upstream }
 impl From<ScheduleEntry> for ScheduleDraft;            // edit form prefill
@@ -193,6 +194,11 @@ Behaviour the app and UI see:
   what a schedule-held session left in the lane (`Coordinator::left_by() == Schedule`: a kept
   kill-switch block, a restore on its way) is released then, so nothing of the run outlives it.
 - Failed connects retry after 60 / 120 / 300 / 600 / 600 … s (`retry_at`); `Conflict` retries quietly.
+  Failed stops retry on the same cadence while the scheduler still owns the session or its
+  remaining stop, outside all runs. The first non-busy stop failure reports `.stopFailed` {name}.
+- Legacy import keeps previously inert equal-time windows disabled, with a warning; enabling
+  one explicitly creates the usual 24 h window. Missing / duplicate IDs are repaired stably,
+  preserving every original first ID and subsequent edits. A malformed list reports a warning.
 - Notices: `ScheduleTriggered` Info, title `automation.scheduler.title`, body `.started` / `.stopped`
   {name}; `ConnectionError` Warn on the first failure of a run, title `.connectFailed` /
   `.profileUnavailable` {name}, body = the coordinator's reason.

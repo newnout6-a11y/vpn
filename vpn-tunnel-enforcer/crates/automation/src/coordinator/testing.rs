@@ -24,6 +24,7 @@ pub(crate) struct FakeCoordinator {
     pub(crate) left_by: Mutex<Option<Owner>>,
     pub(crate) calls: Mutex<Vec<Call>>,
     pub(crate) connect_results: Mutex<VecDeque<Result<ConnectOutcome, OpError>>>,
+    pub(crate) disconnect_results: Mutex<VecDeque<Result<(), OpError>>>,
     pub(crate) switch_results: Mutex<VecDeque<Result<(), SwitchError>>>,
     pub(crate) notices: Mutex<Vec<(NoticeCategory, Notice)>>,
     pub(crate) events: broadcast::Sender<LifecycleEvent>,
@@ -49,6 +50,7 @@ impl FakeCoordinator {
             left_by: Mutex::new(None),
             calls: Mutex::new(Vec::new()),
             connect_results: Mutex::new(VecDeque::new()),
+            disconnect_results: Mutex::new(VecDeque::new()),
             switch_results: Mutex::new(VecDeque::new()),
             notices: Mutex::new(Vec::new()),
             events: broadcast::channel(64).0,
@@ -196,6 +198,9 @@ impl FakeCoordinator {
 
     fn do_disconnect(&self, owner: Owner) -> Result<(), OpError> {
         self.calls.lock().push(Call::Disconnect(owner));
+        if let Some(result) = self.disconnect_results.lock().pop_front() {
+            result?;
+        }
         let mut session = self.session.lock();
         if session.as_ref().is_some_and(|s| s.owner > owner) {
             return Err(OpError::Conflict);

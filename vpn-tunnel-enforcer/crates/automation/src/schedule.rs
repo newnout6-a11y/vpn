@@ -287,6 +287,31 @@ pub fn active_run(entries: &[ScheduleEntry], tz: &TimeZone, now: Timestamp) -> O
     runs(entries, tz, now).into_iter().find(|r| r.contains(now))
 }
 
+/// An old marker can fall before the sliding search horizon without the
+/// schedule ever ending. Preserve it only if the current run actually reaches
+/// that cutoff AND the weekly wall-clock pattern has no gap. UTC here removes
+/// DST artifacts from that recurring-pattern check; real windows still use tz.
+pub(crate) fn same_run(
+    entries: &[ScheduleEntry],
+    tz: &TimeZone,
+    now: Timestamp,
+    run: Run,
+    marker: Timestamp,
+) -> bool {
+    if run.contains(marker) {
+        return true;
+    }
+    if marker >= run.start
+        || local_date(now, tz).checked_add((-DAYS_BACK).days()).ok()
+            != Some(local_date(run.start, tz))
+    {
+        return false;
+    }
+    runs(entries, &TimeZone::UTC, now)
+        .iter()
+        .any(|r| (r.stop - r.start).get_seconds() >= 7 * 24 * 60 * 60)
+}
+
 /// The next start or stop strictly after `now` and before local midnight of today + 8 days.
 pub fn next_event(entries: &[ScheduleEntry], tz: &TimeZone, now: Timestamp) -> Option<NextEvent> {
     let horizon_day = local_date(now, tz).checked_add(DAYS_AHEAD.days()).ok()?;

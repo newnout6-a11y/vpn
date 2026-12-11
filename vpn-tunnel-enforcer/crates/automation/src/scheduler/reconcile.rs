@@ -27,7 +27,7 @@ fn backoff(attempt: usize) -> jiff::SignedDuration {
 /// The run the task acted on. In memory only: after an app restart inside a run the task acts
 /// again, because the engine died with the process; only the user's suppression is persisted.
 struct Acted {
-    /// An instant inside the run (when the task first saw it).
+    /// The last observed instant inside the run.
     at: Timestamp,
     /// Name of the schedule that currently ends the run (for the stop notice).
     last_name: String,
@@ -39,6 +39,14 @@ struct Acted {
 struct Retry {
     attempt: usize,
     at: Timestamp,
+}
+
+/// A failed stop is distinct from a connect retry. It is valid only outside
+/// every run, and only while our session (or its own residue) still exists.
+struct PendingStop {
+    name: String,
+    warned: bool,
+    retry: Retry,
 }
 
 /// Result of one connect fan-out over the schedules active now.
@@ -63,6 +71,7 @@ pub(super) struct Reconciler<'a, C: Coordinator> {
     sched: &'a Scheduler<C>,
     events: Option<broadcast::Receiver<LifecycleEvent>>,
     acted: Option<Acted>,
+    pending_stop: Option<PendingStop>,
     /// Redo the active run's connect on the next pass (the list was edited).
     redo: bool,
     /// Instant of the manual action that suppressed the active run; kept here (persisted best
@@ -77,6 +86,7 @@ impl<'a, C: Coordinator> Reconciler<'a, C> {
             sched,
             events: Some(sched.coord.events()),
             acted: None,
+            pending_stop: None,
             redo: false,
             suppressed_at: stored.and_then(|ms| Timestamp::from_millisecond(ms).ok()),
         }
@@ -87,16 +97,22 @@ impl<'a, C: Coordinator> Reconciler<'a, C> {
         self.drain_events(now, tz);
         let doc = self.sched.store.snapshot();
         let run = schedule::active_run(&doc.schedules, tz, now);
-        let suppressed = self.check_suppression(run.as_ref());
+        let suppressed = self.check_suppression(run, &doc.schedules, tz, now);
         match run {
             Some(run) => {
-                let known = self.acted.as_ref().is_some_and(|a| run.contains(a.at));
+                self.pending_stop = None;
+                let known = self
+                    .acted
+                    .as_ref()
+                    .is_some_and(|a| schedule::same_run(&doc.schedules, tz, now, run, a.at));
                 let mut acted = self.acted.take().filter(|_| known).unwrap_or(Acted {
                     at: now,
                     last_name: String::new(),
                     failure_notified: false,
                     retry: None,
                 });
+                // Keep one known instant inside this run as the weekly horizon moves.
+                acted.at = now;
                 acted.last_name = name_of(&doc.schedules, run.last);
                 let retry_due = acted.retry.is_some_and(|r| r.at <= now);
                 if suppressed {
@@ -111,8 +127,16 @@ impl<'a, C: Coordinator> Reconciler<'a, C> {
             None => {
                 self.redo = false;
                 if let Some(acted) = self.acted.take() {
-                    self.end_run(&acted.last_name).await;
+                    self.pending_stop = Some(PendingStop {
+                        name: acted.last_name,
+                        warned: false,
+                        retry: Retry {
+                            attempt: 0,
+                            at: now,
+                        },
+                    });
                 }
+                self.end_run(now).await;
             }
         }
         // A manual action seen during the fan-out may have suppressed the run just now.
@@ -168,12 +192,16 @@ impl<C: Coordinator> Reconciler<'_, C> {
         now: Timestamp,
         tz: &TimeZone,
     ) -> Attempt {
+        let changes = self.sched.store.subscribe();
+        if !self.sched.store.read(|d| d.schedules == entries) {
+            return Attempt::Abandoned;
+        }
         let mut unavailable = None;
         for &i in order {
             // A manual stop or start that happened meanwhile ends the fan-out: a late schedule must
             // not revive protection the user just turned off.
             self.drain_events(now, tz);
-            if self.suppressed_at.is_some() {
+            if self.suppressed_at.is_some() || changes.has_changed().unwrap_or(true) {
                 return Attempt::Abandoned;
             }
             let entry = &entries[i];
@@ -257,24 +285,49 @@ impl<C: Coordinator> Reconciler<'_, C> {
         }
     }
 
-    /// The run is over: end the session only if the schedule owns it (fixes S5, S9); with no
-    /// session, release what a schedule-held session left behind (the kill switch's block of a
-    /// kept stop, a restore on its way): nothing of the run outlives it.
-    async fn end_run(&mut self, name: &str) {
+    fn owns_stop(&self) -> bool {
         let coord = &self.sched.coord;
-        let owned = match coord.session() {
+        match coord.session() {
             Some(s) => s.owner == Owner::Schedule,
             None => coord.left_by() == Some(Owner::Schedule),
+        }
+    }
+
+    /// The run is over: only end a schedule-owned session or its own
+    /// leftover. Never let a transient refusal orphan it, and never retry
+    /// against a different owner or a newly active run.
+    async fn end_run(&mut self, now: Timestamp) {
+        let Some(mut pending) = self.pending_stop.take() else {
+            return;
         };
-        if !owned {
+        if !self.owns_stop() {
+            return;
+        }
+        if pending.retry.at > now {
+            self.pending_stop = Some(pending);
             return;
         }
         match self.sched.coord.disconnect(Owner::Schedule).await {
             Ok(()) => {
-                let body = Msg::new("automation.scheduler.stopped").arg("name", name);
+                let body = Msg::new("automation.scheduler.stopped").arg("name", pending.name);
                 self.notify(NoticeCategory::ScheduleTriggered, Level::Info, body);
             }
-            Err(e) => tracing::warn!(error = %e, "scheduled stop did not complete"),
+            Err(e) if self.owns_stop() => {
+                tracing::warn!(error = %e, "scheduled stop did not complete, will retry");
+                if !pending.warned && !matches!(e, OpError::Conflict | OpError::Cancelled) {
+                    pending.warned = true;
+                    let title = Msg::new("automation.scheduler.stopFailed")
+                        .arg("name", pending.name.clone());
+                    self.sched.coord.notify(
+                        NoticeCategory::ConnectionError,
+                        Notice::new(Level::Warn, title).body(e.reason()),
+                    );
+                }
+                pending.retry.at = now + backoff(pending.retry.attempt);
+                pending.retry.attempt = pending.retry.attempt.saturating_add(1);
+                self.pending_stop = Some(pending);
+            }
+            Err(e) => tracing::debug!(error = %e, "schedule has nothing left to stop"),
         }
     }
 
@@ -324,7 +377,11 @@ impl<C: Coordinator> Reconciler<'_, C> {
             if let Some(acted) = &mut self.acted {
                 acted.retry = None;
             }
-        } else if let Some(acted) = self.acted.as_mut().filter(|a| run.contains(a.at)) {
+        } else if let Some(acted) = self.acted.as_mut().filter(|a| {
+            self.sched
+                .store
+                .read(|d| schedule::same_run(&d.schedules, tz, now, run, a.at))
+        }) {
             tracing::warn!("scheduled session lost inside its run, retrying");
             acted.retry = Some(Retry {
                 attempt: 0,
@@ -351,15 +408,27 @@ impl<C: Coordinator> Reconciler<'_, C> {
     }
 
     /// Whether the active run is suppressed; forgets a suppression whose run is over.
-    fn check_suppression(&mut self, run: Option<&Run>) -> bool {
+    fn check_suppression(
+        &mut self,
+        run: Option<Run>,
+        entries: &[ScheduleEntry],
+        tz: &TimeZone,
+        now: Timestamp,
+    ) -> bool {
         let Some(at) = self.suppressed_at else {
             return false;
         };
-        let inside = run.is_some_and(|r| r.contains(at));
-        if !inside {
-            self.set_suppressed(None);
+        if let Some(run) = run {
+            if run.contains(at) {
+                return true;
+            }
+            if schedule::same_run(entries, tz, now, run, at) {
+                self.set_suppressed(Some(now));
+                return true;
+            }
         }
-        inside
+        self.set_suppressed(None);
+        false
     }
 
     fn set_suppressed(&mut self, at: Option<Timestamp>) {
@@ -403,7 +472,8 @@ impl<C: Coordinator> Reconciler<'_, C> {
             changed
         });
         let cap = now + jiff::SignedDuration::from_millis(MAX_SLEEP_MS);
-        [next.map(|n| n.at()), retry_at]
+        let stop_due = self.pending_stop.as_ref().map(|pending| pending.retry.at);
+        [next.map(|n| n.at()), retry_at, stop_due]
             .into_iter()
             .flatten()
             .fold(cap, Timestamp::min)
@@ -449,7 +519,10 @@ impl<C: Coordinator> Scheduler<C> {
                 () = cancel.cancelled() => break,
                 deadline = task.pass(now, &tz) => deadline,
             };
-            let wait_ms = (deadline.as_millisecond() - now.as_millisecond()).clamp(0, MAX_SLEEP_MS);
+            // The operation may itself have crossed a boundary. Never count its
+            // duration twice before rechecking the wall clock.
+            let wait_ms = (deadline.as_millisecond() - Timestamp::now().as_millisecond())
+                .clamp(0, MAX_SLEEP_MS);
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => break,

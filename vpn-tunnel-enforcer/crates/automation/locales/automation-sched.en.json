@@ -15,6 +15,9 @@
       "invalidDays": "The days of the week are invalid",
       "profileRequired": "Choose a profile for a direct VPN schedule",
       "notFound": "Schedule not found — it may have been deleted already",
+      "stopFailed": "Schedule “{{name}}”: VPN stop not confirmed. We will retry if the schedule still owns it.",
+      "importDisabledDay": "Schedule “{{name}}” was kept off. Equal start and end times used to be inactive and now mean a full day.",
+      "importInvalidList": "Schedules were not imported: invalid list format.",
       "importSkipped": "Schedule “{{name}}” was not imported: its data is invalid"
     },
     "rotation": {

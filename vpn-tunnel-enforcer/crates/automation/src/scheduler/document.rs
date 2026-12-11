@@ -1,6 +1,9 @@
 //! The `schedules.json` document, the edit draft and the legacy import.
+use std::collections::HashMap;
+
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use vpnte_base::types::UnixMs;
 use vpnte_base::{AppError, AppResult, Msg};
 use vpnte_core::store::Document;
@@ -28,7 +31,43 @@ impl Document for Schedules {
 fn lenient_entries<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<ScheduleEntry>, D::Error> {
     let mut entries: Vec<ScheduleEntry> = crate::lenient::list(d)?;
     entries.iter_mut().for_each(|e| normalize_days(&mut e.days));
+    repair_ids(&mut entries);
     Ok(entries)
+}
+
+/// Reserve every existing ID first, including those of later rows. Collisions and
+/// missing IDs are repaired deterministically, so a failed import can be retried
+/// without changing identities or making edits/deletes affect multiple schedules.
+fn repair_ids(entries: &mut [ScheduleEntry]) {
+    let mut first = HashMap::with_capacity(entries.len());
+    for (i, entry) in entries.iter().enumerate() {
+        first.entry(entry.id.clone()).or_insert(i);
+    }
+    for (i, entry) in entries.iter_mut().enumerate() {
+        if !entry.id.trim().is_empty() && first.get(&entry.id) == Some(&i) {
+            continue;
+        }
+        // Only plain serializable fields; position also distinguishes identical rows.
+        let seed = Sha256::new()
+            .chain_update(b"vpnte.schedule.row.v1")
+            .chain_update((i as u64).to_be_bytes())
+            .chain_update(serde_json::to_vec(&entry).unwrap_or_default());
+        let mut nonce = 0u64;
+        loop {
+            let digest = seed.clone().chain_update(nonce.to_be_bytes()).finalize();
+            let mut bytes = [0; 16];
+            bytes.copy_from_slice(&digest[..16]);
+            let id = uuid::Builder::from_custom_bytes(bytes)
+                .into_uuid()
+                .to_string();
+            if let std::collections::hash_map::Entry::Vacant(slot) = first.entry(id.clone()) {
+                slot.insert(i);
+                entry.id = id;
+                break;
+            }
+            nonce += 1;
+        }
+    }
 }
 
 fn normalize_days(days: &mut Vec<u8>) {
@@ -114,13 +153,27 @@ impl Schedules {
     pub fn from_legacy(legacy: &Value) -> (Schedules, Vec<Msg>) {
         let mut doc = Schedules::default();
         let mut warnings = Vec::new();
-        let items = legacy.get("schedules").and_then(Value::as_array);
-        for (i, item) in items.into_iter().flatten().enumerate() {
+        let items = match legacy.get("schedules") {
+            Some(Value::Array(rows)) => rows,
+            None if legacy.is_object() => return (doc, warnings),
+            _ => {
+                return (
+                    doc,
+                    vec![Msg::new("automation.scheduler.importInvalidList")],
+                );
+            }
+        };
+        for (i, item) in items.iter().enumerate() {
             match legacy_entry(item) {
                 Some(mut entry) => {
-                    // Ids address edits: a repeated one would make `update` change only the first.
-                    if doc.schedules.iter().any(|e| e.id == entry.id) {
-                        entry.id = uuid::Uuid::new_v4().to_string();
+                    // Electron's scheduleWindows returned [] for equal boundaries.
+                    // Keep the editable row, never silently turn it into a 24h job.
+                    if entry.enabled && entry.start_time == entry.end_time {
+                        entry.enabled = false;
+                        warnings.push(
+                            Msg::new("automation.scheduler.importDisabledDay")
+                                .arg("name", entry.name.clone()),
+                        );
                     }
                     doc.schedules.push(entry);
                 }
@@ -135,6 +188,7 @@ impl Schedules {
                 }
             }
         }
+        repair_ids(&mut doc.schedules);
         (doc, warnings)
     }
 }
@@ -155,7 +209,7 @@ fn legacy_entry(v: &Value) -> Option<ScheduleEntry> {
     normalize_days(&mut days);
     let id = text("id").map(str::trim).filter(|id| !id.is_empty());
     let entry = ScheduleEntry {
-        id: id.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned),
+        id: id.unwrap_or_default().to_owned(),
         name: name.to_owned(),
         // Unknown means off: an import must never switch protection on by itself.
         enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(false),

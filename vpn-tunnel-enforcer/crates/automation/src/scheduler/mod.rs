@@ -108,23 +108,36 @@ impl<C: Coordinator> Scheduler<C> {
     /// Replaces schedule `id` (the id never changes).
     pub fn update(&self, id: &str, draft: ScheduleDraft) -> AppResult<ScheduleEntry> {
         let entry = draft.into_entry(id.to_owned())?;
-        let found = self.store.update(|d| {
-            let slot = d.schedules.iter_mut().find(|e| e.id == id);
-            slot.map(|slot| *slot = entry.clone()).is_some()
+        let changed = self.store.update(|d| {
+            let slot = d.schedules.iter_mut().find(|e| e.id == id)?;
+            if *slot == entry {
+                return Some(false);
+            }
+            *slot = entry.clone();
+            Some(true)
         })?;
-        if !found {
-            return Err(AppError::validation(Msg::new(
-                "automation.scheduler.notFound",
-            )));
+        match changed {
+            None => {
+                return Err(AppError::validation(Msg::new(
+                    "automation.scheduler.notFound",
+                )));
+            }
+            Some(true) => self.wake(Wake::Edited),
+            Some(false) => {}
         }
-        self.wake(Wake::Edited);
         Ok(entry)
     }
 
     /// Removes schedule `id`; an unknown id is a no-op.
     pub fn delete(&self, id: &str) -> AppResult<()> {
-        self.store.update(|d| d.schedules.retain(|e| e.id != id))?;
-        self.wake(Wake::Edited);
+        let removed = self.store.update(|d| {
+            let before = d.schedules.len();
+            d.schedules.retain(|e| e.id != id);
+            d.schedules.len() != before
+        })?;
+        if removed {
+            self.wake(Wake::Edited);
+        }
         Ok(())
     }
 
