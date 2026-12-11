@@ -30,6 +30,7 @@ pub use session::{
     remember, remembers,
 };
 use transport::Net;
+pub use wire::{AddressQuery, Record as AddressRecord};
 
 /// Budget of the OS resolver inside [`resolve_server`] (the old endpoint-resolution limit).
 const SYSTEM_LIMIT: Duration = Duration::from_millis(2_500);

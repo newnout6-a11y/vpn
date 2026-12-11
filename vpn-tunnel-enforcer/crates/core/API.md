@@ -392,6 +392,14 @@ Port 0 and credentials outside 1..=255 bytes → `InvalidInput` before any I/O.
 
 ## `resolve` — app-side name resolution
 ```rust
+// Shared encoder / matcher for loopback A/AAAA, no IO and no resolver policy.
+pub enum AddressRecord { A, Aaaa }
+impl AddressQuery {
+    pub fn new(id: u16, ascii_name: &str, record: AddressRecord) -> Option<Self>;
+    pub fn as_bytes(&self) -> &[u8];
+    pub fn response(&self, bytes: &[u8]) -> Option<Result<Vec<IpAddr>, u8>>;
+    // None = not a matching complete standard answer; Err = DNS rcode
+}
 pub enum How { System, Doh }                 // OS resolver | the direct chain below (A and AAAA)
 pub enum ResolveError { InvalidName, NotFound, Filtered, Poisoned, Failed }  // Copy; From for AppError
 pub async fn resolve_host(name: &str, how: How, keep: impl Fn(IpAddr) -> bool)

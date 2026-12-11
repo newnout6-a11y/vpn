@@ -11,7 +11,7 @@ const CLASS_IN: u16 = 1;
 
 /// The record type asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Record {
+pub enum Record {
     A,
     Aaaa,
 }
@@ -30,6 +30,45 @@ impl Record {
             Record::A => <[u8; 4]>::try_from(data).ok().map(IpAddr::from),
             Record::Aaaa => <[u8; 16]>::try_from(data).ok().map(IpAddr::from),
         }
+    }
+}
+
+/// Binds a DNS reply to its exact address question. Shared with the application's
+/// loopback UDP resolver; nothing here selects a resolver or sends traffic.
+/// Don't derive Debug: the encoded question names the user's server.
+pub struct AddressQuery {
+    bytes: Vec<u8>,
+    record: Record,
+}
+
+impl AddressQuery {
+    /// An ASCII host name, optionally absolute. The profile parser handles IDNA.
+    pub fn new(id: u16, name: &str, record: Record) -> Option<Self> {
+        let name = name.strip_suffix('.').unwrap_or(name);
+        if !name.is_ascii()
+            || name
+                .bytes()
+                .any(|c| c.is_ascii_control() || c.is_ascii_whitespace())
+        {
+            return None;
+        }
+        let bytes = query(id, name, record)?;
+        Some(Self { bytes, record })
+    }
+
+    /// The one question to send, with no transport framing.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// An unrelated or incomplete datagram is not an answer. A valid DNS error
+    /// code *is* an answer: the caller need not wait for a receive timeout.
+    pub fn response(&self, bytes: &[u8]) -> Option<Result<Vec<IpAddr>, u8>> {
+        let reply = parse(bytes, &self.bytes, self.record)?;
+        Some(match reply.rcode {
+            NOERROR => Ok(reply.addrs),
+            code => Err(code),
+        })
     }
 }
 
@@ -73,7 +112,10 @@ pub(super) fn parse(reply: &[u8], query: &[u8], record: Record) -> Option<Reply>
     let u16_at = |at: usize| Some(u16::from_be_bytes([*reply.get(at)?, *reply.get(at + 1)?]));
     let question = query.get(HEADER..)?;
     let flags = *reply.get(2)?;
-    if reply.get(..2)? != query.get(..2)? || flags & 0x80 == 0 || u16_at(4)? != 1 {
+    // RFC 1035 §4.1.1: QR=1, standard QUERY opcode and TC=0. AA and RD vary;
+    // a matching prefix in a truncated DNS answer is not a complete result.
+    let standard_response = flags & 0b1111_1010 == 0b1000_0000;
+    if reply.get(..2)? != query.get(..2)? || !standard_response || u16_at(4)? != 1 {
         return None;
     }
     let echoed = reply.get(HEADER..HEADER + question.len())?;

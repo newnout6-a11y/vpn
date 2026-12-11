@@ -110,3 +110,49 @@ fn parse_refuses_what_is_not_our_answer() {
     mixed[13] = b'E';
     assert!(parse(&mixed, &q, Record::A).is_some());
 }
+
+#[test]
+fn truncated_and_other_operations_are_not_complete_dns_answers() {
+    let q = query(47, "answer.example", Record::A).unwrap();
+    let mut tc = answer(&q, NOERROR, false, &[ip("192.0.2.1")]);
+    let mut wrong_operation = tc.clone();
+    tc[2] |= 0x02;
+    wrong_operation[2] |= 0x08;
+    assert_eq!(parse(&tc, &q, Record::A), None, "truncated");
+    assert_eq!(
+        parse(&wrong_operation, &q, Record::A),
+        None,
+        "not a standard query"
+    );
+}
+
+#[test]
+fn bound_query_separates_mismatches_from_completed_negative_replies() {
+    use crate::resolve::{AddressQuery, AddressRecord};
+
+    let name = "fixture.test";
+    let q = AddressQuery::new(23, "fixture.test.", AddressRecord::A).unwrap();
+    let wrong = AddressQuery::new(23, name, AddressRecord::Aaaa).unwrap();
+    let good = answer(q.as_bytes(), NOERROR, false, &[ip("192.0.2.3")]);
+    assert_eq!(q.response(&good), Some(Ok(vec![ip("192.0.2.3")])));
+    assert_eq!(wrong.response(&good), None);
+    assert_eq!(
+        q.response(&answer(q.as_bytes(), NOERROR, false, &[])),
+        Some(Ok(vec![]))
+    );
+    for code in [2, NXDOMAIN] {
+        assert_eq!(
+            q.response(&answer(q.as_bytes(), code, false, &[])),
+            Some(Err(code))
+        );
+    }
+    for bad in [
+        "fixture.test..",
+        "name here",
+        "не-ASCII.test",
+        "abc\0.test",
+        ".",
+    ] {
+        assert!(AddressQuery::new(23, bad, AddressRecord::A).is_none());
+    }
+}
