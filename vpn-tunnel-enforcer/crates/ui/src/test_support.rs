@@ -1,5 +1,6 @@
 //! Helpers for the component tests that drive a `VirtualDom` without a webview.
 
+use std::rc::Rc;
 use std::time::Duration;
 
 use dioxus::core::NoOpMutations;
@@ -82,4 +83,13 @@ pub(crate) async fn shown(dom: &mut VirtualDom) -> Shown {
         dom.render_immediate(&mut seen);
     }
     seen
+}
+
+/// A mouse click on `id`, as the webview would send it.
+pub(crate) fn click(dom: &VirtualDom, id: dioxus::core::ElementId) {
+    let data = dioxus::html::PlatformEventData::new(Box::new(
+        dioxus::html::SerializedMouseData::default(),
+    ));
+    let event = dioxus::core::Event::new(Rc::new(data) as Rc<dyn std::any::Any>, true);
+    dom.runtime().handle_event("click", event, id);
 }

@@ -100,7 +100,14 @@ macro_rules! draft_fields {
 
             /// Drops the edits equal to `live` (an edit reverted by hand is no longer a change).
             pub fn prune(&mut self, live: &SettingsView) {
-                $( if self.$name.as_ref() == Some(&live.$name) { self.$name = None; } )+
+                self.prune_except(live, &[]);
+            }
+
+            /// A submitted field can still change underneath an edit equal to today's live value.
+            pub(super) fn prune_except(&mut self, live: &SettingsView, pending: &[&str]) {
+                $( if self.$name.as_ref() == Some(&live.$name) && !pending.contains(&stringify!($name)) {
+                    self.$name = None;
+                } )+
             }
 
             /// Drops the edits equal to what `sent` carried (after a successful save; an edit

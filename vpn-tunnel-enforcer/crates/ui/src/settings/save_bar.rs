@@ -27,12 +27,11 @@ pub(super) fn SaveBar() -> Element {
     }
     let save = move |_| {
         let live = ctx.state.peek().settings.clone();
-        let patch = ctx.draft.peek().to_save(&live);
-        if patch.is_empty() {
-            return;
-        }
-        let api = api.clone();
         let (mut draft, mut state) = (ctx.draft, ctx.state);
+        let Some(patch) = draft.write().begin_save(&live) else {
+            return;
+        };
+        let api = api.clone();
         job.start(move |_| async move {
             match api.save(patch.clone()).await {
                 Ok(report) => {
@@ -57,6 +56,7 @@ pub(super) fn SaveBar() -> Element {
                     Ok(())
                 }
                 Err(err) => {
+                    draft.write().save_failed(&state.peek().settings);
                     // A cancelled save is silent like every cancellation.
                     if err.kind != ErrorKind::Cancelled {
                         tracing::error!(target: "ui", error = %err, "settings save failed");

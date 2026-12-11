@@ -13,6 +13,7 @@ const SOURCES: &[&str] = &[
     include_str!("fmt.rs"),
     include_str!("general.rs"),
     include_str!("kill_switch.rs"),
+    include_str!("launch.rs"),
     include_str!("model.rs"),
     include_str!("model/channels.rs"),
     include_str!("model/transfer.rs"),

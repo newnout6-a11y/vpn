@@ -8,6 +8,8 @@ use super::model::{SettingsPatch, SettingsView};
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SettingsDraft {
     edits: SettingsPatch,
+    // Names, not a second copy of the user's values (proxy input can contain credentials).
+    pending: Vec<&'static str>,
 }
 
 impl SettingsDraft {
@@ -19,10 +21,11 @@ impl SettingsDraft {
         view
     }
 
-    /// Records an edit; an edit back to the live value is dropped at once.
+    /// Reversals normally go clean immediately. During a save the old live value might
+    /// itself be the user's *new* edit, to be saved after the first write returns.
     pub fn edit(&mut self, live: &SettingsView, f: impl FnOnce(&mut SettingsPatch)) {
         f(&mut self.edits);
-        self.edits.prune(live);
+        self.prune(live);
     }
 
     /// Edited fields that differ from the live value, in page order.
@@ -32,7 +35,7 @@ impl SettingsDraft {
 
     /// Drops edits that equal the live value (after the live settings changed).
     pub fn prune(&mut self, live: &SettingsView) {
-        self.edits.prune(live);
+        self.edits.prune_except(live, &self.pending);
     }
 
     /// «Сбросить»: forget every edit.
@@ -47,9 +50,29 @@ impl SettingsDraft {
         patch
     }
 
+    /// Reserve exactly the fields being submitted before the save task can yield.
+    pub(super) fn begin_save(&mut self, live: &SettingsView) -> Option<SettingsPatch> {
+        if !self.pending.is_empty() {
+            return None;
+        }
+        let sent = self.to_save(live);
+        if sent.is_empty() {
+            return None;
+        }
+        self.pending = sent.fields();
+        Some(sent)
+    }
+
     /// After a successful save of `sent`: those edits are now live.
     pub fn saved(&mut self, sent: &SettingsPatch) {
+        self.pending.clear();
         self.edits.forget(sent);
+    }
+
+    /// Keep unsaved changes retryable, but don't pin a reverted edit to the current value.
+    pub(super) fn save_failed(&mut self, live: &SettingsView) {
+        self.pending.clear();
+        self.prune(live);
     }
 }
 
@@ -167,6 +190,59 @@ mod tests {
         let mut saved = live.clone();
         patch.apply_to(&mut saved);
         assert!(saved.smart_ru_split && saved.stealth_mode);
+    }
+
+    #[test]
+    fn only_sent_fields_keep_reversals_when_an_unrelated_live_update_arrives() {
+        let mut live = live();
+        let mut draft = SettingsDraft::default();
+        assert!(draft.begin_save(&live).is_none());
+        draft.edit(&live, |p| {
+            p.leak_protection = Some(false);
+            p.check_interval_ms = Some(2_000);
+            p.proxy_override = Some("  host  ".into());
+        });
+        let sent = draft.begin_save(&live).unwrap();
+        draft.edit(&live, |p| {
+            p.leak_protection = Some(true);
+            p.check_interval_ms = Some(3_000);
+            p.autopilot = Some(false);
+        });
+        assert!(draft.begin_save(&live).is_none(), "one save at a time");
+        draft.edit(&live, |p| p.autopilot = Some(true));
+        live.autopilot = false;
+        draft.prune(&live); // watched update while the write is still pending
+        sent.apply_to(&mut live);
+        live.proxy_override = "host".into(); // normalized backend result
+        draft.saved(&sent);
+        assert!(draft.view(&live).leak_protection);
+        assert_eq!(draft.view(&live).check_interval_ms, 3_000);
+        assert!(!draft.view(&live).autopilot);
+        assert_eq!(draft.view(&live).proxy_override, "host");
+        assert_eq!(
+            draft.to_save(&live).fields(),
+            ["leak_protection", "check_interval_ms"]
+        );
+    }
+
+    #[test]
+    fn failed_save_releases_reversions_and_keeps_real_edits_retryable() {
+        let mut live = base();
+        let mut draft = SettingsDraft::default();
+        draft.edit(&live, |p| {
+            p.leak_protection = Some(true);
+            p.check_interval_ms = Some(60_000);
+        });
+        let _sent = draft.begin_save(&live).unwrap();
+        draft.edit(&live, |p| p.leak_protection = Some(false));
+        draft.save_failed(&live);
+        live.leak_protection = true; // changed elsewhere after failure
+        assert!(draft.view(&live).leak_protection);
+        let retry = draft.begin_save(&live).expect("retry");
+        assert_eq!(retry.fields(), ["check_interval_ms"]);
+        retry.apply_to(&mut live);
+        draft.saved(&retry);
+        assert_eq!(draft, SettingsDraft::default());
     }
 
     /// §7.1 'adopts a genuine external store change while the draft is clean'.

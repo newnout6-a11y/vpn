@@ -101,3 +101,94 @@ async fn an_elevated_app_works_in_process_without_a_line() {
     assert!(seen.shows(&text(&dom, "ui.settings.browser.apply")));
     assert!(seen.shows(&text(&dom, "killSwitch.addException")));
 }
+
+/// A real switch and both Save clicks in the settings page. The second edit
+/// restores the still-live value while the first write is waiting for its reply.
+#[tokio::test(start_paused = true)]
+async fn reverting_during_save_still_requires_the_next_explicit_save() {
+    use crate::test_support::{click, settle};
+    use dioxus::core::{AttributeValue, Mutation, Mutations};
+    use std::time::Duration;
+
+    crate::test_locales::init_locales();
+    dioxus::html::set_event_converter(Box::new(dioxus::html::SerializedHtmlEventConverter));
+    let demo = DemoSettingsApi::new("fresh", ThemeMode::default());
+    let api: Rc<dyn SettingsApi> = demo.clone();
+    let helper: Rc<dyn HelperApi> = Rc::new(DemoHelper::new(HelperScene::Missing));
+    let mut dom = VirtualDom::new(Root)
+        .with_root_context(api)
+        .with_root_context(helper);
+    let mut mount = Mutations::default();
+    dom.rebuild(&mut mount);
+    let label = text(&dom, "ui.settings.behaviour.tray");
+    let at = mount
+        .edits
+        .iter()
+        .position(|m| matches!(m, Mutation::CreateTextNode {value, ..} if value == &label))
+        .expect("tray switch label");
+    let target = mount.edits[..at]
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            Mutation::SetAttribute {
+                name: "for",
+                value: AttributeValue::Text(v),
+                ..
+            } => Some(v),
+            _ => None,
+        })
+        .expect("switch label's target");
+    let tray = mount
+        .edits
+        .iter()
+        .find_map(|m| match m {
+            Mutation::SetAttribute {
+                name: "id",
+                value: AttributeValue::Text(v),
+                id,
+                ..
+            } if v == target => Some(*id),
+            _ => None,
+        })
+        .expect("labelled button");
+
+    assert!(demo.live().minimize_to_tray);
+    click(&dom, tray);
+    let mut edits = Mutations::default();
+    dom.render_immediate(&mut edits);
+    let save = edits
+        .edits
+        .iter()
+        .find_map(|m| match m {
+            Mutation::SetAttribute {
+                name: "class",
+                value: AttributeValue::Text(v),
+                id,
+                ..
+            } if v.contains("is-primary") => Some(*id),
+            _ => None,
+        })
+        .expect("save button");
+    click(&dom, save);
+    settle(&mut dom, 3, 10).await;
+    click(&dom, tray);
+    settle(&mut dom, 3, 10).await;
+    assert!(
+        demo.live().minimize_to_tray,
+        "the first save is still pending"
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    settle(&mut dom, 6, 10).await;
+    assert!(
+        !demo.live().minimize_to_tray,
+        "only the first edit was saved"
+    );
+    click(&dom, save);
+    settle(&mut dom, 3, 10).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    settle(&mut dom, 6, 10).await;
+    assert!(
+        demo.live().minimize_to_tray,
+        "the second save restores the user's choice"
+    );
+}

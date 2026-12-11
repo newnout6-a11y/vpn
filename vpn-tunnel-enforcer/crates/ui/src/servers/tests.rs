@@ -23,6 +23,7 @@ use super::links_model::{LinkSchemes, QrCode};
 use super::live::{History, LiveCtl};
 use super::live_model::*;
 use super::model::*;
+use crate::test_support::click;
 
 type Reply<T> = oneshot::Receiver<AppResult<T>>;
 /// A key check's queued run: the stages and results it streams, then its held answer.
@@ -1100,15 +1101,6 @@ async fn render(dom: &mut VirtualDom) -> Seen {
         dom.render_immediate(&mut seen);
     }
     seen
-}
-
-/// A mouse click on `id`, as the webview would send it.
-fn click(dom: &VirtualDom, id: dioxus::core::ElementId) {
-    let data = dioxus::html::PlatformEventData::new(Box::new(
-        dioxus::html::SerializedMouseData::default(),
-    ));
-    let event = dioxus::core::Event::new(Rc::new(data) as Rc<dyn std::any::Any>, true);
-    dom.runtime().handle_event("click", event, id);
 }
 
 /// The TLS tricks row of the detail for a connected server, over the page's actions.
