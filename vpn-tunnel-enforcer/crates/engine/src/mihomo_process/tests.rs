@@ -241,3 +241,29 @@ fn closed_gate_and_sweep() {
         crate::test_locales::assert_localized(key);
     }
 }
+
+#[test]
+fn sweep_preserves_similar_but_unowned_names() {
+    let runs = TempDir::new("mihomo-home-ownership");
+    let other = [
+        "mihomo-backup",
+        "mihomo-0123456789abcdef0",
+        "mihomo-ABCDEF0123456789",
+        "mihomo-",
+    ];
+    for name in other {
+        let path = runs.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("sentinel"), b"keep").unwrap();
+    }
+    let old = runs.path().join("mihomo-0123456789abcdef");
+    std::fs::create_dir(&old).unwrap();
+    sweep_homes(runs.path());
+    assert!(!old.exists());
+    for name in other {
+        assert_eq!(
+            std::fs::read(runs.path().join(name).join("sentinel")).unwrap(),
+            b"keep"
+        );
+    }
+}

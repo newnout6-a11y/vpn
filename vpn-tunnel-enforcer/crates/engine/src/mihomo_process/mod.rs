@@ -39,6 +39,7 @@ pub const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Prefix of a per-run home dir under the runs root.
 const HOME_PREFIX: &str = "mihomo-";
+const HOME_ID_LEN: usize = 16;
 /// Pause between controller polls while it comes up.
 const POLL: Duration = Duration::from_millis(100);
 
@@ -94,9 +95,11 @@ struct RunHome(PathBuf);
 
 impl RunHome {
     fn create(root: &Path) -> io::Result<Self> {
-        let name = format!("{HOME_PREFIX}{}", &crate::ports::secret()[..16]);
+        let name = format!("{HOME_PREFIX}{}", &crate::ports::secret()[..HOME_ID_LEN]);
         let dir = root.join(name);
-        std::fs::create_dir_all(&dir)?;
+        std::fs::create_dir_all(root)?;
+        // Never take ownership of an existing directory, even on a name collision.
+        std::fs::create_dir(&dir)?;
         Ok(Self(dir))
     }
 
@@ -123,8 +126,18 @@ pub fn sweep_homes(root: &Path) {
         return;
     };
     for entry in entries.flatten() {
-        let stale = entry.file_name().to_string_lossy().starts_with(HOME_PREFIX);
-        if stale && entry.path().is_dir() {
+        // Only a directory in our exact generated format is a stale home.
+        let name = entry.file_name();
+        let stale = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(HOME_PREFIX))
+            .is_some_and(|id| {
+                id.len() == HOME_ID_LEN
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            });
+        if stale && entry.file_type().is_ok_and(|t| t.is_dir()) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
