@@ -57,6 +57,13 @@ impl PolicyRegistry for Hklm {
 /// Step 5, registry part (writes need elevation). Values are handled independently, in order.
 pub(crate) fn restore(journals: &Journals, reg: &dyn PolicyRegistry) -> StepRecord {
     let step = StepId::DnsPolicy;
+    if journals.adapters.unavailable() {
+        return StepRecord::new(
+            step,
+            Outcome::Failed,
+            "adapter journal temporarily unreadable; policy kept",
+        );
+    }
     let Slot::Valid(journal) = &journals.adapters else {
         // Without a journal the original values are unknown: report only (spec §6.6).
         return StepRecord::new(

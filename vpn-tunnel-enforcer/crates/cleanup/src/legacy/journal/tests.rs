@@ -375,3 +375,102 @@ fn timestamps_respect_both_safe_integer_bounds() {
         );
     }
 }
+
+#[test]
+fn a_locked_journal_is_retryable_instead_of_missing() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = temp_root("locked");
+    let root = dir.path();
+    write(root, FIREWALL, &firewall(json!({})));
+    write(
+        root,
+        POLICY,
+        &json!({"schemaVersion": 1, "owner": "VPNTE", "strictMode": false}),
+    );
+    let path = root.join("manifests").join(FIREWALL);
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    let trust_all = |_: &Path, _: bool| Ok(());
+    let j = Journals::read(root, &trust_all);
+    assert_eq!(j.record().outcome, Outcome::Failed);
+    assert!(j.record().detail.contains(FIREWALL));
+    assert!(j.profiles_pending());
+    assert!(j.firewall.valid().is_none());
+    assert_eq!(j.policy, Slot::Valid(false));
+    drop(held);
+    let restored = Journals::read(root, &trust_all);
+    assert_eq!(restored.record().outcome, Outcome::Done);
+    assert!(restored.firewall.valid().is_some());
+    assert!(!restored.profiles_pending());
+}
+
+#[test]
+fn temporary_trust_read_errors_do_not_burn_the_recovery_marker() {
+    let dir = temp_root("busy-root");
+    let root = dir.path();
+    write(root, FIREWALL, &firewall(json!({})));
+    for problem in [Untrusted::Missing, Untrusted::Unreadable] {
+        for is_folder in [true, false] {
+            let busy = |_: &Path, dir: bool| {
+                if dir == is_folder {
+                    Err(problem)
+                } else {
+                    Ok(())
+                }
+            };
+            let j = Journals::read(root, &busy);
+            assert_eq!(j.record().outcome, Outcome::Failed);
+            assert!(j.firewall.valid().is_none());
+        }
+    }
+    let untrusted = Journals::read(root, &|_, _| Err(Untrusted::Owner));
+    assert_eq!(untrusted.record().outcome, Outcome::Skipped);
+    let ready = Journals::read(root, &|_, _| Ok(()));
+    assert_eq!(ready.record().outcome, Outcome::Done);
+}
+
+#[test]
+fn one_busy_input_preserves_readable_neighbours_and_retries_only_its_operation() {
+    let dir = temp_root("busy-input");
+    let root = dir.path();
+    write(root, FIREWALL, &firewall(json!({})));
+    write(
+        root,
+        POLICY,
+        &json!({"schemaVersion":1,"owner":"VPNTE","strictMode":false}),
+    );
+    write(
+        root,
+        ADAPTERS,
+        &lockdown(json!([adapter(GUID_A)]), json!({})),
+    );
+    for name in [FIREWALL, POLICY, ADAPTERS] {
+        let path = root.join("manifests").join(name);
+        let trust = |p: &Path, _: bool| {
+            if p == path {
+                Err(Untrusted::Unreadable)
+            } else {
+                Ok(())
+            }
+        };
+        let j = Journals::read(root, &trust);
+        assert_eq!(j.record().outcome, Outcome::Failed);
+        assert_eq!(j.profiles_pending(), name != ADAPTERS);
+        assert_eq!(j.adapters.unavailable(), name == ADAPTERS);
+        assert_eq!(j.firewall.valid().is_some(), name != FIREWALL);
+        assert_eq!(j.policy.valid().is_some(), name != POLICY);
+        assert_eq!(j.adapters.valid().is_some(), name != ADAPTERS);
+    }
+    let large = root.join("manifests").join(POLICY);
+    std::fs::File::create(large)
+        .unwrap()
+        .set_len(MAX_BYTES + 1)
+        .unwrap();
+    let j = Journals::read(root, &|_, _| Ok(()));
+    assert!(matches!(j.policy, Slot::Rejected(_)));
+    assert_eq!(j.record().outcome, Outcome::Skipped);
+    assert!(!j.profiles_pending());
+}

@@ -7,6 +7,7 @@
 mod adapters;
 mod firewall;
 
+use std::io::{self, Read};
 use std::net::IpAddr;
 use std::path::Path;
 
@@ -34,12 +35,19 @@ pub(crate) type Trust<'a> = &'a dyn Fn(&Path, bool) -> Result<(), Untrusted>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Slot<T> {
     Absent,
+    /// A read/share/metadata failure is neither absence nor a permanent refusal.
+    /// Retry this journal; do not infer a fallback from the failed read.
+    Unavailable,
     Valid(T),
     /// Present but never to be acted on: untrusted, corrupt, unsupported or invalid.
     Rejected(String),
 }
 
 impl<T> Slot<T> {
+    pub(crate) fn unavailable(&self) -> bool {
+        matches!(self, Self::Unavailable)
+    }
+
     pub(crate) fn valid(&self) -> Option<&T> {
         match self {
             Slot::Valid(v) => Some(v),
@@ -70,18 +78,20 @@ impl Journals {
     /// Reads every journal under `root\manifests` (`root` = `%ProgramData%\VPNTE`).
     pub(crate) fn read(root: &Path, trust: Trust) -> Self {
         let dir = root.join("manifests");
-        let dir_problem = match dir.is_dir() {
-            true => trust(root, true).and_then(|()| trust(&dir, true)).err(),
-            false => None,
-        };
-        let load = |name| load(&dir, name, dir_problem, trust);
+        let folder = check_folder(root, &dir, trust);
+        let load = |name| load(&dir, name, folder, trust);
         Journals {
             firewall: load(FIREWALL).and_then(parse_firewall),
             adapters: load(ADAPTERS).and_then(parse_adapters),
             policy: load(POLICY).and_then(|o| bool_field(&o, "strictMode")),
             tun_owner: load(TUN_OWNER).and_then(parse_tun_owner),
-            dir_problem,
+            dir_problem: folder.err(),
         }
+    }
+
+    /// Either record can affect the decision to reset or restore the profiles.
+    pub(crate) fn profiles_pending(&self) -> bool {
+        self.firewall.unavailable() || self.policy.unavailable()
     }
 
     /// The old strict mode was on (spec §6.6 step 2): its boot task may have set Windows
@@ -97,7 +107,12 @@ impl Journals {
                 "manifests folder not trusted ({}): journals ignored",
                 problem.reason()
             );
-            return StepRecord::new(StepId::Journals, Outcome::Skipped, detail);
+            let outcome = if problem.retryable() {
+                Outcome::Failed
+            } else {
+                Outcome::Skipped
+            };
+            return StepRecord::new(StepId::Journals, outcome, detail);
         }
         let slots = [
             (FIREWALL, rejection(&self.firewall)),
@@ -109,16 +124,24 @@ impl Journals {
             .iter()
             .filter_map(|(name, r)| r.map(|why| format!("{name}: {why}")))
             .collect();
-        match rejected.is_empty() {
-            true => StepRecord::new(StepId::Journals, Outcome::Done, "journals read"),
-            false => StepRecord::new(StepId::Journals, Outcome::Skipped, rejected.join("; ")),
-        }
+        let outcome = if self.profiles_pending()
+            || self.adapters.unavailable()
+            || self.tun_owner.unavailable()
+        {
+            Outcome::Failed
+        } else if rejected.is_empty() {
+            return StepRecord::new(StepId::Journals, Outcome::Done, "journals read");
+        } else {
+            Outcome::Skipped
+        };
+        StepRecord::new(StepId::Journals, outcome, rejected.join("; "))
     }
 }
 
 fn rejection<T>(slot: &Slot<T>) -> Option<&str> {
     match slot {
         Slot::Rejected(why) => Some(why),
+        Slot::Unavailable => Some("temporarily unreadable"),
         _ => None,
     }
 }
@@ -127,6 +150,7 @@ impl Slot<Map<String, Value>> {
     fn and_then<T>(self, parse: impl FnOnce(Map<String, Value>) -> Result<T, String>) -> Slot<T> {
         match self {
             Slot::Absent => Slot::Absent,
+            Slot::Unavailable => Slot::Unavailable,
             Slot::Rejected(why) => Slot::Rejected(why),
             Slot::Valid(obj) => match parse(obj) {
                 Ok(v) => Slot::Valid(v),
@@ -136,31 +160,59 @@ impl Slot<Map<String, Value>> {
     }
 }
 
+/// Check each parent before looking up its contents. Only NotFound is
+/// absence; a folder that goes away between metadata and trust is retried.
+fn check_folder(root: &Path, dir: &Path, trust: Trust) -> Result<bool, Untrusted> {
+    for path in [root, dir] {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => trust(path, true)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(Untrusted::Unreadable),
+        }
+    }
+    Ok(true)
+}
+
 /// Reads one journal through the trust check and checks its envelope.
 fn load(
     dir: &Path,
     name: &str,
-    dir_problem: Option<Untrusted>,
+    folder: Result<bool, Untrusted>,
     trust: Trust,
 ) -> Slot<Map<String, Value>> {
-    let path = dir.join(name);
-    if std::fs::symlink_metadata(&path).is_err() {
-        return Slot::Absent;
+    match folder {
+        Ok(false) => return Slot::Absent,
+        Err(problem) if problem.retryable() => return Slot::Unavailable,
+        Err(problem) => {
+            return Slot::Rejected(format!("folder not trusted ({})", problem.reason()));
+        }
+        Ok(true) => {}
     }
-    if let Some(problem) = dir_problem {
-        return Slot::Rejected(format!("folder not trusted ({})", problem.reason()));
+    let path = dir.join(name);
+    if let Err(e) = std::fs::symlink_metadata(&path) {
+        return if e.kind() == io::ErrorKind::NotFound {
+            Slot::Absent
+        } else {
+            Slot::Unavailable
+        };
     }
     if let Err(problem) = trust(&path, false) {
-        return Slot::Rejected(format!("not trusted ({})", problem.reason()));
+        return if problem.retryable() {
+            Slot::Unavailable
+        } else {
+            Slot::Rejected(format!("not trusted ({})", problem.reason()))
+        };
     }
-    match std::fs::metadata(&path) {
-        Ok(m) if m.len() > MAX_BYTES => return Slot::Rejected("larger than 1 MiB".into()),
-        Ok(_) => {}
-        Err(_) => return Slot::Rejected("unreadable".into()),
+    let mut bytes = Vec::new();
+    if std::fs::File::open(&path)
+        .and_then(|f| f.take(MAX_BYTES + 1).read_to_end(&mut bytes))
+        .is_err()
+    {
+        return Slot::Unavailable;
     }
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Slot::Rejected("unreadable".into());
-    };
+    if bytes.len() as u64 > MAX_BYTES {
+        return Slot::Rejected("larger than 1 MiB".into());
+    }
     parse_envelope(&bytes)
 }
 

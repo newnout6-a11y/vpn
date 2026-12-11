@@ -255,6 +255,11 @@ fn profile_type(profile: FwProfile) -> NET_FW_PROFILE_TYPE2 {
 pub(crate) fn clean_kill_switch(journals: &Journals, report: &mut CleanupReport) -> StepRecord {
     let step = StepId::Firewall;
     let failed = |detail: String| StepRecord::new(step, Outcome::Failed, detail);
+    if journals.profiles_pending() {
+        return failed(
+            "firewall journal or policy temporarily unreadable; profiles and rules kept".into(),
+        );
+    }
     let policy = match Policy::open() {
         Ok(p) => p,
         Err(e) => return failed(format!("Windows Firewall unavailable: {e}")),

@@ -106,7 +106,15 @@ pub(crate) struct Replayed {
 pub(crate) fn restore(journals: &Journals) -> Replayed {
     match &journals.adapters {
         Slot::Valid(journal) => replay(journal),
-        _ => heuristic(),
+        Slot::Unavailable => Replayed {
+            record: StepRecord::new(
+                StepId::Adapters,
+                Outcome::Failed,
+                "adapter journal temporarily unreadable; settings kept",
+            ),
+            journal_done: false,
+        },
+        Slot::Absent | Slot::Rejected(_) => heuristic(),
     }
 }
 

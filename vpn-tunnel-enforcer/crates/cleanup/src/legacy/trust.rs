@@ -36,6 +36,12 @@ pub(crate) enum Untrusted {
 }
 
 impl Untrusted {
+    /// Called only after metadata proved the path existed. If it disappeared
+    /// mid-read or Windows could not return a descriptor, retry next time.
+    pub(crate) fn retryable(self) -> bool {
+        matches!(self, Untrusted::Missing | Untrusted::Unreadable)
+    }
+
     pub(crate) fn reason(self) -> &'static str {
         match self {
             Untrusted::Missing => "missing",
