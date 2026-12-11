@@ -132,6 +132,8 @@ impl TrafficHistory {
         let mut changed = false;
         if s.started_at.is_some() && s.started_at != self.session {
             self.session = s.started_at;
+            // A coalesced stop/start can reuse the previous rate and wall-clock stamp.
+            self.last = None;
             if self.samples.iter().any(|&v| v != 0.0) {
                 self.samples.iter_mut().for_each(|v| *v = 0.0);
                 changed = true;
@@ -305,5 +307,20 @@ mod tests {
         );
         assert_eq!(h.hover_msg(0).unwrap().args[1].1, "47");
         assert_eq!(h.hover_msg(HISTORY), None);
+    }
+
+    #[test]
+    fn session_boundary_starts_with_a_sample_even_if_the_timestamp_and_rate_repeat() {
+        let mut h = TrafficHistory::new();
+        let first = sample(10_003, true, 125_000.0);
+        let next = TrafficSample {
+            started_at: Some(10_002),
+            ..first
+        };
+        assert!(h.observe(&first));
+        assert!(h.observe(&next));
+        assert_eq!(h.samples().last(), Some(1.0));
+        assert_eq!(h.samples().filter(|v| *v > 0.0).count(), 1);
+        assert!(!h.observe(&next));
     }
 }

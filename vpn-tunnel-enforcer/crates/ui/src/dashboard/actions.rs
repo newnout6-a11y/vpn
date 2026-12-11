@@ -138,7 +138,7 @@ impl Dash {
                 tracing::warn!(error = %err, "copying the exit address failed");
                 return;
             }
-            let at = Instant::now();
+            let at = (ip, Instant::now());
             copied.set(Some(at));
             tokio::time::sleep(Duration::from_millis(COPIED_MS)).await;
             if *copied.peek() == Some(at) {

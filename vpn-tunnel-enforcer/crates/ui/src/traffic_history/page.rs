@@ -178,7 +178,7 @@ fn DomainList(rows: Arc<[DomainRow]>, query: String, tunnel_up: bool) -> Element
     rsx! {
         div { class: "traffic-summary",
             span { "{total}" }
-            if down + up > 0 {
+            if down != 0 || up != 0 {
                 span { class: "swiss-mono", "↓ {format_bytes(down)} · ↑ {format_bytes(up)}" }
             }
             if truncated {
@@ -268,5 +268,39 @@ fn DomainItem(row: DomainRow) -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::traffic_history::{TrafficHistoryApi, demo};
+    use std::rc::Rc;
+
+    fn saturated_list() -> Element {
+        use_context_provider(|| {
+            Rc::new(demo::DemoTrafficHistory::new("empty", 0)) as Rc<dyn TrafficHistoryApi>
+        });
+        Toasts::use_provider();
+        use_context_provider(|| PageTz(TimeZone::UTC));
+        let mut rows = demo::generated(1_800_000_000_000, 1);
+        rows[0].bytes_down = u64::MAX;
+        rows[0].bytes_up = 1;
+        rsx! { DomainList { rows: Arc::<[DomainRow]>::from(rows), query: String::new(), tunnel_up: true } }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_boundary_byte_summary_stays_visible_at_saturation() {
+        crate::test_locales::init_locales();
+        let mut dom = VirtualDom::new(saturated_list);
+        let seen = crate::test_support::shown(&mut dom).await;
+        assert_eq!(
+            seen.texts
+                .iter()
+                .filter(|text| text.starts_with('↓'))
+                .count(),
+            2,
+            "summary and row"
+        );
     }
 }

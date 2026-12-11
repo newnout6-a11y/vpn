@@ -149,8 +149,8 @@ fn Harness() -> Element {
     rsx! {}
 }
 
-fn mount(view: DashboardView) -> (VirtualDom, Probe) {
-    let probe = Probe {
+fn make_probe(view: DashboardView) -> Probe {
+    Probe {
         api: Rc::new(GateApi {
             tx: watch::Sender::new(view),
             calls: RefCell::new(Vec::new()),
@@ -160,7 +160,11 @@ fn mount(view: DashboardView) -> (VirtualDom, Probe) {
         }),
         dash: Rc::new(RefCell::new(None)),
         toasts: Rc::new(RefCell::new(None)),
-    };
+    }
+}
+
+fn mount(view: DashboardView) -> (VirtualDom, Probe) {
+    let probe = make_probe(view);
     let mut dom = VirtualDom::new(gate_root).with_root_context(probe.clone());
     dom.rebuild_in_place();
     (dom, probe)
@@ -447,4 +451,66 @@ async fn pick_strip_cancel_ends_the_automatic_choice() {
     let shown = toasts(&dom, &probe);
     assert_eq!(shown.len(), 1);
     assert_eq!(shown[0].kind, ToastKind::Error);
+}
+
+#[tokio::test(start_paused = true)]
+async fn session_boundary_copy_feedback_stays_with_the_copied_ip() {
+    use crate::test_support::{Shown, click};
+    use dioxus::core::{AttributeValue, Mutation, Mutations};
+
+    fn root() -> Element {
+        let probe = use_context::<Probe>();
+        use_context_provider(|| probe.api.clone() as Rc<dyn DashboardApi>);
+        use crate::panels::demo::{DemoPanels, DemoScene};
+        use_context_provider(|| DemoPanels::handle(DemoScene::Disconnected).0);
+        Toasts::use_provider();
+        rsx! { Dashboard {} }
+    }
+
+    async fn changes(dom: &mut VirtualDom) -> Shown {
+        let mut seen = Shown::default();
+        for _ in 0..5 {
+            let _ = tokio::time::timeout(Duration::from_millis(20), dom.wait_for_work()).await;
+            dom.render_immediate(&mut seen);
+        }
+        seen
+    }
+
+    crate::test_locales::init_locales();
+    dioxus::html::set_event_converter(Box::new(dioxus::html::SerializedHtmlEventConverter));
+    let mut view = state(connected());
+    view.exit.ip = Some([198, 51, 100, 23].into());
+    let probe = make_probe(view);
+    let mut dom = VirtualDom::new(root).with_root_context(probe.clone());
+    let mut mounted = Mutations::default();
+    dom.rebuild(&mut mounted);
+    let copy = dom.in_runtime(|| crate::lang::translate_now("dashboard.swissCopy", &[]));
+    let button = mounted
+        .edits
+        .iter()
+        .find_map(|m| match m {
+            Mutation::SetAttribute {
+                name: "title",
+                value: AttributeValue::Text(v),
+                id,
+                ..
+            } if v == &copy => Some(*id),
+            _ => None,
+        })
+        .expect("address button");
+    click(&dom, button);
+    let copied = changes(&mut dom).await;
+    assert_eq!(calls(&probe), ["copy 198.51.100.23"]);
+    assert!(
+        copied.has("class", "swiss-ip-copy is-copied"),
+        "{:?}",
+        copied.attrs
+    );
+    probe
+        .api
+        .tx
+        .send_modify(|v| v.exit.ip = Some([198, 51, 100, 24].into()));
+    let rotated = changes(&mut dom).await;
+    assert!(rotated.shows("198.51.100.24"));
+    assert!(rotated.shows(&copy), "the new address wasn't copied");
 }

@@ -84,8 +84,11 @@ impl HomeIp {
             self.exits.insert(public);
             return self.last;
         }
-        let settled_off = !connected && conn.busy().is_none() && conn.switching.is_none();
-        let leaking = connected && exit.leak;
+        // A fault is not evidence that the tunnel is down. Likewise, the
+        // monitor may still be showing the previous exit during a switch.
+        let settled_off =
+            conn.state == crate::swiss::TunnelState::Disconnected && !conn.swiss_busy();
+        let leaking = connected && !conn.swiss_busy() && exit.leak;
         if (settled_off || leaking) && exit.vpn_ip != Some(public) && !self.exits.contains(&public)
         {
             self.last = Some(public);
@@ -317,5 +320,44 @@ mod tests {
         );
         assert_eq!(best_index([(Some(5), Offline), (None, Online)]), None);
         assert_eq!(best_index(Vec::new()), None);
+    }
+
+    #[test]
+    fn session_boundary_faults_are_not_a_settled_disconnect() {
+        for state in [
+            TunnelState::Error,
+            TunnelState::Blocked,
+            TunnelState::Unknown,
+        ] {
+            let mut home = HomeIp::new();
+            home.observe(&off(), &seen(Some(HOME), None, false));
+            let uncertain = ConnView { state, ..off() };
+            assert_eq!(
+                home.observe(&uncertain, &seen(Some(EXIT), None, false)),
+                Some(ip(HOME)),
+                "{state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_boundary_transient_leak_does_not_replace_the_home_address() {
+        for conn in [
+            ConnView {
+                switching: Some("Other".into()),
+                ..on()
+            },
+            ConnView {
+                cancelling: true,
+                ..on()
+            },
+        ] {
+            let mut home = HomeIp::new();
+            assert_eq!(home.observe(&conn, &seen(Some(EXIT), None, true)), None);
+            assert_eq!(
+                home.observe(&on(), &seen(Some(HOME), Some(EXIT), true)),
+                Some(ip(HOME))
+            );
+        }
     }
 }

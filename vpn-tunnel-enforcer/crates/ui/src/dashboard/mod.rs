@@ -230,8 +230,8 @@ struct Dash {
     release: JobSlot<()>,
     /// «Вернуть» of the system-proxy line in flight.
     reclaim: JobSlot<()>,
-    /// When the exit address was last copied (shows «скопировано» for [`COPIED_MS`]).
-    copied: Signal<Option<Instant>>,
+    /// Last address copied and when. A replacement IP was not copied.
+    copied: Signal<Option<(IpAddr, Instant)>>,
     /// The `role=status` caption: the power button's description (D-02).
     caption_id: String,
 }

@@ -267,7 +267,10 @@ fn ExitBlock(
         }
     }));
     let line = exit_line(&conn, &exit, check.as_ref(), now());
-    let copied = dash.copied.read().is_some();
+    let copied = dash
+        .copied
+        .read()
+        .is_some_and(|(ip, _)| Some(ip) == line.ip);
     let sub = &line.sub;
     let text = if sub.dash {
         format!("— {}", tr(&sub.text))
