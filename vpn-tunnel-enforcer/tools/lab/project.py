@@ -302,6 +302,16 @@ def project(root, dest):
                             if not line.startswith("windows = ")) + "\n")
     (probes / "discipline/mod.rs").write_text("mod budget;\npub use budget::*;\n")
     project_netmode(core, probes)
+    # Classification only: neither the resolver nor a live site is used.
+    with (probes / "lib.rs").open("a") as mod:
+        mod.write("#[cfg(test)] pub mod availability;\n")
+    avail = probes / "availability/mod.rs"
+    avail.write_text("mod geo_block;\nmod report;\nmod verdict;\nmod target;\nmod tests;\n"
+                     "use geo_block::*;\nuse report::*;\nuse verdict::*;\n"
+                     + between(avail, "/// Score each side independently", "fn failed("))
+    tests = avail.with_name("tests.rs")
+    tests.write_text("use super::*;\nuse serde_json::Value;\n"
+                     + between(tests, "/// Russian text of a key", "const PAGE:"))
     speed = probes / "speedtest/mod.rs"
     src = between(speed, "mod dials;", "/// Runs a test as the `speed-test`")
     omit = ("mod history;", "pub use history::", "use vpnte_core::store::",
