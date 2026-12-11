@@ -5,13 +5,18 @@
 //! only while the value still holds what the old app wrote, so the normal rollback puts the old
 //! baseline back.
 use std::collections::HashMap;
+#[cfg(test)]
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vpnte_base::Msg;
 use vpnte_core::store::{Document, Store};
+
+mod evidence;
+pub use evidence::can_retire_browser;
+use evidence::{BrowserProof, small_file};
 
 use super::admissible;
 use super::browser::{WEBRTC_POLICY, canonical_key};
@@ -31,11 +36,14 @@ const MAX_FILE: u64 = 1 << 20;
 pub struct HardeningDoc {
     #[serde(default)]
     pub legacy_imported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    browser_proof: Option<BrowserProof>,
 }
 
 impl Document for HardeningDoc {
     const FILE: &'static str = "hardening.json";
     const VERSION: u32 = 1;
+    const MAX_BYTES: Option<u64> = Some(MAX_FILE);
 }
 
 /// Where the old app kept its manifests.
@@ -54,12 +62,12 @@ impl LegacySources {
         let program_data =
             env_dir("ProgramData").unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
         Self {
-            browser_manifest: Some(
-                legacy_dir.join(r"browser-hardening\latest-browser-hardening.json"),
-            ),
+            browser_manifest: Some(evidence::manifest_path(legacy_dir)),
             location_manifest: Some(
                 program_data
-                    .join(r"VPN-Tunnel-Enforcer\privacy-backups\latest-location-backup.json"),
+                    .join("VPN-Tunnel-Enforcer")
+                    .join("privacy-backups")
+                    .join("latest-location-backup.json"),
             ),
         }
     }
@@ -72,6 +80,8 @@ pub struct LegacyReport {
     pub adopted: usize,
     /// For the user: old changes this import cannot put back by itself.
     pub notices: Vec<Msg>,
+    /// A journal/marker failure: do not publish an outer completion marker.
+    pub retry: bool,
 }
 
 /// One value line of an export, as far as we care.
@@ -87,39 +97,67 @@ enum RegLine {
 fn reg_text(bytes: &[u8]) -> Option<String> {
     let text = match bytes.strip_prefix(&[0xFF, 0xFE]) {
         Some(utf16) => {
-            let units: Vec<u16> = utf16
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|pair| u16::from_le_bytes(*pair))
-                .collect();
-            String::from_utf16_lossy(&units)
+            let (pairs, extra) = utf16.as_chunks::<2>();
+            if !extra.is_empty() {
+                return None;
+            }
+            let units: Vec<u16> = pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
+            String::from_utf16(&units).ok()?
         }
-        None => String::from_utf8_lossy(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes))
-            .into_owned(),
+        None => std::str::from_utf8(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes))
+            .ok()?
+            .to_owned(),
     };
-    text.trim_start()
-        .starts_with("Windows Registry Editor Version 5.00")
-        .then_some(text)
+    if text.contains('\0') || text.lines().next()?.trim() != "Windows Registry Editor Version 5.00"
+    {
+        return None;
+    }
+    Some(text)
 }
 
 /// The values of exactly the section `[section]` (ASCII case-insensitive), names lower-cased;
 /// `None` when the section is missing. A subkey (`…\location\<app>`, with its own `"Value"`) is
 /// another section, which is why the old exports are this large (LP:242-250).
 fn section_values(text: &str, section: &str) -> Option<HashMap<String, RegLine>> {
+    // A cut-off last line can hide a value. Never turn it into absence.
+    if !text.ends_with('\n') {
+        return None;
+    }
     let mut inside = false;
     let mut found = false;
+    let mut continued = false;
     let mut values = HashMap::new();
     for line in text.lines() {
         let trimmed = line.trim();
-        if let Some(name) = trimmed.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+        if inside && continued {
+            if trimmed.is_empty()
+                || !trimmed
+                    .bytes()
+                    .all(|c| c.is_ascii_hexdigit() || matches!(c, b',' | b'\\'))
+            {
+                return None;
+            }
+            continued = trimmed.ends_with('\\');
+        } else if let Some(header) = trimmed.strip_prefix('[') {
+            let name = header.strip_suffix(']')?;
             inside = name.eq_ignore_ascii_case(section);
+            if inside && found {
+                return None;
+            }
             found |= inside;
-        } else if inside && let Some((name, value)) = value_line(trimmed) {
-            values.entry(name.to_ascii_lowercase()).or_insert(value);
+        } else if inside && trimmed.starts_with('"') {
+            let (name, value) = value_line(trimmed)?;
+            continued = trimmed.ends_with('\\');
+            if values.insert(name.to_ascii_lowercase(), value).is_some() {
+                return None;
+            }
+        } else if inside && trimmed.starts_with("@=") {
+            continued = trimmed.ends_with('\\');
+        } else if inside && !trimmed.is_empty() && !trimmed.starts_with(';') {
+            return None;
         }
     }
-    found.then_some(values)
+    (found && !continued).then_some(values)
 }
 
 /// `"name"="text"` / `"name"=dword:0000001` / `"name"=<other type>`; anything else is `None`.
@@ -146,56 +184,15 @@ fn quoted(s: &str) -> Option<(String, &str)> {
     let mut chars = s.char_indices();
     while let Some((i, c)) = chars.next() {
         match c {
-            '\\' => out.push(chars.next()?.1),
+            '\\' => match chars.next()?.1 {
+                c @ ('\\' | '"') => out.push(c),
+                _ => return None,
+            },
             '"' => return Some((out, &s[i + 1..])),
             c => out.push(c),
         }
     }
     None
-}
-
-/// A small plain file (no symlink), else `None`.
-fn small_file(path: &Path) -> Option<Vec<u8>> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    (meta.is_file() && meta.len() <= MAX_FILE)
-        .then(|| fs::read(path).ok())
-        .flatten()
-}
-
-fn read_manifest(path: &Path) -> Option<Value> {
-    let bytes = small_file(path)?;
-    let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-    match serde_json::from_slice(json) {
-        Ok(doc) => Some(doc),
-        Err(e) => {
-            tracing::warn!(error = %e, "old hardening manifest unreadable; ignored");
-            None
-        }
-    }
-}
-
-/// The export a manifest names, read only when it lies inside the manifest's own directory:
-/// absolute, no `..`, a `.reg` plain file.
-fn export_text(path: &str, manifest: &Path) -> Option<String> {
-    let path = Path::new(path);
-    let lower = |p: &Path| -> Vec<String> {
-        p.components()
-            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
-            .collect()
-    };
-    let (file, dir) = (lower(path), lower(manifest.parent()?));
-    let inside = path.is_absolute()
-        && !path.components().any(|c| c == Component::ParentDir)
-        && path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("reg"))
-        && file.len() > dir.len()
-        && file.starts_with(&dir);
-    if !inside {
-        tracing::warn!("old registry export outside its backup folder; ignored");
-        return None;
-    }
-    reg_text(&small_file(path)?)
 }
 
 fn root_name(hive: RegHive) -> &'static str {
@@ -239,7 +236,16 @@ fn adopt(
     baseline: Option<Val>,
     created: bool,
 ) -> Result<Option<Record>, ()> {
-    if sys.read(&target).ok().as_ref() != Some(&ours) {
+    if matches!(
+        target,
+        Target::Reg {
+            hive: RegHive::Hkcu,
+            ..
+        }
+    ) {
+        sys.check_user().map_err(|_| ())?;
+    }
+    if sys.read(&target).map_err(|_| ())? != ours || baseline.as_ref() == Some(&ours) {
         return Ok(None); // put back or changed since: not ours any more
     }
     match baseline {
@@ -257,60 +263,62 @@ fn adopt(
 
 /// Records from the browser manifest (`registryBackups`); its `fileBackups` (Chromium
 /// `Preferences`, Firefox `user.js`) are not edited any more and only reported.
-fn browser_records(manifest: &Path, sys: &dyn System, out: &mut Vec<Record>) -> Vec<Msg> {
-    let Some(doc) = read_manifest(manifest) else {
-        return Vec::new();
+fn browser_records(
+    manifest: &Path,
+    sys: &dyn System,
+    out: &mut Vec<Record>,
+    notices: &mut Vec<Msg>,
+) -> Option<BrowserProof> {
+    let inputs = match small_file(manifest).and_then(|raw| {
+        raw.map(|bytes| evidence::browser_inputs(manifest, &bytes))
+            .transpose()
+    }) {
+        Ok(input) => input?,
+        Err(_) => {
+            notices.push(Msg::new("automation.hardening.legacy.browserLeftover"));
+            return None;
+        }
     };
     let ours = Val::Sz(WEBRTC_POLICY.1.to_owned());
+    let start = out.len();
     let mut leftover = false;
-    let backups = doc.get("registryBackups").and_then(Value::as_array);
-    for backup in backups.into_iter().flatten() {
-        let key = backup.get("key").and_then(Value::as_str);
-        let Some((hive, key)) = key
-            .and_then(split_hive)
-            .and_then(|(hive, key)| Some((hive, canonical_key(key)?)))
-        else {
-            continue;
-        };
-        // The old app never wrote a key whose prior state it could not save (BH:205-216, 277-281).
-        if backup.get("safeToModify").and_then(Value::as_bool) == Some(false) {
-            continue;
-        }
-        let export = backup.get("backupPath").and_then(Value::as_str);
-        let baseline = match export {
-            // Export failed because nothing was there: confirmed absent.
-            None => Some(Val::Absent),
-            Some(path) => export_text(path, manifest)
-                .and_then(|text| section_values(&text, &format!(r"{}\{key}", root_name(hive))))
-                .and_then(|values| exported(&values, WEBRTC_POLICY.0, false)),
-        };
-        let target = Target::Reg {
-            hive,
-            key: key.to_owned(),
-            name: WEBRTC_POLICY.0.to_owned(),
-        };
-        let created = export.is_none();
+    for (target, baseline) in inputs.records {
         match adopt(
             sys,
             Feature::BrowserWebRtc,
             target,
             ours.clone(),
             baseline,
-            created,
+            false,
         ) {
             Ok(record) => out.extend(record),
             Err(()) => leftover = true,
         }
     }
-    let mut notices = Vec::new();
     if leftover {
         notices.push(Msg::new("automation.hardening.legacy.browserLeftover"));
     }
-    let files = doc.get("fileBackups").and_then(Value::as_array);
-    if files.is_some_and(|f| !f.is_empty()) {
+    if inputs.files {
         notices.push(Msg::new("automation.hardening.legacy.browserFiles"));
     }
-    notices
+    if leftover {
+        return None;
+    }
+    let mut proof = inputs.proof?;
+    proof.journal = out.len() > start;
+    Some(proof)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocationManifest {
+    #[serde(default)]
+    schema_version: u32,
+    created_at: u64,
+    hkcu_key_existed: bool,
+    hklm_key_existed: bool,
+    hkcu_backup: Value,
+    hklm_backup: Value,
 }
 
 /// Records from the location manifest: the consent, and the two machine policies only in an
@@ -319,9 +327,22 @@ fn browser_records(manifest: &Path, sys: &dyn System, out: &mut Vec<Record>) -> 
 /// elevated branch reads it: a value that was already there before the old app (an
 /// administrator's policy) is nobody's leftover.
 fn location_records(manifest: &Path, sys: &dyn System, out: &mut Vec<Record>) -> Vec<Msg> {
-    let Some(doc) = read_manifest(manifest) else {
-        return Vec::new();
+    let invalid = || vec![Msg::new("automation.hardening.legacy.locationLeftover")];
+    let bytes = match small_file(manifest) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Vec::new(),
+        Err(_) => return invalid(),
     };
+    let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    if json.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{') {
+        return invalid();
+    }
+    let Ok(doc) = serde_json::from_slice::<LocationManifest>(json) else {
+        return invalid();
+    };
+    if doc.schema_version != 0 || doc.created_at == 0 {
+        return invalid();
+    }
     let mut leftover = false;
     let mut machine_policy = false;
     for (feature, target, ours) in location::old_plan() {
@@ -329,21 +350,23 @@ fn location_records(manifest: &Path, sys: &dyn System, out: &mut Vec<Record>) ->
             continue;
         };
         let (backup, existed) = match hive {
-            RegHive::Hkcu => ("hkcuBackup", "hkcuKeyExisted"),
-            RegHive::Hklm => ("hklmBackup", "hklmKeyExisted"),
+            RegHive::Hkcu => (&doc.hkcu_backup, doc.hkcu_key_existed),
+            RegHive::Hklm => (&doc.hklm_backup, doc.hklm_key_existed),
         };
-        let existed = doc.get(existed).and_then(Value::as_bool);
-        let baseline = if existed == Some(false) {
-            Some(Val::Absent)
-        } else {
-            doc.get(backup)
-                .and_then(Value::as_str)
-                .and_then(|path| export_text(path, manifest))
+        let baseline = match (existed, backup) {
+            (false, Value::Null) => Some(Val::Absent),
+            (true, Value::String(path)) => evidence::export(path, manifest)
+                .and_then(|bytes| reg_text(&bytes))
                 .and_then(|text| section_values(&text, &format!(r"{}\{key}", root_name(*hive))))
-                .and_then(|values| exported(&values, name, matches!(ours, Val::Dword(_))))
+                .and_then(|values| exported(&values, name, matches!(ours, Val::Dword(_)))),
+            _ => None,
         };
         if *hive == RegHive::Hklm && !sys.elevated() {
-            if sys.read(&target).is_ok_and(|v| v == ours) {
+            let Ok(now) = sys.read(&target) else {
+                leftover = true;
+                continue;
+            };
+            if now == ours {
                 match &baseline {
                     Some(before) if *before == ours => {}
                     Some(_) => machine_policy = true,
@@ -353,7 +376,7 @@ fn location_records(manifest: &Path, sys: &dyn System, out: &mut Vec<Record>) ->
             }
             continue;
         }
-        let created = existed == Some(false);
+        let created = !existed;
         match adopt(sys, feature, target.clone(), ours, baseline, created) {
             Ok(record) => out.extend(record),
             Err(()) => leftover = true,
@@ -379,34 +402,61 @@ pub fn import(
     sys: &dyn System,
     src: &LegacySources,
 ) -> LegacyReport {
-    let marker = Store::<HardeningDoc>::open(root);
-    if marker.read(|d| d.legacy_imported) {
-        return LegacyReport::default();
-    }
+    let mut report = LegacyReport::default();
+    let marker = match evidence::marker(root) {
+        Err(_) => {
+            report.retry = true;
+            return report;
+        }
+        Ok(Some(marker)) if marker.read(|d| d.legacy_imported) => return report,
+        Ok(marker) => marker,
+    };
     let mut records = Vec::new();
-    let mut notices = Vec::new();
-    if let Some(path) = &src.browser_manifest {
-        notices.extend(browser_records(path, sys, &mut records));
-    }
+    let mut browser_proof = src
+        .browser_manifest
+        .as_ref()
+        .and_then(|path| browser_records(path, sys, &mut records, &mut report.notices));
+    // A prior obligation with a different baseline is not proof of this
+    // import. The journal keeps that obligation, never overwriting it.
+    let requested = records.clone();
     if let Some(path) = &src.location_manifest {
-        notices.extend(location_records(path, sys, &mut records));
+        report
+            .notices
+            .extend(location_records(path, sys, &mut records));
     }
-    let mut adopted = 0;
     if !records.is_empty() {
         match journal.adopt_legacy(records) {
-            Ok(n) => adopted = n,
+            Ok(n) => report.adopted = n,
             Err(e) => {
-                // Not marked: the next start tries again.
                 tracing::warn!(error = %e, "old hardening values not adopted");
-                return LegacyReport { adopted, notices };
+                report.retry = true;
+                return report;
             }
         }
     }
-    if let Err(e) = marker.update(|d| d.legacy_imported = true) {
-        tracing::warn!(error = %e, "hardening import marker not saved");
+    if browser_proof.is_some() && !requested.is_empty() {
+        let held = journal.records(Feature::BrowserWebRtc);
+        if !requested.iter().all(|r| held.contains(r)) {
+            browser_proof = None;
+            report
+                .notices
+                .push(Msg::new("automation.hardening.legacy.browserLeftover"));
+        }
     }
-    tracing::info!(adopted, "old hardening values looked at");
-    LegacyReport { adopted, notices }
+    let done = HardeningDoc {
+        legacy_imported: true,
+        browser_proof,
+    };
+    let saved = match marker {
+        Some(marker) => marker.replace(done).is_ok(),
+        None => matches!(Store::install_new(root, &done), Ok(true)),
+    };
+    if !saved {
+        tracing::warn!("hardening import marker not saved");
+        report.retry = true;
+    }
+    tracing::info!(adopted = report.adopted, "old hardening values looked at");
+    report
 }
 
 #[cfg(test)]

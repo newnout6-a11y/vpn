@@ -344,7 +344,8 @@ fn browser_manifest_becomes_journal_records() {
         .collect();
     let want = vec![
         (chrome.clone(), Val::Sz("default".into()), false),
-        (opera.clone(), Val::Absent, true),
+        // The old query established no value, not that the whole key was ours.
+        (opera.clone(), Val::Absent, false),
     ];
     assert_eq!(got, want);
 
@@ -352,6 +353,354 @@ fn browser_manifest_becomes_journal_records() {
     assert!(browsers.rollback_blocking().unwrap().success);
     assert_eq!(fake.get(&chrome), Val::Sz("default".into()));
     assert_eq!(fake.get(&opera), Val::Absent);
+    assert!(
+        fake.pruned.lock().is_empty(),
+        "old value query did not establish key ownership"
+    );
     assert_eq!(fake.get(&vivaldi), ours);
     assert_eq!(fake.get(&edge), Val::Sz("default".into()));
+}
+
+const CHROME: &str = r"SOFTWARE\Policies\Google\Chrome";
+
+fn browser_manifest(root: &Path, entries: Value, files: Value) -> PathBuf {
+    let dir = root.join("browser-hardening");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("latest-browser-hardening.json");
+    let doc = serde_json::json!({
+        "schemaVersion": 0, "createdAt": 1,
+        "registryBackups": entries, "fileBackups": files,
+    });
+    fs::write(&path, doc.to_string()).unwrap();
+    path
+}
+
+fn browser_fixture() -> (Arc<Fake>, Target) {
+    let fake = Arc::new(Fake::default());
+    let target = reg(RegHive::Hklm, CHROME, WEBRTC_POLICY.0);
+    fake.set(&target, Val::Sz(WEBRTC_POLICY.1.to_owned()));
+    (fake, target)
+}
+
+#[test]
+fn missing_browser_proof_never_authorizes_deletion() {
+    // browserHardening.ts would not modify the policy without an export or
+    // an affirmative, successful check for an absent value.
+    for entry in [
+        serde_json::json!({"key": format!("HKLM\\{CHROME}"), "backupPath": null}),
+        serde_json::json!({"key": format!("HKLM\\{CHROME}"), "safeToModify": true}),
+        serde_json::json!({"key": format!("HKLM\\{CHROME}"), "backupPath": 0, "safeToModify": true}),
+        serde_json::json!({"key": format!("HKLM\\{CHROME}"), "backupPath": null, "safeToModify": "true"}),
+    ] {
+        let tmp = TempDir::new("hardening");
+        let path = browser_manifest(&tmp.0, serde_json::json!([entry]), serde_json::json!([]));
+        let (fake, target) = browser_fixture();
+        let journal = Arc::new(Journal::open(&tmp.0, admit));
+        let report = import(&journal, &tmp.0, &*fake, &sources(Some(path), None));
+        Browsers::new(journal, fake.clone(), BrowserDirs::default())
+            .rollback_blocking()
+            .unwrap();
+        assert_eq!(
+            fake.write_count(),
+            0,
+            "an ambiguous receipt must not remove another owner's value"
+        );
+        assert_eq!(report.adopted, 0);
+        assert_eq!(fake.get(&target), Val::Sz(WEBRTC_POLICY.1.into()));
+    }
+}
+
+#[test]
+fn malformed_or_duplicate_registry_evidence_is_not_a_baseline() {
+    let good = format!("{HEADER}[X]\r\n\"Value\"=\"Allow\"\r\n");
+    let mut odd = utf16(&good);
+    odd.push(0x10);
+    assert!(reg_text(&odd).is_none());
+    let mut unpaired = utf16(&good);
+    unpaired.extend([0, 0xd8]);
+    assert!(reg_text(&unpaired).is_none());
+    let mut invalid = good.as_bytes().to_vec();
+    invalid.push(0xff);
+    assert!(reg_text(&invalid).is_none());
+    for tail in ["\"VALUE\"=\"Deny\"\r\n", "[X]\r\n", "[X\\Bad\r\n"] {
+        assert!(section_values(&(good.clone() + tail), "X").is_none());
+    }
+}
+
+#[test]
+fn a_newer_browser_manifest_is_never_used_for_rollback() {
+    let tmp = TempDir::new("hardening");
+    let entry = serde_json::json!({"key": format!("HKLM\\{CHROME}"), "backupPath": null, "safeToModify": true});
+    let path = browser_manifest(&tmp.0, serde_json::json!([entry]), serde_json::json!([]));
+    let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    doc["schemaVersion"] = serde_json::json!(1);
+    fs::write(&path, doc.to_string()).unwrap();
+    let (fake, _) = browser_fixture();
+    let journal = Journal::open(&tmp.0, admit);
+    let report = import(&journal, &tmp.0, &*fake, &sources(Some(path), None));
+    assert_eq!(report.adopted, 0);
+    assert!(!report.notices.is_empty());
+}
+
+#[test]
+fn contradictory_location_receipt_never_proves_absence() {
+    let tmp = TempDir::new("hardening");
+    let dir = tmp.0.join("privacy-backups");
+    let manifest = location_manifest(&dir, Some(&dir.join("old.reg")), None, (false, false));
+    let fake = location_applied();
+    let journal = Journal::open(&tmp.0, admit);
+    let report = import(&journal, &tmp.0, &fake, &sources(None, Some(manifest)));
+    assert_eq!(report.adopted, 2, "only independent valid policy records");
+    assert!(!report.notices.is_empty());
+    assert!(
+        journal
+            .records(Feature::LocationPrivacy)
+            .iter()
+            .all(|r| r.target != location_targets()[0])
+    );
+}
+
+#[test]
+fn browser_retirement_needs_unchanged_sources_and_verified_rollback() {
+    let dir = TempDir::new("hardening");
+    let legacy = dir.0.join("old");
+    let root = dir.0.join("new");
+    let export = legacy
+        .join("browser-hardening")
+        .join("stamped")
+        .join("key.reg");
+    let baseline =
+        format!("[HKEY_LOCAL_MACHINE\\{CHROME}]\r\n\"WebRtcIPHandlingPolicy\"=\"default\"\r\n");
+    write_reg(&export, &baseline);
+    let entry = serde_json::json!({"key": format!("HKLM\\{CHROME}"), "backupPath": export});
+    let path = browser_manifest(&legacy, serde_json::json!([entry]), serde_json::json!([]));
+    let before = fs::read(&path).unwrap();
+    let (fake, target) = browser_fixture();
+    let journal = Arc::new(Journal::open(&root, admit));
+    let report = import(&journal, &root, &*fake, &sources(Some(path.clone()), None));
+    assert_eq!(report.adopted, 1);
+    assert!(!report.retry);
+    let can = || can_retire_browser(&root, &legacy);
+    assert!(!can(), "still needs rollback");
+    assert_eq!(fake.write_count(), 0);
+    let browsers = Browsers::new(journal, fake.clone(), BrowserDirs::default());
+    fake.fail_write.lock().insert(target.clone());
+    assert!(!browsers.rollback_blocking().unwrap().success);
+    assert!(!can());
+    fake.fail_write.lock().clear();
+    assert!(browsers.rollback_blocking().unwrap().success);
+    assert_eq!(fake.get(&target), Val::Sz("default".into()));
+    assert!(can());
+    let held = crate::tweaks::journal::CheckedJournal::open(&root, admit)
+        .unwrap()
+        .unwrap();
+    assert!(!can(), "cannot prove while journal busy");
+    drop(held);
+
+    write_reg(&export, &format!("{baseline}\r\n"));
+    assert!(!can(), "changed export");
+    write_reg(&export, &baseline);
+    assert!(can());
+    fs::write(&path, [before.as_slice(), b" "].concat()).unwrap();
+    assert!(!can(), "changed manifest");
+    fs::write(&path, &before).unwrap();
+    assert!(can());
+    let proof = fs::read_to_string(root.join(HardeningDoc::FILE)).unwrap();
+    assert!(
+        !proof.contains("key.reg") && !proof.contains("default"),
+        "hashes only"
+    );
+
+    let journal_path = root.join("tweaks.json");
+    fs::write(&journal_path, b"{").unwrap();
+    assert!(!can());
+    assert_eq!(
+        fs::read(&journal_path).unwrap(),
+        b"{",
+        "no quarantine at cleanup"
+    );
+    fs::remove_file(&journal_path).unwrap();
+    assert!(!can(), "a missing rollback journal is not proof of success");
+}
+
+#[test]
+fn browser_absence_old_markers_profiles_and_machine_reports_are_distinct() {
+    let dir = TempDir::new("hardening");
+    let legacy = dir.0.join("old");
+    let root = dir.0.join("new");
+    let can = || can_retire_browser(&root, &legacy);
+    assert!(can(), "no browser manifest, no marker required");
+    assert!(!root.exists(), "read-only");
+    let path = browser_manifest(&legacy, serde_json::json!([]), serde_json::json!([]));
+    assert!(!can(), "new manifest without an import");
+    let journal = Journal::open(&root, admit);
+    let machine = location_manifest(&dir.0.join("machine"), None, None, (false, false));
+    let report = import(
+        &journal,
+        &root,
+        &location_applied(),
+        &sources(Some(path.clone()), Some(machine)),
+    );
+    assert_eq!(report.adopted, 3);
+    assert!(
+        can(),
+        "machine location records do not belong to this directory"
+    );
+    let marker = root.join(HardeningDoc::FILE);
+    for old in [
+        r#"{"schemaVersion":1,"legacyImported":true}"#,
+        r#"{"schemaVersion":2,"legacyImported":true}"#,
+        r#"{"schemaVersion":1,"legacyImported":false,"legacyImported":true}"#,
+        "{",
+    ] {
+        fs::write(&marker, old).unwrap();
+        assert!(!can());
+        assert_eq!(fs::read_to_string(&marker).unwrap(), old);
+    }
+    fs::remove_file(&marker).unwrap();
+    let path = browser_manifest(
+        &legacy,
+        serde_json::json!([]),
+        serde_json::json!([{"path":"Preferences","backupPath":null,"existed":false}]),
+    );
+    let report = import(
+        &journal,
+        &root,
+        &Fake::default(),
+        &sources(Some(path), None),
+    );
+    assert!(!report.retry);
+    assert!(!can(), "file backups require separate review");
+    assert!(
+        report
+            .notices
+            .contains(&Msg::new("automation.hardening.legacy.browserFiles"))
+    );
+}
+
+#[test]
+fn unresolved_browser_receipts_do_not_gain_authority_on_a_later_start() {
+    let dir = TempDir::new("hardening");
+    let legacy = dir.0.join("old");
+    let root = dir.0.join("new");
+    let entry =
+        serde_json::json!({"key":format!("HKLM\\{CHROME}"),"backupPath":null,"safeToModify":true});
+    let path = browser_manifest(&legacy, serde_json::json!([entry]), serde_json::json!([]));
+    let journal = Journal::open(&root, admit);
+    let (fake, target) = browser_fixture();
+    let src = sources(Some(path), None);
+    fake.fail_read.lock().insert(target);
+    let report = import(&journal, &root, &*fake, &src);
+    assert_eq!(report.adopted, 0);
+    assert!(
+        report
+            .notices
+            .contains(&Msg::new("automation.hardening.legacy.browserLeftover"))
+    );
+    assert!(!can_retire_browser(&root, &legacy));
+    fake.fail_read.lock().clear();
+    assert_eq!(
+        import(&journal, &root, &*fake, &src),
+        LegacyReport::default()
+    );
+    assert!(!can_retire_browser(&root, &legacy));
+    assert_eq!(fake.write_count(), 0);
+}
+
+#[test]
+fn journal_or_marker_failure_blocks_outer_completion_without_adoption() {
+    for name in [HardeningDoc::FILE, "tweaks.json"] {
+        let dir = TempDir::new("hardening");
+        let bad = dir.0.join(name);
+        fs::write(&bad, r#"{"schemaVersion":99}"#).unwrap();
+        let entry = serde_json::json!({"key":format!("HKLM\\{CHROME}"),"backupPath":null,"safeToModify":true});
+        let path = browser_manifest(&dir.0, serde_json::json!([entry]), serde_json::json!([]));
+        let journal = Journal::open(&dir.0, admit);
+        let (fake, _) = browser_fixture();
+        let report = import(&journal, &dir.0, &*fake, &sources(Some(path), None));
+        assert!(report.retry, "{name}");
+        assert_eq!(report.adopted, 0);
+        assert_eq!(fs::read_to_string(&bad).unwrap(), r#"{"schemaVersion":99}"#);
+        assert!(!can_retire_browser(&dir.0, &dir.0));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn redirected_ancestor_is_not_an_empty_browser_folder() {
+    let dir = TempDir::new("hardening");
+    let outside = dir.0.join("other");
+    fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, dir.0.join("browser-hardening")).unwrap();
+    assert!(!can_retire_browser(&dir.0, &dir.0));
+    assert!(fs::read_dir(outside).unwrap().next().is_none());
+}
+
+#[test]
+fn another_user_or_conflicting_journal_is_not_browser_rollback_proof() {
+    for different_user in [false, true] {
+        let dir = TempDir::new("hardening");
+        let entry = serde_json::json!({"key": format!("HKCU\\{CHROME}"), "backupPath": null, "safeToModify": true});
+        let path = browser_manifest(&dir.0, serde_json::json!([entry]), serde_json::json!([]));
+        let target = reg(RegHive::Hkcu, CHROME, WEBRTC_POLICY.0);
+        let fake = Fake {
+            other_user: different_user,
+            ..Fake::default()
+        };
+        fake.set(&target, Val::Sz(WEBRTC_POLICY.1.into()));
+        let journal = Journal::open(&dir.0, admit);
+        if !different_user {
+            journal
+                .adopt_legacy(vec![Record {
+                    feature: Feature::BrowserWebRtc,
+                    target: target.clone(),
+                    baseline: Val::Sz("default".into()),
+                    applied: Val::Sz(WEBRTC_POLICY.1.into()),
+                    previous_owned: None,
+                    created: false,
+                }])
+                .unwrap();
+        }
+        let report = import(&journal, &dir.0, &fake, &sources(Some(path), None));
+        assert_eq!(report.adopted, 0);
+        assert!(
+            report
+                .notices
+                .contains(&Msg::new("automation.hardening.legacy.browserLeftover"))
+        );
+        assert!(
+            journal
+                .rollback(&fake, &[Feature::BrowserWebRtc])
+                .is_complete()
+        );
+        if different_user {
+            assert_eq!(fake.write_count(), 0);
+        } else {
+            assert_eq!(fake.get(&target), Val::Sz("default".into()));
+        }
+        assert!(!can_retire_browser(&dir.0, &dir.0));
+    }
+}
+
+#[test]
+fn positional_or_doubled_browser_records_are_not_evidence() {
+    let dir = TempDir::new("hardening");
+    let key = format!("HKLM\\{CHROME}");
+    let entry = serde_json::json!({"key":key, "backupPath": null, "safeToModify": true});
+    for entries in [
+        serde_json::json!([[key, null, true]]),
+        serde_json::json!([entry, entry]),
+    ] {
+        let path = browser_manifest(&dir.0, entries, serde_json::json!([]));
+        assert!(evidence::browser_inputs(&path, &fs::read(&path).unwrap()).is_err());
+    }
+    let invalid = format!("{HEADER}[X]\r\nValue=\"Allow\"\r\n");
+    assert!(section_values(&invalid, "X").is_none());
+    let continued =
+        format!("{HEADER}[X]\r\n\"Multi\"=hex(7):01,00,\\\r\n  02,00\r\n\"Value\"=\"Allow\"\r\n");
+    let values = section_values(&continued, "X").unwrap();
+    assert_eq!(
+        exported(&values, "value", false),
+        Some(Val::Sz("Allow".into()))
+    );
 }

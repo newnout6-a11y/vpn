@@ -698,12 +698,20 @@ impl Location {
 }
 
 // legacy — one-time adoption of the old app's browser / location leftovers (no system writes)
-pub struct HardeningDoc { pub legacy_imported: bool }  // Document "hardening.json" v1 (marker)
+pub struct HardeningDoc { pub legacy_imported: bool, /* optional browser receipt */ }  // Document "hardening.json" v1 (marker)
 pub struct LegacySources { pub browser_manifest: Option<PathBuf>, pub location_manifest: Option<PathBuf> }
 impl LegacySources { pub fn new(legacy_dir: &Path) -> Self; }   // <old dir>\browser-hardening\…, %ProgramData%\VPN-Tunnel-Enforcer\…
-pub struct LegacyReport { pub adopted: usize, pub notices: Vec<Msg> }
+pub struct LegacyReport { pub adopted: usize, pub notices: Vec<Msg>, pub retry: bool }
 pub fn import(journal: &Journal, root: &Path, sys: &dyn System, src: &LegacySources) -> LegacyReport;
+pub fn can_retire_browser(root: &Path, legacy_dir: &Path) -> bool; // read-only; never deletes files
 ```
+- On a failed journal or marker write, defer the outer migration marker (retry). A pre-existing
+  marker without a browser receipt never authorizes removal of a browser manifest. At a separate
+  user-confirmed retirement, check can_retire_browser outside any journal lock: a present manifest
+  must match the imported bytes and the named registry exports, with no pending browser obligations
+  or browser-file backups. A missing browser manifest requires no browser receipt. Unrelated machine
+  location backups are outside this directory. The old browser check established absence of a *value*,
+  not ownership of a registry key. A missing proof is never permission to delete a policy.
 - Browsers: Chrome / Edge / Brave / Yandex get `WebRtcIPHandlingPolicy` and `DnsOverHttpsMode` under
   `HKLM\SOFTWARE\Policies\…` (Yandex on both of its roots); Chromium, Vivaldi, Opera, Firefox are
   detected and reported `NotVerified` («Не проверено»), never touched. Each browser is one unit: a
@@ -875,9 +883,11 @@ let location = hardening::Location::new(journal.clone(), sys.clone());
 // --- legacy import, before startup recovery; idempotent (own markers); on a blocking thread
 let t = tweaks::legacy::import(&journal, &tweaks::SoftSystem::current_user(),
                                &tweaks::legacy::LegacySources::current_user());       // first
+if t.retry { return; } // do not publish a global migration marker
 let h = hardening::legacy::import(&journal, &dirs.root, &*sys,
                                   &hardening::legacy::LegacySources::new(&dirs.legacy_electron)); // second
 notices.extend(t.notice); notices.extend(h.notices);
+if h.retry { return; } // do not publish a global migration marker
 let schedules = Arc::new(Store::<Schedules>::open(&dirs.root));
 let rotation_cfg = Arc::new(Store::<RotationConfig>::open(&dirs.root));
 if let Some(old) = open("scheduler") {                // core::legacy opened document (app's import)
