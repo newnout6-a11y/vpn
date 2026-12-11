@@ -31,14 +31,13 @@ use vpnte_core::net::{self, HostPort, Route};
 
 use crate::discipline::MIN_GAP;
 pub use crate::ip_echo::parse_provider_body;
+use crate::probe_body::{self, ECHO_LIMIT, ReadError};
 
 /// Hard ceiling of one wave; callers can only shorten it.
 pub const WAVE_BUDGET: Duration = Duration::from_millis(2000);
 /// Part of the budget left for the socket of an attempt cut at the deadline to close (old
 /// `IP_SOCKET_DRAIN_MS`).
 const DRAIN: Duration = Duration::from_millis(200);
-/// Provider answers are a few dozen bytes; anything larger is not an IP service.
-const MAX_BODY: usize = 4096;
 /// Backoff after a 429 without a usable `Retry-After`.
 const BACKOFF_DEFAULT: Duration = Duration::from_secs(60);
 /// Longest backoff a provider can impose.
@@ -388,7 +387,7 @@ where
 }
 
 async fn fetch_one(client: &reqwest::Client, url: &str, family: Family) -> Result<IpAddr, Fault> {
-    let mut response = client
+    let response = client
         .get(url)
         .header(CONNECTION, "close")
         .header(CACHE_CONTROL, "no-cache")
@@ -403,13 +402,12 @@ async fn fetch_one(client: &reqwest::Client, url: &str, family: Family) -> Resul
     if !status.is_success() {
         return Err(Fault::Status(status.as_u16()));
     }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|err| classify(&err))? {
-        if body.len() + chunk.len() > MAX_BODY {
-            return Err(Fault::TooLarge);
-        }
-        body.extend_from_slice(&chunk);
-    }
+    let body = probe_body::read(response, ECHO_LIMIT)
+        .await
+        .map_err(|error| match error {
+            ReadError::TooLarge => Fault::TooLarge,
+            ReadError::Transport(err) => classify(&err),
+        })?;
     let ip = parse_provider_body(&String::from_utf8_lossy(&body)).ok_or(Fault::InvalidIp)?;
     accept(ip, family)
 }

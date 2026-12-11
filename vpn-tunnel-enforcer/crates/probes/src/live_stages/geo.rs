@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use vpnte_base::{AppError, AppResult, Msg};
 
 use super::{NotCheckedReason, ProbeRoute, Text, TimedStatus, timeouts};
+use crate::probe_body::{self, GEO_LIMIT, ReadError};
 
 /// ASN / network / country of an address (`asn` in the row).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,10 +199,15 @@ impl GeoCache {
             Err(e) => return Fetch::Network(e.without_url().to_string()),
         };
         let status = resp.status().as_u16();
-        match resp.text().await {
+        // Error handling (especially 429 backoff) needs the status only.
+        if !resp.status().is_success() {
+            return Fetch::Http(status, String::new());
+        }
+        match probe_body::text(resp, GEO_LIMIT).await {
             Ok(body) => Fetch::Http(status, body),
-            Err(e) if e.is_timeout() => Fetch::Timeout,
-            Err(e) => Fetch::Network(e.without_url().to_string()),
+            Err(ReadError::TooLarge) => Fetch::Network("geo reply too large".into()),
+            Err(ReadError::Transport(e)) if e.is_timeout() => Fetch::Timeout,
+            Err(ReadError::Transport(e)) => Fetch::Network(e.without_url().to_string()),
         }
     }
 }

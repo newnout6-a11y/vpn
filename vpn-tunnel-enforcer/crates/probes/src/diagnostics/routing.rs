@@ -7,6 +7,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::probe_body::{self, ECHO_LIMIT};
 use futures_util::future::BoxFuture;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
@@ -234,7 +235,7 @@ async fn fetch(client: reqwest::Client, url: &str) -> Option<String> {
     if !response.status().is_success() {
         return None;
     }
-    response.text().await.ok()
+    probe_body::text(response, ECHO_LIMIT).await.ok()
 }
 
 async fn first_echo(
@@ -357,4 +358,36 @@ pub async fn routing_test_with(
         verdict,
         message,
     })
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// A valid trace line inside an oversized response is not a measurement.
+    #[tokio::test]
+    async fn routing_requires_a_complete_small_echo() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let reply = tokio::spawn(async move {
+            for n in [4096, 4097] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 1024];
+                assert!(socket.read(&mut buf).await.unwrap() > 0);
+                let mut body = "ip=192.0.2.31\n".to_owned();
+                body.push_str(&" ".repeat(n - body.len()));
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n{n:x}\r\n{body}\r\n0\r\n\r\n"
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let client = net::client_for(&Route::Direct, Duration::from_secs(3)).unwrap();
+        let body = fetch(client.clone(), &url).await.unwrap();
+        assert_eq!(parse_echo(&body), Some(IpAddr::from([192, 0, 2, 31])));
+        assert!(fetch(client, &url).await.is_none());
+        reply.await.unwrap();
+    }
 }

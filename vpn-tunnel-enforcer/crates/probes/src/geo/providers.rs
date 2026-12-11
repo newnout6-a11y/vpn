@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::Duration;
 
+use crate::probe_body::{self, GEO_LIMIT};
 use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 use reqwest::StatusCode;
@@ -148,8 +149,6 @@ pub(crate) trait JsonGet: Send + Sync {
     ) -> BoxFuture<'a, Result<Value, Fault>>;
 }
 
-/// Largest JSON answer read from a provider.
-const BODY_CAP: usize = 64 * 1024;
 /// Client-level cap; each request gets the tighter of its provider cap and the deadline.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -162,6 +161,13 @@ pub(crate) struct HttpGet {
 
 impl HttpGet {
     fn client(&self, route: &Route) -> Option<reqwest::Client> {
+        // Labels omit credentials. Never retain or reuse a credentialed
+        // client under that label after a proxy edit at the same address.
+        if let Route::Proxy { url } = route
+            && (!url.username().is_empty() || url.password().is_some())
+        {
+            return client_for(route, CLIENT_TIMEOUT).ok();
+        }
         let key = route.label();
         if let Some(client) = self.clients.lock().get(&key) {
             return Some(client.clone());
@@ -193,7 +199,7 @@ impl HttpGet {
                 .header(ACCEPT, "application/json")
                 .timeout(remaining);
             // A transport failure (dead local proxy, DNS, TLS) moves on to the next route.
-            let Ok(mut response) = request.send().await else {
+            let Ok(response) = request.send().await else {
                 continue;
             };
             let status = response.status();
@@ -203,14 +209,7 @@ impl HttpGet {
             if !status.is_success() {
                 continue;
             }
-            let mut body = Vec::new();
-            while let Ok(Some(chunk)) = response.chunk().await {
-                body.extend_from_slice(&chunk);
-                if body.len() > BODY_CAP {
-                    return Err(Fault::Failed);
-                }
-            }
-            return serde_json::from_slice(&body).map_err(|_| Fault::Failed);
+            return parse_response(response).await;
         }
         Err(Fault::Failed)
     }
@@ -229,5 +228,49 @@ impl JsonGet for HttpGet {
         deadline: Instant,
     ) -> BoxFuture<'a, Result<Value, Fault>> {
         Box::pin(self.fetch(url, routes, deadline))
+    }
+}
+
+async fn parse_response(response: reqwest::Response) -> Result<Value, Fault> {
+    let body = probe_body::read(response, GEO_LIMIT)
+        .await
+        .map_err(|_| Fault::Failed)?;
+    serde_json::from_slice(&body).map_err(|_| Fault::Failed)
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+    use vpnte_base::types::{Creds, ProxyKind};
+    use vpnte_core::net::HostPort;
+
+    #[tokio::test]
+    async fn a_broken_body_is_not_a_geo_answer() {
+        let chunks = futures_util::stream::iter([
+            Ok(bytes::Bytes::from_static(br#"{"country":"GB"}"#)),
+            Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+        ]);
+        let response = http::Response::new(reqwest::Body::wrap_stream(chunks));
+        assert_eq!(parse_response(response.into()).await, Err(Fault::Failed));
+    }
+
+    #[tokio::test]
+    async fn changing_proxy_identity_cannot_reuse_a_cached_client() {
+        let cache = HttpGet::default();
+        let addr = HostPort::new("127.0.0.1", 18087).unwrap();
+        let proxy = |creds: Option<&Creds>| Route::proxy(ProxyKind::Http, &addr, creds);
+        let fixture = Creds {
+            user: "fixture".into(),
+            pass: "synthetic".into(),
+        };
+        // The labels intentionally match. No connection is opened by client().
+        assert_eq!(proxy(None).label(), proxy(Some(&fixture)).label());
+        assert!(cache.client(&proxy(Some(&fixture))).is_some());
+        assert!(
+            cache.clients.lock().is_empty(),
+            "never retain authenticated clients"
+        );
+        assert!(cache.client(&proxy(None)).is_some());
+        assert_eq!(cache.clients.lock().len(), 1);
     }
 }

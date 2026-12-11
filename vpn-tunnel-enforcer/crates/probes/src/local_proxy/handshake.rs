@@ -12,6 +12,7 @@ use vpnte_base::types::ProxyKind;
 use vpnte_core::net::{self, HostPort, Route};
 
 use super::candidates::Candidate;
+use crate::probe_body::{self, ECHO_LIMIT};
 
 /// Budget of one classification attempt (connect + greeting) on a local port.
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(700);
@@ -132,6 +133,6 @@ pub async fn verify(addr: SocketAddr, kind: ProxyKind, limit: Duration) -> Optio
     if !response.status().is_success() {
         return None;
     }
-    let body = response.text().await.ok()?;
+    let body = probe_body::text(response, ECHO_LIMIT).await.ok()?;
     body.trim().parse::<IpAddr>().ok()
 }
