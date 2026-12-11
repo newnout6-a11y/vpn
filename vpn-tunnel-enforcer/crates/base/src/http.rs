@@ -4,6 +4,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+pub mod probe_body;
+
 /// Set by [`verify_offline`]: every client of this process checks certificates offline.
 static OFFLINE: AtomicBool = AtomicBool::new(false);
 

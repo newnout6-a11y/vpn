@@ -44,7 +44,6 @@ pub const LOCALES: &[(&str, &str)] = &[
 ];
 
 mod ip_echo;
-mod probe_body;
 #[cfg(test)]
 mod test_locales;
 #[cfg(test)]

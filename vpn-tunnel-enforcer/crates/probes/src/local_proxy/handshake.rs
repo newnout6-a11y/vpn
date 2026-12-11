@@ -8,11 +8,11 @@ use futures_util::stream::{self, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout_at};
+use vpnte_base::http::probe_body::{self, ECHO_LIMIT};
 use vpnte_base::types::ProxyKind;
 use vpnte_core::net::{self, HostPort, Route};
 
 use super::candidates::Candidate;
-use crate::probe_body::{self, ECHO_LIMIT};
 
 /// Budget of one classification attempt (connect + greeting) on a local port.
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(700);

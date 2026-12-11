@@ -26,12 +26,12 @@ use parking_lot::Mutex;
 use reqwest::header::{CACHE_CONTROL, CONNECTION, HeaderMap, RETRY_AFTER};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
+use vpnte_base::http::probe_body::{self, ECHO_LIMIT, ReadError};
 use vpnte_base::types::{Loopback, ProxyKind, UnixMs, now_ms};
 use vpnte_core::net::{self, HostPort, Route};
 
 use crate::discipline::MIN_GAP;
 pub use crate::ip_echo::parse_provider_body;
-use crate::probe_body::{self, ECHO_LIMIT, ReadError};
 
 /// Hard ceiling of one wave; callers can only shorten it.
 pub const WAVE_BUDGET: Duration = Duration::from_millis(2000);

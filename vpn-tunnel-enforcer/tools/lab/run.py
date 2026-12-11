@@ -33,7 +33,7 @@ def source_changes():
     roots = ("base", "core", "engine", "profiles", "probes", "tunnel", "winnet")
     return bool(command(
         "git", "status", "--porcelain", "--untracked-files=all", "--",
-        "Cargo.lock", "Cargo.toml", "tools/lab", *(f"crates/{name}" for name in roots)
+        "Cargo.lock", "Cargo.toml", "tools/lab", "crates/ui/assets/locales", *(f"crates/{name}" for name in roots)
     ))
 
 
@@ -57,7 +57,8 @@ def workspace_manifest(workspace, binary):
             "sha256": sha,
             "unchanged": original.is_file() and deps.digest(original) == sha,
         }
-    for required in ("engine/src/singbox_config/mod.rs", "profiles/src/uri/ss.rs",
+    for required in ("base/src/http/probe_body.rs",
+                     "engine/src/singbox_config/mod.rs", "profiles/src/uri/ss.rs",
                      "probes/src/speedtest/latency.rs", "probes/src/speedtest/rounds.rs",
                      "core/src/socks5/mod.rs", "tunnel/src/runtime/capture/passes.rs",
                      "tunnel/src/runtime/capture/proxy.rs"):
@@ -68,15 +69,19 @@ def workspace_manifest(workspace, binary):
 
 def tests(workspace, target, out):
     groups = {
+        "base": ["-p", "vpnte-base", "--lib"],
         "tunnel": ["-p", "vpnte-tunnel", "--lib"],
         "probes": ["-p", "vpnte-probes", "--lib"],
         "core": ["-p", "vpnte-core", "--lib", "--", "net::route::", "socks5::"],
         "lab": ["-p", "vpnte-lab"],
     }
     expected = {
+        "base": ("the_offline_check_carries_bundled_roots_and_builds", "plural_lookup_ru_en"),
         "tunnel": ("held_protection_denies_", "held_protection_invalidates_",
                    "cancel_at_each_boundary_preserves_the_previous_upstream",
                    "a_silent_capture_ends_the_wait_at_the_bound", "tun_form_follows_the_wfp_guard",
+                   "a_large_echo_is_an_answer_but_not_an_exit_address",
+                   "a_stuck_service_is_passed_at_the_hedge", "silence_for_the_whole_budget_is_no_reply",
                    "guard_of_a_new_session", "terminal_outcomes", "slow_retries_back_off_to_five_minutes"),
         "probes": ("oversized_latency_replies_", "bounded_latency_replies_", "oversized_upload_replies_",
                    "streams_share_a_connection_and_every_connection_takes_a_slot", "cancel_aborts_the_streams",
@@ -92,6 +97,8 @@ def tests(workspace, target, out):
     counts = {}
     for name, args in groups.items():
         # Avoid unrelated throughput tests competing with timing-sensitive probes.
+        if name == "tunnel":
+            args += ["--", "--test-threads=1"]
         if name == "probes":
             args += ["--", "--test-threads=1",
                      "--skip", "public_ip::tests::live_wave_reads_a_public_ipv4",

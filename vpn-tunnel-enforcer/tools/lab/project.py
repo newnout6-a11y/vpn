@@ -51,6 +51,16 @@ def project(root, dest):
         return target / "src"
 
     crate("base", None, None)
+    # The base tests use these two embedded catalogues, not the UI runtime.
+    manifest = dest / "Cargo.toml"
+    header = "[workspace]\n"
+    if manifest.read_text().count(header) != 1:
+        raise ValueError("unexpected workspace declaration")
+    manifest.write_text(manifest.read_text().replace(header, header + 'exclude = ["crates/ui"]\n'))
+    locales = Path("crates/ui/assets/locales")
+    (dest / locales).mkdir(parents=True)
+    for name in ("en.json", "ru.json"):
+        shutil.copyfile(root / locales / name, dest / locales / name)
     profiles = crate("profiles", None, None)
     # This one module reads Windows machine identity; neither importer nor emitter needs it.
     for file, line in ((profiles / "lib.rs", "pub mod device;\n"),
@@ -109,6 +119,22 @@ def project(root, dest):
     timings = between(runtime, "/// Deadlines and intervals", "/// The start request the next attempt")
     runtime.write_text("pub mod capture;\n#[cfg(test)] mod crash;\n#[cfg(test)] mod tests;\n"
                        "use std::time::Duration;\n" + timings)
+    # Reuse the exact runtime egress proof, including timings and response
+    # classification. Only loopback URLs from echo_tests are exercised.
+    with runtime.open("a") as mod:
+        mod.write("#[cfg(test)] mod echo_projection;\n")
+    engines = runtime.with_name("engines.rs")
+    src = ("use std::net::IpAddr;\nuse std::sync::Arc;\nuse std::time::Duration;\n"
+           "use async_trait::async_trait;\nuse futures_util::{StreamExt, stream::FuturesUnordered};\n"
+           "use tokio::time::sleep;\nuse tokio_util::sync::CancellationToken;\n"
+           "use vpnte_base::{AppError, AppResult, ErrorKind, Msg};\n"
+           "use vpnte_core::net::{Route, builder_for};\nuse vpnte_profiles::model::Profile;\n"
+           + between(engines, "#[async_trait]\npub trait HandshakeGate:", "#[async_trait]\nimpl CoreProc for SingBoxProcess")
+           + between(engines, "/// Public-IP echo services, in order", "/// The engine executables a runtime starts")
+           + between(engines, "/// The egress proof's budget through a route", "#[async_trait]\nimpl Engines for RealEngines")
+           + engines.read_text()[engines.read_text().index("#[cfg(test)]\nmod echo_tests {"):])
+    # Preserve the full original for the crate-wide locale usage test.
+    runtime.with_name("echo_projection.rs").write_text(src)
     tests = runtime.parent / "tests/mod.rs"
     helper = between(tests, "pub fn local_req()", "/// Obvious fakes:")
     tests.write_text("use std::sync::Arc;\nuse crate::api::{StartRequest, CaptureKind};\n"
@@ -135,7 +161,7 @@ def project(root, dest):
     # Win32 atomic document store and its history/run wrapper.
     probes = crate("probes", None,
                    "pub mod discipline;\npub mod ping;\npub mod speedtest;\n"
-                   "mod ip_echo;\nmod probe_body;\npub mod public_ip;\npub mod ip_monitor;\npub mod diagnostics;\n"
+                   "mod ip_echo;\npub mod public_ip;\npub mod ip_monitor;\npub mod diagnostics;\n"
                    "pub mod geo;\npub mod live_stages;\n"
                    "pub mod local_proxy { pub mod candidates; pub mod handshake; }\n")
     # Keep the actual country/ASN request logic and its injected transport

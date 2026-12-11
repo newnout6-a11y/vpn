@@ -7,10 +7,10 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::probe_body::{self, ECHO_LIMIT};
 use futures_util::future::BoxFuture;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
+use vpnte_base::http::probe_body::{self, ECHO_LIMIT};
 use vpnte_base::types::{Loopback, UnixMs, now_ms};
 use vpnte_base::{AppError, AppResult, Msg};
 use vpnte_core::net::{self, HostPort, Route};

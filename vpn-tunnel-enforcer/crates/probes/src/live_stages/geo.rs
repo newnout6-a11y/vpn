@@ -11,10 +11,10 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
+use vpnte_base::http::probe_body::{self, GEO_LIMIT, ReadError};
 use vpnte_base::{AppError, AppResult, Msg};
 
 use super::{NotCheckedReason, ProbeRoute, Text, TimedStatus, timeouts};
-use crate::probe_body::{self, GEO_LIMIT, ReadError};
 
 /// ASN / network / country of an address (`asn` in the row).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

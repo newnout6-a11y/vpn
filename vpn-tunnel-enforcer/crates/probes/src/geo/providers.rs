@@ -4,13 +4,13 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use crate::probe_body::{self, GEO_LIMIT};
 use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, HeaderMap, RETRY_AFTER};
 use serde_json::Value;
 use tokio::time::Instant;
+use vpnte_base::http::probe_body::{self, GEO_LIMIT};
 use vpnte_core::net::{Route, client_for};
 use vpnte_profiles::countries::Iso2;
 

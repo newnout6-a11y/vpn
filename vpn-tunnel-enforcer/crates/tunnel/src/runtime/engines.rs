@@ -497,6 +497,8 @@ async fn echo(
     admit: Option<(&dyn HandshakeGate, &Profile)>,
     cancel: &CancellationToken,
 ) -> AppResult<IpAddr> {
+    use vpnte_base::http::probe_body::{self, ECHO_LIMIT};
+
     // Offline certificate checks: the online one stalls under the kill switch's DNS block.
     let client = vpnte_base::http::offline(builder_for(route, budget.total)?)
         .build()
@@ -519,8 +521,7 @@ async fn echo(
             }
             let sent = std::time::Instant::now();
             let answer = match request.send().await {
-                Ok(resp) if resp.status().is_success() => resp
-                    .text()
+                Ok(resp) if resp.status().is_success() => probe_body::text(resp, ECHO_LIMIT)
                     .await
                     .ok()
                     .and_then(|t| t.trim().parse::<IpAddr>().ok())
@@ -903,17 +904,16 @@ mod echo_tests {
 
     /// A loopback echo service answering `answer` (status, body) after `delay`; `None` accepts
     /// and never answers (a stuck service, a lost reply). Counts its connections.
-    async fn service(
-        answer: Option<(u16, &'static str)>,
-        delay: Duration,
-    ) -> (String, Arc<AtomicUsize>) {
+    async fn service(answer: Option<(u16, &str)>, delay: Duration) -> (String, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let hits = Arc::new(AtomicUsize::new(0));
         let seen = hits.clone();
+        let answer = answer.map(|(status, body)| (status, Arc::<str>::from(body)));
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 seen.fetch_add(1, Ordering::SeqCst);
+                let answer = answer.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 1024];
                     let _ = stream.read(&mut buf).await;
@@ -1100,6 +1100,26 @@ connection: close
             .unwrap_err();
         assert_eq!(failure(&err), Some(EchoFailure::NoAddress));
         assert!(started.elapsed() < Duration::from_secs(5), "not the hedge");
+    }
+
+    /// An echo service may pad a valid address. Do not spend the proof
+    /// budget buffering arbitrary pages, or mistake a large reply for silence.
+    #[tokio::test]
+    async fn a_large_echo_is_an_answer_but_not_an_exit_address() {
+        let padded = format!("{:<4097}", "198.51.100.8");
+        let (large, hits) = service(Some((200, &padded)), Duration::ZERO).await;
+        let err = ask_all(&[&large], budget(5_000, 2_500)).await.unwrap_err();
+        assert_eq!(failure(&err), Some(EchoFailure::NoAddress));
+        let (normal, ok) = service(Some((200, "203.0.113.8\n")), Duration::ZERO).await;
+        let ip = ask_all(&[&large, &normal], budget(5_000, 2_500))
+            .await
+            .unwrap();
+        assert_eq!(ip, IpAddr::from([203, 0, 113, 8]));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(ok.load(Ordering::SeqCst), 1);
+        let (edge, _) = service(Some((200, &padded[..4096])), Duration::ZERO).await;
+        let ip = ask_all(&[&edge], budget(5_000, 2_500)).await.unwrap();
+        assert_eq!(ip, IpAddr::from([198, 51, 100, 8]));
     }
 
     /// A gate that takes `wait` before it admits, or refuses (the budget's "retry in N s").

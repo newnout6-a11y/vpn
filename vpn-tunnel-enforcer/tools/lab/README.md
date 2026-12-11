@@ -50,20 +50,23 @@ that resolved third-party names, versions, sources and checksums are a subset
 before building offline. It narrows module roots/manifests, extracts the
 exact four adapter constants, the engine selection enum, the loopback helper,
 the portable speed-test code through `measure` (not Windows store/history)
-and local HTTP/1 and HTTP/2 tests, including shaped loopback transfers. The tunnel projection includes API,
-outcome, state machine, switch coordinator, crash policy, pause policy,
-capture plan, ProxyCapture and
-wait_passing. It extracts just the original bound probe and config functions
-from tun.rs with public test shims, not Win32 adapter or WFP management. The desktop workspace is unchanged.
+and local HTTP/1 and HTTP/2 tests, including shaped loopback transfers.
+The tunnel projection includes API, outcome, state machine, switch
+coordinator, crash policy, pause policy, capture plan, ProxyCapture,
+wait_passing, and the original egress proof with its loopback echo tests.
+It extracts just the original bound probe and config functions from tun.rs
+with public test shims, not Win32 adapter or WFP management. The desktop
+workspace is unchanged.
 
 `sources.json` maps the Rust fixture binary's local dep-info inputs to hashes
 and marks whether each matches the original; this is **not** a line-coverage
 report. The runner requires the original SS importer, config builder, SOCKS5,
 speed latency and transfer modules, and expected regression names. Logs
-`tunnel.log`, `probes.log`, `core.log` and `lab.log` name the host-side tests;
-speed tests run serially so unrelated shaped-loopback traffic does not
-compete for their timing windows. The core filter is only the proxy route
-and SOCKS5 tests. The probe projection includes IP monitor state and
+`base.log`, `tunnel.log`, `probes.log`, `core.log` and `lab.log` name the
+host-side tests. Speed and egress tests run serially so shaped-loopback
+traffic does not compete for their timing windows. The base tests embed
+the original English and Russian UI catalogues but run no UI. The core
+filter is only the proxy route and SOCKS5 tests. The probe projection includes IP monitor state and
 routing verdicts with injected answers, public-IP parsers, and country/ASN
 tests with local or injected responses. The Windows settings-bound route
 builder and system-DNS path for entry-country lookups are not projected.
