@@ -29,7 +29,10 @@ pub fn connection_duration_ms(row: &SessionRow) -> u64 {
 /// An attempt that never reached a working tunnel: listed apart from the sessions.
 pub fn is_start_failure(row: &SessionRow) -> bool {
     if let Some(outcome) = &row.outcome {
-        return outcome.kind == OutcomeKind::StartFailed;
+        return matches!(
+            outcome.kind,
+            OutcomeKind::StartFailed | OutcomeKind::TunSetupFailed
+        );
     }
     row.ended_at.is_some()
         && connection_duration_ms(row) < START_FAILURE_MAX_MS

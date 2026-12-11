@@ -374,6 +374,22 @@ fn period_stats() {
     );
 }
 
+/// A TUN setup failure never established a session. The table and the
+/// period totals use the same classification, even for long setup attempts.
+#[test]
+fn failed_tun_setup_is_not_a_completed_session() {
+    let failed = with_outcome(row("failed"), OutcomeKind::TunSetupFailed, "TUN");
+    let good = with_outcome(row("ok"), OutcomeKind::UserStop, "stopped");
+    let (sessions, failures) = split([&failed, &good]);
+    assert_eq!(sessions, [&good]);
+    assert_eq!(failures, [&failed]);
+    for period in Period::ALL {
+        let totals = stats(&[failed.clone(), good.clone()], period, 2_000);
+        assert_eq!(totals.sessions, 1, "{period:?}");
+        assert_eq!(totals.total_time_ms, 1_000);
+    }
+}
+
 /// ui-pages §2.7 download name, with the user's local date.
 #[test]
 fn export_names() {
