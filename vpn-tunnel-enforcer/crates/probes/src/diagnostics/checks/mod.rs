@@ -1,10 +1,8 @@
 //! Pure builders of the report items from plain data (the OS reads happen in `report.rs`).
 mod network;
+mod proxy;
 mod runtime;
 
-use std::sync::LazyLock;
-
-use regex::Regex;
 use vpnte_base::Msg;
 use vpnte_base::types::Verdict;
 
@@ -18,13 +16,8 @@ pub use runtime::{CORE_SERVICES, OTHER_SERVICES, app_log_item, service_items, tu
 #[cfg(test)]
 pub use runtime::{FRESH_PROBLEM_MS, engine_errors};
 
-static USERINFO: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)[^/@\s]*@").expect("static regex"));
-
-/// A proxy URL without its `user:password@` part: credentials never reach the report.
-pub fn strip_userinfo(url: &str) -> String {
-    USERINFO.replace_all(url, "$1").into_owned()
-}
+pub(super) use proxy::snapshot_proxies;
+pub use proxy::strip_userinfo;
 
 /// `runtime-app`: OS, architecture, app version, elevation and directories.
 pub fn app_item(os: &OsInfo, version: &str, elevated: bool, dirs: &[(&str, String)]) -> CheckItem {

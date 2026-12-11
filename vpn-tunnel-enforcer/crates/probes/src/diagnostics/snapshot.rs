@@ -195,7 +195,7 @@ pub fn collect(
     app: Map<String, Value>,
 ) -> Value {
     let os = sysinfo::os_info();
-    let sp = SystemProxy::read();
+    let (winhttp, wininet) = super::checks::snapshot_proxies(&SystemProxy::read());
     let mut doc = json!({
         "reason": reason.as_str(),
         "ts": ts.to_string(),
@@ -208,11 +208,8 @@ pub fn collect(
         "routesV4": section(adapters::routes(Family::V4), |r| r.iter().map(route_json).collect()),
         "routesV6": section(adapters::routes(Family::V6), |r| r.iter().map(route_json).collect()),
         "nrptRules": nrpt_rules(),
-        "winhttpProxy": match &sp.winhttp {
-            Some(p) => json!(p),
-            None => json!({ "error": "unreadable" }),
-        },
-        "wininetProxy": sp.wininet.as_ref().map_or(json!({ "error": "unreadable" }), |w| json!(w)),
+        "winhttpProxy": winhttp,
+        "wininetProxy": wininet,
         "listeners": WATCHED_PORTS.iter().map(|p| (p.to_string(), listener_json(*p))).collect::<Map<_, _>>(),
     });
     if let Value::Object(map) = &mut doc {
