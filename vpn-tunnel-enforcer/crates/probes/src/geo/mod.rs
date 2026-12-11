@@ -5,7 +5,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures_util::future::join_all;
@@ -238,7 +238,7 @@ impl<V: Clone> Cache<V> {
 }
 
 struct Inner {
-    enabled: AtomicBool,
+    enabled: watch::Sender<bool>,
     get: Arc<dyn JsonGet>,
     timing: Timing,
     cache: Mutex<Cache<Option<Iso2>>>,
@@ -265,7 +265,7 @@ impl Geo {
     fn build(enabled: bool, get: Arc<dyn JsonGet>, timing: Timing) -> Self {
         Self {
             inner: Arc::new(Inner {
-                enabled: AtomicBool::new(enabled),
+                enabled: watch::Sender::new(enabled),
                 get,
                 timing,
                 cache: Mutex::default(),
@@ -280,11 +280,11 @@ impl Geo {
     /// Turns lookups on or off. Off: no request at all (cached answers included), and reads in
     /// flight are abandoned within one poll tick.
     pub fn set_enabled(&self, on: bool) {
-        self.inner.enabled.store(on, Ordering::SeqCst);
+        self.inner.enabled.send_replace(on);
     }
 
     pub fn enabled(&self) -> bool {
-        self.inner.enabled.load(Ordering::SeqCst)
+        self.inner.enabled()
     }
 
     /// The country of `ip` by majority of geojs, ipinfo.io and ipwho.is (ties in that order),
@@ -297,7 +297,7 @@ impl Geo {
         routes: Vec<Route>,
         owner: Arc<dyn LookupOwner>,
     ) -> Option<Iso2> {
-        if !self.enabled() || !is_public_ip(ip) {
+        if !self.enabled() || !is_public_ip(ip) || !owner.is_current() {
             return None;
         }
         if let Some(hit) = self.inner.cached(ip) {
@@ -395,21 +395,26 @@ impl Geo {
         routes: &[Route],
         cancel: &CancellationToken,
     ) -> Option<AsnInfo> {
-        if !self.enabled() || !is_public_ip(ip) {
+        if !self.enabled() || !is_public_ip(ip) || cancel.is_cancelled() {
             return None;
         }
         let ttl = self.inner.timing.found_ttl;
         if let Some(info) = self.inner.asns.lock().get(ip, |_| ttl) {
             return Some(info);
         }
+        // Opting out interrupts an in-flight lookup and also prevents a
+        // fallback from starting, without adding a periodic polling task.
+        let mut enabled = self.inner.enabled.subscribe();
         for provider in [Provider::IpApiCo, Provider::IpWhoIs] {
             let deadline = Instant::now() + provider.timeout();
             let body = tokio::select! {
+                biased;
                 () = cancel.cancelled() => return None,
+                _ = enabled.wait_for(|on| !*on) => return None,
                 body = self.inner.fetch(provider, ip, routes, deadline) => body,
             };
             if let Some(info) = body.as_ref().and_then(|b| asn_of(provider, b)) {
-                if !self.enabled() {
+                if !self.enabled() || cancel.is_cancelled() {
                     return None;
                 }
                 self.inner.asns.lock().put(ip, info.clone());
@@ -476,7 +481,7 @@ fn asn_fields(provider: Provider, body: &Value) -> Option<AsnInfo> {
 
 impl Inner {
     fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::SeqCst)
+        *self.enabled.borrow()
     }
 
     /// `Some(answer)` while a cached answer is fresh (a country an hour, "none" 5 s).

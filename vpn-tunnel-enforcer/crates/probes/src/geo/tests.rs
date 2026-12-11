@@ -616,3 +616,40 @@ async fn asn_answers_are_kept_for_a_while() {
         "asked again once stale"
     );
 }
+
+/// A cache hit must not revive an obsolete selection or cancelled lookup.
+#[tokio::test(start_paused = true)]
+async fn stale_owners_do_not_receive_cached_geo() {
+    let (geo, fake) = scripted(all_say("FI", Duration::ZERO));
+    let at = ip("8.8.8.8");
+    assert_eq!(geo.country(at, vec![], owner()).await, iso("FI"));
+    let stale = owner();
+    stale.current.store(false, Ordering::SeqCst);
+    assert_eq!(geo.country(at, vec![], stale.clone()).await, None);
+    assert_eq!(geo.country(ip("1.1.1.1"), vec![], stale).await, None);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 3);
+
+    let cancel = CancellationToken::new();
+    assert!(geo.asn(at, &[], &cancel).await.is_some());
+    cancel.cancel();
+    assert!(geo.asn(at, &[], &cancel).await.is_none());
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 4);
+}
+
+/// Disabling online lookups while the first provider is pending must drop it,
+/// not let it finish and then start the second provider.
+#[tokio::test(start_paused = true)]
+async fn disabling_geo_interrupts_asn_before_fallback() {
+    let (geo, fake) = scripted(|_, _| (Duration::from_secs(2), Err(Fault::Failed)));
+    let cancel = CancellationToken::new();
+    let pending = geo.asn(ip("8.8.8.8"), &[], &cancel);
+    let off = async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+        geo.set_enabled(false);
+    };
+    let (result, ()) = tokio::join!(pending, off);
+    assert!(result.is_none());
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.dropped.load(Ordering::SeqCst), 1);
+}

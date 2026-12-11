@@ -334,6 +334,9 @@ where
     F: Fn(Provider, IpAddr) -> Fut,
     Fut: Future<Output = Fetch>,
 {
+    if cancel.is_cancelled() {
+        return Err(super::CANCELLED.into());
+    }
     if let Some(hit) = cache.cached(ip) {
         return Ok(hit);
     }

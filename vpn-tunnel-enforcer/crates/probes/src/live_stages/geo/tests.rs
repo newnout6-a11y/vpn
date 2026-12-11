@@ -93,6 +93,14 @@ async fn falls_back_caches_and_backs_off() {
         .await
         .unwrap();
     assert_eq!(calls.load(Ordering::Relaxed), 2, "cached");
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert_eq!(
+        lookup_with(&cache, ip("198.51.100.10"), &cancelled, fetch)
+            .await
+            .unwrap_err(),
+        CANCELLED
+    );
     lookup_with(&cache, ip("198.51.100.11"), &cancel, fetch)
         .await
         .unwrap();
