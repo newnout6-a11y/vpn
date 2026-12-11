@@ -179,7 +179,12 @@ fn history(cx: &mut Ctx<'_>) {
 fn automation(cx: &mut Ctx<'_>) {
     if let Some(old) = cx.open("scheduler") {
         let (doc, warnings) = Schedules::from_legacy(&old);
-        cx.report.dropped += warnings.len();
+        // A previously dormant all-day row is kept, disabled and editable.
+        // Its notice is not evidence that a row went missing.
+        cx.report.dropped += warnings
+            .iter()
+            .filter(|m| m.key != "automation.scheduler.importDisabledDay")
+            .count();
         cx.report.notes.extend(warnings);
         let rows = doc.schedules.len();
         cx.write_new(doc, rows);
