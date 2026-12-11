@@ -203,7 +203,11 @@ unsafe extern "system" fn on_message(
             Some((bell.clone(), on.clone()))
         });
         // Outside the borrow: showing the window dispatches messages to it right away.
+        // Closing the old window is asynchronous. A bell it queued before a rebuild may
+        // arrive after attach() has posted the same ask to its replacement. Attach and
+        // dispatch are on this UI thread; only the current answerer may take the ask.
         if let Some((bell, on)) = entry
+            && bell.0.hwnd.load(Ordering::SeqCst) == key
             && let Some(ask) = bell.take()
         {
             on(ask);

@@ -97,3 +97,28 @@ fn an_early_ask_waits_and_a_destroyed_window_lets_go() {
     assert_eq!(bell.take(), Some(Ask::Hide), "kept for the next window");
     assert_eq!(bell.take(), None);
 }
+
+/// A WebView2 rebuild queues closing the old window, then mounts its replacement on the same
+/// UI thread. A queued dispatch to the old HWND must not take the replacement's pending ask.
+#[test]
+fn an_old_window_cannot_consume_the_replacements_ask() {
+    let bell = WindowBell::default();
+    let old = window();
+    let old_seen = answering(old, &bell);
+    bell.show(); // posted to the first window, but not dispatched yet
+    let new = window();
+    let new_seen = answering(new, &bell);
+    pump(old);
+    assert!(old_seen.borrow().is_empty());
+    pump(new);
+    assert_eq!(*new_seen.borrow(), [Ask::Show]);
+
+    bell.hide();
+    // SAFETY: the test's own windows.
+    unsafe { DestroyWindow(old) }.unwrap();
+    pump(new);
+    assert_eq!(*new_seen.borrow(), [Ask::Show, Ask::Hide]);
+    assert!(old_seen.borrow().is_empty());
+    // SAFETY: the test's own window.
+    unsafe { DestroyWindow(new) }.unwrap();
+}
