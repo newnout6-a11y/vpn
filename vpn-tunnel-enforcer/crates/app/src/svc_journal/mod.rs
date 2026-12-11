@@ -76,7 +76,7 @@ impl Journal {
         let file = EventFile::new(root, cap);
         let fresh = !file.exists();
         let records = file.read();
-        let next = records.iter().map(|r| r.seq).max().map_or(1, |m| m + 1);
+        let next = records.last().map_or(1, |r| r.seq + 1);
         let journal = Arc::new(Journal {
             file,
             state: Mutex::new(State { records, next }),
@@ -95,6 +95,12 @@ impl Journal {
         let mut rotated = false;
         let mut added = false;
         for new in news {
+            if state.next == u64::MAX {
+                for (i, row) in state.records.iter_mut().enumerate() {
+                    row.seq = i as u64 + 1;
+                }
+                state.next = state.records.len() as u64 + 1;
+            }
             let record = Record::redacted(state.next, new);
             state.next += 1;
             match self.file.append(&record) {
@@ -117,7 +123,7 @@ impl Journal {
         }
         drop(state);
         if added {
-            self.changes.send_modify(|n| *n += 1);
+            self.changes.send_modify(|n| *n = n.wrapping_add(1));
         }
     }
 
@@ -148,7 +154,7 @@ impl Journal {
         state.records.clear();
         drop(state);
         tracing::info!("event journal cleared");
-        self.changes.send_modify(|n| *n += 1);
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
         Ok(())
     }
 
@@ -161,8 +167,15 @@ impl Journal {
         let mut news: Vec<NewRecord> = entries
             .iter()
             .flat_map(|entry| {
-                let up = session_up(entry.started_at, &entry.profile_name, entry.mode, None);
-                [up, session_end(entry)]
+                // A failed attempt never became a connected session. Replaying
+                // stored history must not invent a successful start for it.
+                let failed = entry
+                    .outcome
+                    .as_ref()
+                    .is_some_and(|o| o.kind == vpnte_tunnel::outcome::OutcomeKind::StartFailed);
+                let up = (!failed)
+                    .then(|| session_up(entry.started_at, &entry.profile_name, entry.mode, None));
+                up.into_iter().chain(std::iter::once(session_end(entry)))
             })
             .collect();
         news.sort_by_key(|n| n.at);

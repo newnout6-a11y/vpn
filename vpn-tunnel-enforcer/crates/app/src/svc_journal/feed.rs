@@ -31,20 +31,28 @@ pub fn spawn(journal: Arc<Journal>, backend: &Arc<Backend>) {
 }
 
 /// Every row the history gains is a session end (or a failed start).
-pub(super) async fn ends(journal: Arc<Journal>, history: History, shutdown: CancellationToken) {
+pub(super) fn ends(
+    journal: Arc<Journal>,
+    history: History,
+    shutdown: CancellationToken,
+) -> impl Future<Output = ()> {
+    // Capture the baseline synchronously. A row added before the first task
+    // poll is a new row too, not part of the pre-existing history.
     let mut changes = history.subscribe();
     let mut known: HashSet<String> = history.list().into_iter().map(|e| e.id).collect();
-    loop {
-        tokio::select! {
-            () = shutdown.cancelled() => break,
-            changed = changes.changed() => if changed.is_err() { break },
+    async move {
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                changed = changes.changed() => if changed.is_err() { break },
+            }
+            let entries = history.list();
+            let mut new: Vec<_> = entries.iter().filter(|e| !known.contains(&e.id)).collect();
+            new.sort_by_key(|e| e.ended_at);
+            journal.append(new.into_iter().map(session_end));
+            // A clear or the ring's cap drops rows: only the current ones need remembering.
+            known = entries.into_iter().map(|e| e.id).collect();
         }
-        let entries = history.list();
-        let mut new: Vec<_> = entries.iter().filter(|e| !known.contains(&e.id)).collect();
-        new.sort_by_key(|e| e.ended_at);
-        journal.append(new.into_iter().map(session_end));
-        // A clear or the ring's cap drops rows: only the current ones need remembering.
-        known = entries.into_iter().map(|e| e.id).collect();
     }
 }
 
@@ -72,31 +80,33 @@ pub(super) async fn starts(
 }
 
 /// A new runtime warning (restarts, an unreachable proxy, ...) as a warning event.
-pub(super) async fn warnings(
+pub(super) fn warnings(
     journal: Arc<Journal>,
     mut status: watch::Receiver<TunStatus>,
     shutdown: CancellationToken,
-) {
+) -> impl Future<Output = ()> {
     let mut last: Option<Msg> = status.borrow_and_update().warning.clone();
-    loop {
-        tokio::select! {
-            () = shutdown.cancelled() => break,
-            changed = status.changed() => if changed.is_err() { break },
+    async move {
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                changed = status.changed() => if changed.is_err() { break },
+            }
+            let warning = status.borrow_and_update().warning.clone();
+            if warning == last {
+                continue;
+            }
+            if let Some(title) = &warning {
+                journal.append([NewRecord {
+                    at: now_ms(),
+                    topic: Topic::Connection,
+                    tone: Tone::Warn,
+                    title: title.clone(),
+                    body: None,
+                    session: None,
+                }]);
+            }
+            last = warning;
         }
-        let warning = status.borrow_and_update().warning.clone();
-        if warning == last {
-            continue;
-        }
-        if let Some(title) = &warning {
-            journal.append([NewRecord {
-                at: now_ms(),
-                topic: Topic::Connection,
-                tone: Tone::Warn,
-                title: title.clone(),
-                body: None,
-                session: None,
-            }]);
-        }
-        last = warning;
     }
 }

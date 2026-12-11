@@ -1,9 +1,11 @@
 //! `events.jsonl` + `events.1.jsonl` in the data folder: one JSON record per line, a new
 //! generation once the current one passes the cap (so the journal stays under twice the cap).
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use super::MAX_RECORDS;
 use super::record::Record;
 
 /// The current generation.
@@ -36,16 +38,38 @@ impl EventFile {
 
     /// Every readable record, oldest first; a damaged line (a write cut by a crash) is skipped.
     pub fn read(&self) -> Vec<Record> {
-        [&self.previous, &self.current]
-            .into_iter()
-            .filter_map(|path| fs::read(path).ok())
-            .flat_map(|bytes| {
-                String::from_utf8_lossy(&bytes)
-                    .lines()
-                    .filter_map(|line| serde_json::from_str::<Record>(line).ok())
-                    .collect::<Vec<_>>()
-            })
-            .collect()
+        let mut records = VecDeque::new();
+        for path in [&self.previous, &self.current] {
+            let bytes = match generation_tail(path) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    tracing::warn!(error = %e, "event generation could not be read");
+                    continue;
+                }
+            };
+            for raw in bytes.split(|&b| b == b'\n') {
+                if let Ok(row) = serde_json::from_slice::<Record>(raw) {
+                    if records.len() == MAX_RECORDS {
+                        records.pop_front();
+                    }
+                    records.push_back(row);
+                }
+            }
+        }
+        let mut records: Vec<Record> = records.into();
+        // Damaged generations may contain repeated or exhausted row keys.
+        // Keep the readable records, not the broken counter. Do not repair
+        // historical files on disk just because the journal was opened.
+        if records.first().is_some_and(|r| r.seq == 0)
+            || records.last().is_some_and(|r| r.seq > u64::MAX / 2)
+            || records.windows(2).any(|w| w[0].seq >= w[1].seq)
+        {
+            for (i, row) in records.iter_mut().enumerate() {
+                row.seq = i as u64 + 1;
+            }
+        }
+        records
     }
 
     /// Appends `record`; `true` when the current generation passed the cap and became the
@@ -53,6 +77,9 @@ impl EventFile {
     pub fn append(&self, record: &Record) -> io::Result<bool> {
         let mut line = serde_json::to_vec(record).map_err(io::Error::other)?;
         line.push(b'\n');
+        if line.len() as u64 >= CAP_BYTES {
+            return Err(io::Error::other("event exceeds the generation budget"));
+        }
         if let Some(parent) = self.current.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -83,6 +110,28 @@ impl EventFile {
         }
         File::create(&self.current).map(drop)
     }
+}
+
+/// Rotation happens after a complete line, so allow one full cap of
+/// overshoot. For an older oversized generation, load only recent complete
+/// records; neither an oversized line nor a concurrently growing log can
+/// turn startup into an unbounded allocation.
+fn generation_tail(path: &Path) -> io::Result<Vec<u8>> {
+    const LIMIT: u64 = 2 * CAP_BYTES;
+    let mut file = vpnte_core::paths::open_plain_input(path)?;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(LIMIT + 1);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(len - start).read_to_end(&mut bytes)?;
+    if start > 0 {
+        let first = bytes
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(bytes.len(), |i| i + 1);
+        bytes.drain(..first);
+    }
+    Ok(bytes)
 }
 
 fn ends_with_newline(file: &mut File) -> io::Result<bool> {

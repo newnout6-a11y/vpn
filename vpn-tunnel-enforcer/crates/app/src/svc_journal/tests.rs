@@ -437,3 +437,66 @@ fn kill_switch_changes_are_protection_events() {
     assert_eq!(records[3].title.args[0].1, "Офис");
     assert!(!records[4].title.args[0].1.contains("11111111"));
 }
+
+#[test]
+fn broken_row_keys_and_oversized_history_do_not_block_recent_events() {
+    use std::io::Write;
+    let tmp = TempDir::new("journal-recent");
+    let path = tmp.0.join(FILE);
+    let mut f = std::fs::File::create(&path).unwrap();
+    // Force the bounded tail path; only the last records fit.
+    f.set_len(CAP_BYTES * 8).unwrap();
+    std::io::Seek::seek(&mut f, std::io::SeekFrom::End(0)).unwrap();
+    f.write_all(b"torn\n").unwrap();
+    for seq in [u64::MAX, 1, 1] {
+        let item = from_notice(&note(Level::Info, "app.test.tick"), None, T0).unwrap();
+        serde_json::to_writer(&mut f, &Record::redacted(seq, item)).unwrap();
+        f.write_all(b"\n").unwrap();
+    }
+    drop(f);
+    let before = std::fs::metadata(&path).unwrap().len();
+    let journal = Journal::open(&tmp.0);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), before);
+    journal.append([from_notice(&note(Level::Info, "app.test.next"), None, T0 + 1).unwrap()]);
+    assert_eq!(
+        journal.records().iter().map(|r| r.seq).collect::<Vec<_>>(),
+        [1, 2, 3, 4]
+    );
+    drop(journal);
+    let again = Journal::open(&tmp.0);
+    assert_eq!(again.records().last().unwrap().seq, 4);
+}
+
+#[test]
+fn seeding_failed_attempts_never_adds_a_successful_session_start() {
+    let tmp = TempDir::new("journal-failed-start");
+    let journal = Journal::open(&tmp.0);
+    journal.seed(&[Entry::from_new(entry("NL", T0, OutcomeKind::StartFailed)).unwrap()]);
+    assert_eq!(titles(&journal), ["logs.events.sessionFailed"]);
+    assert!(!journal.has_start(T0));
+}
+
+#[tokio::test]
+async fn immediate_changes_after_feed_installation_are_not_old_state() {
+    let tmp = TempDir::new("journal-first-poll");
+    let tunnel = FakeTunnel::new(false);
+    let backend = backend(&tmp, tunnel.clone());
+    let journal = Journal::open(&backend.dirs.root);
+    spawn_feeds(journal.clone(), &backend);
+    // Deliberately do not yield between installing and publishing.
+    backend
+        .history
+        .add(entry("NL", T0, OutcomeKind::NetworkLost))
+        .unwrap();
+    tunnel
+        .status
+        .send_modify(|s| s.warning = Some(Msg::new("tunnel.runtime.restarting")));
+    wait_for("new history and warning", || journal.records().len() == 2).await;
+    let mut actual = titles(&journal);
+    actual.sort();
+    assert_eq!(
+        actual,
+        ["logs.events.sessionEnd", "tunnel.runtime.restarting"]
+    );
+    backend.shutdown.cancel();
+}
