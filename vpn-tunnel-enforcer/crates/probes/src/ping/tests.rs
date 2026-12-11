@@ -233,6 +233,64 @@ async fn the_first_tcp_answer_of_any_source_wins() {
     assert_eq!(pick(none).await, None);
 }
 
+/// A good physical TCP result should not wait for a silent ICMP endpoint or
+/// start a duplicate unbound probe. Model the inner and outer race together.
+#[tokio::test(start_paused = true)]
+async fn healthy_tcp_does_not_wait_for_icmp_or_duplicate_the_probe() {
+    let echoed = std::cell::Cell::new(false);
+    let unbound = std::cell::Cell::new(false);
+    let physical = pick([prefer_tcp(after(50, Some(50)), async {
+        echoed.set(true);
+        after(1500, None).await
+    })]);
+    let started = Instant::now();
+    let got = race(physical, || {
+        unbound.set(true);
+        after(5, sample(5, PingPath::Tcp))
+    })
+    .await;
+    assert_eq!(got, sample(50, PingPath::Tcp));
+    assert_took(started.elapsed(), 50);
+    assert!(!echoed.get());
+    assert!(!unbound.get());
+}
+
+/// Empty TCP includes UDP-only profiles. A slow TCP target leaves enough
+/// time for ICMP without adding its whole timeout to the TCP budget.
+#[tokio::test(start_paused = true)]
+async fn fallback_echo_stays_inside_the_original_sample_window() {
+    for delay in [0, 40] {
+        let started = Instant::now();
+        let got = prefer_tcp(after(delay, None), after(25, Some(25))).await;
+        assert_eq!(got, (None, Some(25)));
+        assert_took(started.elapsed(), delay + 25);
+    }
+    let started = Instant::now();
+    let got = prefer_tcp(after(1800, None), after(1500, None)).await;
+    assert_eq!(got, (None, None));
+    assert_took(started.elapsed(), 1800);
+    // A speculative echo never beats a plausible TCP result.
+    let pair = prefer_tcp(after(450, Some(450)), after(20, Some(20)));
+    assert_eq!(pick([pair]).await, sample(450, PingPath::Tcp));
+}
+
+/// Exercise all TCP samples against a test-owned loopback endpoint. No
+/// adapter enumeration or Win32 echo is needed to exercise a TCP median.
+#[tokio::test]
+async fn local_tcp_median_reaches_the_listener_three_times() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dst = listener.local_addr().unwrap();
+    let (tcp, _) = prefer_tcp(tcp_median(None, dst), std::future::ready(None)).await;
+    assert!(tcp.is_some_and(|ms| ms > 0));
+    for _ in 0..SAMPLES {
+        let (_, client) = tokio::time::timeout(TCP_TIMEOUT, listener.accept())
+            .await
+            .expect("missing TCP sample")
+            .unwrap();
+        assert!(client.ip().is_loopback());
+    }
+}
+
 /// UDP transports are ICMP-only targets; IPv6 servers stay unbracketed.
 #[test]
 fn targets_of_profiles() {

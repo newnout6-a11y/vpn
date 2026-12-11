@@ -155,7 +155,7 @@ pub(crate) fn icmp_rtt(reply: &EchoReply, dst: IpAddr) -> Option<u32> {
 pub(crate) enum Step {
     /// SOCKS CONNECT through `mixed-direct-in` (TCP protocols, tunnel running).
     DirectSocks,
-    /// TCP (unless UDP-only) and ICMP from every physical source address at once: these bypass
+    /// Probe every physical source at once, TCP (unless UDP-only) with ICMP fallback. These bypass
     /// our TUN and other VPNs' TUNs that own the default route.
     Physical,
     /// Plain TCP (unless UDP-only) and ICMP (tunnel down only), racing `Physical` after
@@ -286,13 +286,12 @@ async fn physical(dst: SocketAddr, udp_only: bool) -> Option<PingSample> {
     pick(same_family.map(|src| both(Some(src), dst, udp_only))).await
 }
 
-/// Plain TCP (unless UDP-only) and ICMP at once (tunnel down only).
+/// Plain TCP (unless UDP-only) with ICMP fallback (tunnel down only).
 async fn unbound(dst: SocketAddr, udp_only: bool) -> Option<PingSample> {
     pick([both(None, dst, udp_only)]).await
 }
 
-/// TCP (unless UDP-only) and ICMP from `src` (`None` = unbound) at the same time, each only when
-/// plausible.
+/// TCP (unless UDP-only) with ICMP fallback from `src` (`None` = unbound), each only when plausible.
 async fn both(src: Option<IpAddr>, dst: SocketAddr, udp_only: bool) -> (Option<u32>, Option<u32>) {
     let loopback = dst.ip().is_loopback();
     let tcp = async {
@@ -303,7 +302,27 @@ async fn both(src: Option<IpAddr>, dst: SocketAddr, udp_only: bool) -> (Option<u
             .await
             .filter(|&ms| plausible(ms, loopback))
     };
-    tokio::join!(tcp, echo(src, dst.ip()))
+    prefer_tcp(tcp, echo(src, dst.ip())).await
+}
+
+/// Returns the TCP result first when possible, ICMP only as a fallback.
+async fn prefer_tcp(
+    tcp: impl Future<Output = Option<u32>>,
+    icmp: impl Future<Output = Option<u32>>,
+) -> (Option<u32>, Option<u32>) {
+    // Each Win32 echo uses a blocking thread. Avoid launching it for healthy
+    // TCP servers, and do not leave a new background worker per fast result.
+    // 300 ms leaves the full echo timeout inside the original TCP window.
+    tokio::pin!(tcp);
+    tokio::select! {
+        biased;
+        early = &mut tcp => return match early {
+            Some(ms) => (Some(ms), None),
+            None => (None, icmp.await),
+        },
+        () = tokio::time::sleep(TCP_TIMEOUT.saturating_sub(ICMP_TIMEOUT)) => {}
+    }
+    tokio::join!(tcp, icmp)
 }
 
 /// Runs `probes` (TCP, ICMP) at once: the first TCP answer wins at once, else the first ICMP one
