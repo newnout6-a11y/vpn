@@ -136,3 +136,116 @@ async fn requests_in_flight_are_bounded() {
     }
     assert_eq!(h.kill.asking.load(Ordering::SeqCst), total as u32);
 }
+
+/// The same policy gates the initial push, later status events and explicit requests.
+/// This is a private test pipe, not an installed service; all payloads are synthetic.
+#[tokio::test]
+async fn status_stream_and_request_follow_the_same_owner() {
+    use vpnte_tunnel::api::{ProxyEndpoint, SessionEndpoints};
+
+    let h = harness();
+    let endpoint = ProxyEndpoint {
+        port: 1,
+        user: "fixture".into(),
+        pass: "fixture".into(),
+    };
+    h.runtime.status.send_modify(|s| {
+        s.running = true;
+        s.session = Some(SessionEndpoints {
+            clash_port: 2,
+            clash_secret: "fixture".into(),
+            direct: endpoint.clone(),
+            probe: Some(endpoint),
+            tun_luid: None,
+            tun_alias: None,
+            proxy_port: None,
+            logs: Vec::new(),
+        });
+        s.proven_exit = Some("192.0.2.7".parse().expect("documentation address"));
+    });
+    let mut c = Raw::open(&h).await;
+    for (id, own) in [(2, false), (3, true), (4, false)] {
+        if id > 2 {
+            let client = h.host.controller.lock().clone().expect("controller").1;
+            *h.host.session_user.lock() = own.then_some(client);
+            h.runtime.status.send_modify(|_| {});
+        }
+        let ServerFrame::Event { event } = c.next().await else {
+            panic!("expected status event");
+        };
+        let Event::Status(status) = *event else {
+            panic!("expected status");
+        };
+        assert_eq!(status.session.is_some(), own);
+        assert_eq!(status.proven_exit.is_some(), own);
+        assert_eq!(status.recent_fault.is_some(), own);
+        c.send(id, Request::Status).await;
+        let ServerFrame::Reply { reply, .. } = c.answer(id).await else {
+            panic!("expected reply");
+        };
+        let Reply::Status(reply) = *reply else {
+            panic!("expected status");
+        };
+        assert_eq!(reply.tunnel.session, status.session);
+        assert_eq!(reply.tunnel.proven_exit, status.proven_exit);
+        assert_eq!(reply.recent_fault, status.recent_fault);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_foreign_stop_preserves_ownership_and_releases_the_slot() {
+    let h = harness();
+    let old = "S-1-5-21-99-98-97-9999";
+    *h.host.session_user.lock() = Some(old.into());
+    *h.runtime.last_exit.lock() = Some(ExitInfo {
+        at: 43,
+        code: Some(0),
+        stderr_tail: "old session fixture".into(),
+        user_initiated: true,
+        graceful: true,
+    });
+    h.runtime.stop_unconfirmed.store(true, Ordering::SeqCst);
+    let mut first = connect(&h).await;
+    assert_eq!(
+        code(first.hello("2.0.0").await.expect_err("retry")),
+        ErrorCode::Busy
+    );
+    assert!(h.host.owns_status(old));
+    assert!(h.host.controller.lock().is_none());
+    h.runtime.stop_unconfirmed.store(false, Ordering::SeqCst);
+    let mut next = connect(&h).await;
+    next.hello("2.0.0").await.expect("retry");
+    next.call(local_start(KillSwitchLevel::Off))
+        .await
+        .expect("start");
+    let Reply::Status(status) = next.call(Request::Status).await.expect("status") else {
+        panic!("expected status");
+    };
+    assert!(status.last_exit.is_none(), "not the previous owner's exit");
+    h.runtime.last_exit.lock().as_mut().expect("fixture").at += 1;
+    let Reply::Status(status) = next.call(Request::Status).await.expect("status") else {
+        panic!("expected status");
+    };
+    assert_eq!(status.last_exit.expect("new run").at, 44);
+}
+
+#[tokio::test]
+async fn last_leave_retries_an_unproven_process_exit_before_removing_protection() {
+    let h = harness();
+    let mut c = connect(&h).await;
+    c.hello("2.0.0").await.expect("hello");
+    c.call(local_start(KillSwitchLevel::Standard))
+        .await
+        .expect("start");
+    h.runtime.stop_unconfirmed.store(true, Ordering::SeqCst);
+    let err = c.call(Request::ForgetMe).await.expect_err("still alive");
+    assert_eq!(code(err), ErrorCode::Failed);
+    assert_eq!(h.kill.level(), KillSwitchLevel::Standard);
+    assert_eq!(h.removed.load(Ordering::SeqCst), 0);
+    h.runtime.stop_unconfirmed.store(false, Ordering::SeqCst);
+    assert_eq!(
+        c.call(Request::ForgetMe).await.expect("retry"),
+        Reply::Done { removing: true }
+    );
+    wait_for("removal", || h.removed.load(Ordering::SeqCst) == 1).await;
+}

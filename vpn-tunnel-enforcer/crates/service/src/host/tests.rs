@@ -38,6 +38,8 @@ struct FakeRuntime {
     status: watch::Sender<TunStatus>,
     events: broadcast::Sender<TunnelEvent>,
     stops: Mutex<Vec<StopOptions>>,
+    stop_unconfirmed: AtomicBool,
+    last_exit: Mutex<Option<ExitInfo>>,
     starts: Mutex<Vec<StartRequest>>,
 }
 
@@ -47,6 +49,8 @@ impl FakeRuntime {
             status: watch::channel(TunStatus::default()).0,
             events: broadcast::channel(64).0,
             stops: Mutex::new(Vec::new()),
+            stop_unconfirmed: AtomicBool::new(false),
+            last_exit: Mutex::new(None),
             starts: Mutex::new(Vec::new()),
         })
     }
@@ -97,11 +101,15 @@ impl Runtime for FakeRuntime {
 
     async fn stop(&self, opts: StopOptions) -> StopReceipt {
         self.stops.lock().push(opts);
+        let stopped = !self.stop_unconfirmed.load(Ordering::SeqCst);
+        if stopped {
+            self.status.send_modify(|s| s.session = None);
+        }
         self.emit(TunStatusKind::Stopped, false);
         StopReceipt {
             operation_id: "stop_test".into(),
-            ok: true,
-            runtime_stopped: true,
+            ok: stopped,
+            runtime_stopped: stopped,
             forced: false,
             protection_released: Some(!opts.preserve_protection),
             baseline_restored: Some(true),
@@ -153,7 +161,7 @@ impl Runtime for FakeRuntime {
     }
 
     fn last_exit(&self) -> Option<ExitInfo> {
-        None
+        self.last_exit.lock().clone()
     }
 
     fn recent_fault(&self) -> Option<OutboundFault> {

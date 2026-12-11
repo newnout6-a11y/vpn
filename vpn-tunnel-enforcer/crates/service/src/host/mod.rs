@@ -77,6 +77,9 @@ pub struct Host {
     /// The last operation of another user's session that [`Host::admit`] ended, as `(seq,
     /// started at)`: its steps stay in the runtime's status until the next operation begins.
     ended_op: Mutex<Option<(u64, UnixMs)>>,
+    /// Stop can leave the last diagnostic in the runtime after a change of Windows user.
+    /// Keep only its time, never an extra copy of its text.
+    ended_exit: Mutex<Option<UnixMs>>,
     /// The runtime's current native generation (its last `StartBegan`), for a take-over.
     generation: Arc<AtomicU64>,
     /// Where the last started session is kept for a resume ([`Host::keep_sessions_in`]).
@@ -98,6 +101,7 @@ impl Host {
             session_user: Arc::default(),
             upstream: Mutex::new(None),
             ended_op: Mutex::new(None),
+            ended_exit: Mutex::new(None),
             generation: Arc::default(),
             memory: OnceLock::new(),
             self_tests: OnceLock::new(),
@@ -133,6 +137,17 @@ impl Host {
         let _ = self.self_tests.set(results);
     }
 
+    /// Session ownership, separate from the pipe's controller slot.
+    fn owns_status(&self, user: &str) -> bool {
+        self.session_user.lock().as_deref() == Some(user)
+    }
+
+    /// Exclude the last exit left by another user even after a new start acquires ownership.
+    fn own_exit(&self) -> Option<crate::proto::ExitWire> {
+        let exit = self.deps.runtime.last_exit()?;
+        (*self.ended_exit.lock() != Some(exit.at)).then(|| crate::proto::ExitWire::from(&exit))
+    }
+
     /// The operation steps as `user` reads them (review connectlive-b3): only his own session's,
     /// like its proven exit, and never the last operation of another user's session that
     /// [`Host::admit`] ended, which a start of his refused before its first step would inherit.
@@ -160,6 +175,10 @@ impl Host {
             .listed_only
             .unwrap_or_else(|| self.deps.inputs.get().only_listed.is_some());
         let result = self.self_tests.get()?.borrow().clone()?;
+        // The self-test watch need not yet have been cleared when a new session starts.
+        if tunnel.started_at.is_some_and(|start| result.at < start) {
+            return None;
+        }
         Some(result.with_scope(listed_only))
     }
 
@@ -214,10 +233,11 @@ impl Host {
 
     /// A new controller: a session kept for another Windows user ends first ("Always" in force
     /// keeps its block); the same user's app takes his over.
-    async fn admit(&self, user: &str) {
+    /// False leaves that owner and resume data intact so cleanup can be retried.
+    async fn admit(&self, user: &str) -> bool {
         let other = self.session_user.lock().clone();
         if other.is_none_or(|u| u == user) {
-            return;
+            return true;
         }
         let keep_block = self.deps.kill_switch.level_in_force() == KillSwitchLevel::Strict;
         let receipt = self
@@ -228,6 +248,12 @@ impl Host {
                 preserve_last: false,
             })
             .await;
+        // A retained process can already report an idle status. Conversely, a protection
+        // warning alone does not mean a process is live: leave cleanup available.
+        if !self.process_stop_confirmed(&receipt) {
+            tracing::warn!("other session has not stopped; keeping its owner");
+            return false;
+        }
         tracing::info!(
             ok = receipt.ok,
             keep_block,
@@ -238,7 +264,15 @@ impl Host {
         let last =
             (self.deps.runtime.status().borrow().steps.as_ref()).map(|op| (op.seq, op.started_at));
         *self.ended_op.lock() = last;
+        *self.ended_exit.lock() = self.deps.runtime.last_exit().map(|exit| exit.at);
         self.forget_session(None);
+        true
+    }
+
+    fn process_stop_confirmed(&self, receipt: &vpnte_tunnel::api::StopReceipt) -> bool {
+        let status = self.deps.runtime.status();
+        let current = status.borrow();
+        receipt.runtime_stopped && !current.running && current.session.is_none()
     }
 
     fn release(&self, conn: u64) {

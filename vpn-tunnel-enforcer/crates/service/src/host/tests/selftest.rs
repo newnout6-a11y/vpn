@@ -131,3 +131,18 @@ async fn a_version_1_client_never_gets_the_self_test() {
             if matches!(*reply, Reply::Welcome { protocol, .. } if protocol == back)
     ));
 }
+
+#[tokio::test]
+async fn a_test_older_than_the_current_run_is_not_its_result() {
+    let h = harness();
+    let mut c = Raw::open(&h).await;
+    let results = tun_session(&h, &mut c).await;
+    h.runtime.status.send_modify(|s| s.started_at = Some(100));
+    results.send_replace(Some(sample(99)));
+    assert!(status_reply(&mut c, 3).await.tunnel.self_test.is_none());
+    results.send_replace(Some(sample(101)));
+    assert_eq!(
+        status_reply(&mut c, 4).await.tunnel.self_test.map(|r| r.at),
+        Some(101)
+    );
+}

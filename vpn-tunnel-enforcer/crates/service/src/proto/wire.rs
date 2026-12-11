@@ -78,6 +78,20 @@ pub const RULE_SETS_PROTOCOL: u32 = 4;
 pub const RUN_FACTS_PROTOCOL: u32 = 5;
 
 impl StatusWire {
+    /// Retains machine-wide status, but removes the session data that requires ownership.
+    pub(crate) fn restrict_to_owner(&mut self, own: bool) {
+        if !own {
+            self.session = None;
+            self.proxy_addr = None;
+            self.profile_name = None;
+            self.last_exit = None;
+            self.recent_fault = None;
+            self.self_test = None;
+            self.proven_exit = None;
+            self.steps = None;
+        }
+    }
+
     /// The status as a client of `protocol` reads it (structs refuse unknown fields).
     pub fn speak(mut self, protocol: u32) -> Self {
         if protocol < RULE_SETS_PROTOCOL {
@@ -807,6 +821,50 @@ mod tests {
         let old: StatusWire =
             serde_json::from_str(r#"{"running":true,"startedAt":1000}"#).expect("a v4 status");
         assert_eq!((old.listed_only, old.proven_exit), (None, None));
+    }
+
+    #[test]
+    fn session_endpoints_are_not_serialized_for_a_non_owner() {
+        let mut status = endpoint_fixture();
+        status.restrict_to_owner(false);
+        // Existing machine-wide status and negotiated wire format stay intact.
+        let json = serde_json::to_value(&status).expect("status");
+        assert_eq!(json["running"], true);
+        assert!(json["session"].is_null());
+        assert!(json.get("provenExit").is_none());
+        assert!(!json.to_string().contains("fixture-value"));
+    }
+
+    #[test]
+    fn same_owner_keeps_the_complete_session_status() {
+        let original = endpoint_fixture();
+        let mut projected = original.clone();
+        projected.restrict_to_owner(true);
+        assert_eq!(projected, original);
+    }
+
+    fn endpoint_fixture() -> StatusWire {
+        let endpoint = EndpointWire {
+            port: 1,
+            user: "fixture-value".into(),
+            pass: "fixture-value".into(),
+        };
+        StatusWire {
+            running: true,
+            proxy_addr: Some("fixture-value".into()),
+            profile_name: Some("fixture-value".into()),
+            session: Some(SessionWire {
+                clash_port: 2,
+                clash_secret: "fixture-value".into(),
+                direct: endpoint.clone(),
+                probe: Some(endpoint),
+                tun_luid: None,
+                tun_alias: None,
+                logs: Vec::new(),
+            }),
+            proven_exit: Some("198.51.100.42".parse().expect("documentation address")),
+            ..StatusWire::default()
+        }
     }
 
     /// The run facts go from the runtime's status to the wire and back unchanged.

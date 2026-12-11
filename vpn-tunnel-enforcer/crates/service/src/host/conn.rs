@@ -18,7 +18,7 @@ use super::{HELLO_TIMEOUT, Host};
 use crate::pipe::{ClientInfo, ident};
 use crate::proto::frame::{self, FrameError};
 use crate::proto::{
-    ClientFrame, ErrorCode, Event, ExitWire, PROTOCOL, Reply, Request, ServerFrame, StatusWire,
+    ClientFrame, ErrorCode, Event, PROTOCOL, Reply, Request, ServerFrame, StatusWire,
     TunnelEventWire, WireError, negotiate,
 };
 
@@ -102,7 +102,10 @@ pub(super) async fn run(
         return refuse_with(pipe, fid, ErrorCode::Busy, key).await;
     }
     drop(unidentified);
-    host.admit(&client.user).await;
+    if !host.admit(&client.user).await {
+        host.release(id);
+        return refuse(pipe, fid, ErrorCode::Busy).await;
+    }
     if let Err(err) = host.deps.users.add(&client.user) {
         tracing::warn!(error = %err, "users list not saved");
     }
@@ -334,17 +337,16 @@ impl Status {
 
     fn take(&mut self) -> StatusWire {
         let mut wire = StatusWire::from(&*self.rx.borrow_and_update());
-        if self.host.session_user.lock().as_deref() == Some(self.user.as_str()) {
+        let own = self.host.owns_status(&self.user);
+        if own {
             let runtime = &self.host.deps.runtime;
-            wire.last_exit = runtime.last_exit().as_ref().map(ExitWire::from);
+            wire.last_exit = self.host.own_exit();
             wire.recent_fault = runtime.recent_fault();
-        } else {
-            // The run's exit address is its own user's, like its self-test.
-            wire.proven_exit = None;
         }
         wire.self_test = self.host.self_test_for(&self.user, &wire);
         self.host.steps_for(&self.user, &mut wire.steps);
         wire.rule_sets = self.host.deps.inputs.rule_sets();
+        wire.restrict_to_owner(own);
         let wire = wire.speak(self.protocol);
         if self.steps {
             wire
@@ -354,7 +356,17 @@ impl Status {
     }
 
     /// A reply as this client reads it.
-    fn reply(&self, reply: Reply) -> Reply {
+    fn reply(&self, mut reply: Reply) -> Reply {
+        // A completed request can wait while queued events are sent. Re-check ownership just
+        // before encoding a status reply, not just when the request took its snapshot.
+        if let Reply::Status(status) = &mut reply
+            && !self.host.owns_status(&self.user)
+        {
+            status.tunnel.restrict_to_owner(false);
+            status.last_exit = None;
+            status.recent_fault = None;
+            status.kept = None;
+        }
         let reply = reply.speak(self.protocol);
         if self.steps {
             reply
@@ -441,12 +453,15 @@ async fn serve<W: AsyncWrite + Unpin>(
             },
             Some((id, result)) = pending.next(), if !pending.is_empty() => {
                 let removing = matches!(result, Ok(Reply::Done { removing: true }));
-                let frame = match result {
-                    Ok(reply) => ServerFrame::Reply { id, reply: Box::new(status.reply(reply)) },
-                    Err(error) => ServerFrame::Failed { id, error },
+                let sent = if drain(&mut writer, &mut status, &mut events).await {
+                    let frame = match result {
+                        Ok(reply) => ServerFrame::Reply { id, reply: Box::new(status.reply(reply)) },
+                        Err(error) => ServerFrame::Failed { id, error },
+                    };
+                    send(&mut writer, &frame).await
+                } else {
+                    false
                 };
-                let sent = drain(&mut writer, &mut status, &mut events).await
-                    && send(&mut writer, &frame).await;
                 if removing {
                     (host.deps.on_last_user)();
                 }

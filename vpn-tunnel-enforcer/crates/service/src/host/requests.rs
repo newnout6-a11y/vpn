@@ -14,8 +14,8 @@ use super::Host;
 use super::inputs::Offer;
 use crate::pipe::ClientInfo;
 use crate::proto::{
-    ErrorCode, ExitWire, KeptSession, Reply, Request, ServerUpstream, StartReceiptWire,
-    StatusReply, StatusWire, StopReceiptWire, SwitchReceiptWire, TunnelStart, Upstream, WireError,
+    ErrorCode, KeptSession, Reply, Request, ServerUpstream, StartReceiptWire, StatusReply,
+    StatusWire, StopReceiptWire, SwitchReceiptWire, TunnelStart, Upstream, WireError,
 };
 use crate::validate;
 
@@ -305,6 +305,13 @@ impl Host {
     pub(super) async fn forget(&self, client: &ClientInfo) -> Result<Reply, WireError> {
         if self.deps.users.is_last(&client.user) {
             let receipt = self.deps.runtime.stop(StopOptions::default()).await;
+            if !self.process_stop_confirmed(&receipt) {
+                return Err(WireError::new(
+                    ErrorCode::Failed,
+                    ErrorKind::Conflict,
+                    "tunnel.runtime.cleanup.exitUnproven",
+                ));
+            }
             tracing::info!(ok = receipt.ok, "the last user leaves: tunnel stopped");
             let kill_switch = self.deps.kill_switch.clone();
             self.serialized(async move {
@@ -329,23 +336,22 @@ impl Host {
     /// The runtime's last exit and fault (an engine's stderr tail, a server's error) and the
     /// run's proven exit go only to the user whose start they came from (review service-b2).
     async fn status(&self, client: &ClientInfo) -> StatusReply {
+        // Wait for WFP first so the owner and runtime snapshots are taken without an await
+        // between authorization and collecting session data.
+        let protection = self.deps.kill_switch.status().await;
         let runtime = &self.deps.runtime;
         let mut tunnel = StatusWire::from(&*runtime.status().borrow());
         tunnel.self_test = self.self_test_for(&client.user, &tunnel);
         self.steps_for(&client.user, &mut tunnel.steps);
         tunnel.rule_sets = self.deps.inputs.rule_sets();
-        let own = self.session_user.lock().as_deref() == Some(client.user.as_str());
-        if !own {
-            tunnel.proven_exit = None;
-        }
+        let own = self.owns_status(&client.user);
+        tunnel.restrict_to_owner(own);
         let kept = own.then(|| self.kept(&tunnel)).flatten();
         StatusReply {
             tunnel,
-            last_exit: own
-                .then(|| runtime.last_exit().as_ref().map(ExitWire::from))
-                .flatten(),
+            last_exit: own.then(|| self.own_exit()).flatten(),
             recent_fault: own.then(|| runtime.recent_fault()).flatten(),
-            protection: self.deps.kill_switch.status().await,
+            protection,
             kept,
         }
     }
