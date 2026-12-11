@@ -1,5 +1,10 @@
 //! Foundation services: data directories, JSON stores, DPAPI secrets, settings, redaction, logging, net helpers, SOCKS5 client, operation registry, legacy-data primitives.
 
+#[cfg(all(not(windows), not(all(feature = "portable-lab", debug_assertions))))]
+compile_error!(
+    "vpnte-core requires Windows; only disposable debug tests may use --features vpnte-core/portable-lab"
+);
+#[cfg_attr(not(windows), path = "lab_seal.rs")]
 mod dpapi;
 #[cfg(test)]
 mod test_support;

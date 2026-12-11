@@ -8,6 +8,7 @@ use std::fs::OpenOptions;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+#[cfg(windows)]
 use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
@@ -17,10 +18,13 @@ use serde_json::{Map, Value};
 use tokio::sync::watch;
 use vpnte_base::types::now_ms;
 use vpnte_base::{AppError, AppResult, ErrorKind, Msg};
+#[cfg(windows)]
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+#[cfg(windows)]
 use windows::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
+#[cfg(windows)]
 use windows::core::HSTRING;
 
 /// Key of the format version in every document.
@@ -28,6 +32,7 @@ pub const SCHEMA_KEY: &str = "schemaVersion";
 
 /// Antivirus scanners and the search indexer hold freshly written files for a moment; these waits
 /// (≈0.8 s in total) cover that without hanging the caller.
+#[cfg(windows)]
 const RETRY_DELAYS_MS: [u64; 5] = [20, 50, 100, 200, 400];
 
 /// A persisted document type. Each crate owns its documents (contract §3.4).
@@ -447,6 +452,7 @@ fn set_aside_file(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+#[cfg(windows)]
 fn move_file(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
     let flags = if replace {
         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
@@ -467,6 +473,7 @@ fn move_file(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
 }
 
 /// Retries `op` while it fails with a sharing violation or access denied (transient holders).
+#[cfg(windows)]
 fn with_retry<R>(mut op: impl FnMut() -> io::Result<R>) -> io::Result<R> {
     let transient = |e: &io::Error| {
         e.raw_os_error().is_some_and(|c| {
@@ -483,6 +490,23 @@ fn with_retry<R>(mut op: impl FnMut() -> io::Result<R>) -> io::Result<R> {
             other => return other,
         }
     }
+}
+
+#[cfg(not(windows))]
+fn move_file(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
+    if replace {
+        std::fs::rename(from, to)
+    } else {
+        // Preserve the no-clobber guarantee for backups, even if a same-name
+        // destination appeared concurrently. These files are siblings.
+        std::fs::hard_link(from, to)?;
+        std::fs::remove_file(from)
+    }
+}
+
+#[cfg(not(windows))]
+fn with_retry<R>(mut op: impl FnMut() -> io::Result<R>) -> io::Result<R> {
+    op()
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@ use windows::Win32::Foundation::{E_INVALIDARG, HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
+pub use windows::core::Error;
 use windows::core::PCWSTR;
 use zeroize::{Zeroize, Zeroizing};
 

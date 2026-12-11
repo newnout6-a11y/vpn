@@ -1,18 +1,28 @@
 //! Where the app keeps its data, where the old Electron build kept its data, and where the engines are.
-use std::ffi::{OsString, c_void};
+use std::ffi::OsString;
+#[cfg(windows)]
+use std::ffi::c_void;
 use std::fs::{File, OpenOptions, TryLockError};
+#[cfg(windows)]
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tracing::subscriber::NoSubscriber;
 use vpnte_base::{AppError, AppResult, Msg};
+#[cfg(windows)]
 use windows::Win32::Foundation::HANDLE;
+#[cfg(windows)]
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+#[cfg(windows)]
 use windows::Win32::System::Com::CoTaskMemFree;
+#[cfg(windows)]
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+#[cfg(windows)]
 use windows::Win32::UI::Shell::{FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+#[cfg(windows)]
 use windows::core::Owned;
 
 /// Folder under `%APPDATA%` owned by this app.
@@ -169,6 +179,7 @@ fn ignored_overrides(env: impl Fn(&str) -> Option<OsString>) -> Vec<&'static str
 
 /// `true` when this process's token is elevated. `vpnte-winnet` has the same check, but this
 /// crate sits below it; a token never changes, so it is read once.
+#[cfg(windows)]
 fn process_is_elevated() -> bool {
     static ELEVATED: OnceLock<bool> = OnceLock::new();
     *ELEVATED.get_or_init(|| {
@@ -196,6 +207,7 @@ fn process_is_elevated() -> bool {
     })
 }
 
+#[cfg(windows)]
 fn roaming_app_data() -> AppResult<PathBuf> {
     // SAFETY: the GUID is a static constant; on success the returned string is CoTaskMemAlloc'ed,
     // read once while alive and freed exactly once below.
@@ -206,6 +218,18 @@ fn roaming_app_data() -> AppResult<PathBuf> {
         CoTaskMemFree(Some(raw.0 as *const _));
         Ok(path)
     }
+}
+
+// A portable fixture must provide explicit roots. Never infer a user's data directory.
+#[cfg(not(windows))]
+fn roaming_app_data() -> AppResult<PathBuf> {
+    Err(AppError::internal(anyhow::anyhow!(
+        "set explicit disposable lab directories"
+    )))
+}
+#[cfg(not(windows))]
+fn process_is_elevated() -> bool {
+    false
 }
 
 fn exe_dir() -> AppResult<PathBuf> {
@@ -239,6 +263,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn defaults_come_from_app_data_and_exe_dir() {
         let d =
             DataDirs::resolve_with(env_of(&[]), false, fixed(r"C:\AD"), fixed(r"C:\App")).unwrap();
@@ -257,6 +282,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn env_overrides_win_and_skip_the_known_folder() {
         let env = env_of(&[
             (ENV_DATA_DIR, r"D:\data"),
@@ -273,6 +299,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn empty_override_is_ignored() {
         let env = env_of(&[(ENV_DATA_DIR, ""), (ENV_LEGACY_DIR, r"D:\old")]);
         let d = DataDirs::resolve_with(env, false, fixed(r"C:\AD"), fixed(r"C:\App")).unwrap();
@@ -286,12 +313,13 @@ mod tests {
         let env = env_of(&[(ENV_LEGACY_DIR, "old"), (ENV_DATA_DIR, "data")]);
         let d = DataDirs::resolve_with(env, false, fixed(r"C:\AD"), fixed(r"C:\App")).unwrap();
         assert!(d.legacy_electron.is_absolute() && d.legacy_electron.ends_with("old"));
-        assert!(d.root.is_absolute() && d.logs.ends_with(r"data\logs"));
+        assert!(d.root.is_absolute() && d.logs.ends_with(Path::new("data").join("logs")));
     }
 
     /// PR review 4533368399: an elevated run takes the normal folders even when every override
     /// is set (`HKCU\Environment` is writable by any program of the user).
     #[test]
+    #[cfg(windows)]
     fn an_elevated_run_ignores_every_override() {
         let env = env_of(&[
             (ENV_DATA_DIR, r"D:\data"),
@@ -315,6 +343,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn known_folder_resolves_on_this_machine() {
         // Read-only: only asks Windows where Roaming AppData is; nothing is created or opened.
         let dir = roaming_app_data().unwrap();

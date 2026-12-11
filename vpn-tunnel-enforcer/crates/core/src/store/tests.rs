@@ -230,12 +230,12 @@ fn secrets_are_sealed_on_disk() {
 #[test]
 fn failed_write_keeps_the_old_state() {
     let tmp = TempDir::new("store");
-    let not_a_dir = put(
-        tmp.path(),
-        "occupied",
-        "a file where the data root should be",
-    );
-    let store = Store::<Doc>::open(&not_a_dir);
+    // Create the obstruction *after* open. Linux reports ENOTDIR for nested
+    // paths below a file, while Windows reported NotFound at open; both platforms
+    // now exercise an actual failed write from a writable store.
+    let store = Store::<Doc>::open(tmp.path());
+    assert_eq!(store.mode(), Mode::Writable);
+    put(tmp.path(), "nested", "a file where the directory should be");
     let rx = store.subscribe();
     let err = store.update(|d| d.count = 9).unwrap_err();
     assert_eq!(err.msg.unwrap().key, "core.store.writeFailed");
@@ -276,6 +276,7 @@ fn concurrent_updates_are_not_lost() {
 }
 
 /// Opens `path` the way an antivirus scanner does: no FILE_SHARE_DELETE, so it cannot be replaced.
+#[cfg(windows)]
 fn hold(path: &Path) -> std::fs::File {
     use std::os::windows::fs::OpenOptionsExt;
     OpenOptions::new()
@@ -286,6 +287,7 @@ fn hold(path: &Path) -> std::fs::File {
 }
 
 #[test]
+#[cfg(windows)]
 fn write_atomic_waits_for_a_transient_holder() {
     let tmp = TempDir::new("store");
     let path = put(tmp.path(), "f.json", "old");
@@ -301,6 +303,7 @@ fn write_atomic_waits_for_a_transient_holder() {
 }
 
 #[test]
+#[cfg(windows)]
 fn write_atomic_gives_up_and_cleans_up() {
     let tmp = TempDir::new("store");
     let path = put(tmp.path(), "f.json", "old");

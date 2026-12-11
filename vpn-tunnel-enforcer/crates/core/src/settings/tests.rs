@@ -172,7 +172,10 @@ fn proxy_credentials_are_sealed_once() {
         .unwrap();
     store.update(|s| s.apply(patch)).unwrap();
     let first = sealed();
-    assert!(first.as_str().unwrap().starts_with("dpapi:v1:"), "{first}");
+    assert!(
+        first.as_str().unwrap().starts_with(crate::secret::PREFIX),
+        "{first}"
+    );
     store.update(|s| s.stealth_mode = true).unwrap();
     assert_eq!(sealed(), first);
 }
@@ -359,7 +362,10 @@ fn log_key_is_created_once_and_kept() {
     let key = s.ensure_log_key().unwrap();
     assert_eq!(s.ensure_log_key(), Some(key), "a second call keeps the key");
     let text = serde_json::to_string(&s).unwrap();
-    assert!(text.contains("\"logKey\":\"dpapi:v1:") && !text.contains(&hex::encode(key)));
+    assert!(
+        text.contains(&format!("\"logKey\":\"{}", crate::secret::PREFIX))
+            && !text.contains(&hex::encode(key))
+    );
     let mut back: Settings = serde_json::from_str(&text).unwrap();
     assert_eq!(back.ensure_log_key(), Some(key));
     assert_eq!(back, s);
@@ -757,6 +763,7 @@ fn settings_store_writes_only_changes() {
 
 /// settingsNoop: when storage cannot be read, even an empty patch fails and nothing is written.
 #[test]
+#[cfg(windows)]
 fn unreadable_settings_refuse_every_save() {
     use std::os::windows::fs::OpenOptionsExt;
 

@@ -15,7 +15,10 @@ use zeroize::Zeroizing;
 
 use crate::dpapi;
 
-const PREFIX: &str = "dpapi:v1:";
+#[cfg(windows)]
+pub(crate) const PREFIX: &str = "dpapi:v1:";
+#[cfg(not(windows))]
+pub(crate) const PREFIX: &str = "lab-dpapi:v1:";
 const ENTROPY: &[u8] = b"VPNTE/secret/v1";
 
 /// Why a secret could not be sealed, opened or interpreted.
@@ -26,7 +29,7 @@ pub enum SecretError {
     Locked,
     /// DPAPI refused the operation.
     #[error("DPAPI call failed")]
-    Dpapi(#[from] windows::core::Error),
+    Dpapi(#[from] dpapi::Error),
     /// Sealing and opening again did not give the original value back.
     #[error("secret did not survive a seal/open round trip")]
     RoundTrip,
@@ -182,12 +185,12 @@ fn open(stored: &str) -> Option<Zeroizing<String>> {
 mod tests {
     use super::*;
 
-    /// AT-01-001: the stored form never carries the plaintext and opens again (real DPAPI).
+    /// AT-01-001: real DPAPI on Windows, a temporary envelope only in the portable lab.
     #[test]
-    fn round_trip_through_dpapi() {
+    fn sealed_round_trip() {
         let s = Secret::new("FAKE-PASSWORD");
         let json = serde_json::to_string(&s).unwrap();
-        assert!(json.starts_with("\"dpapi:v1:"), "{json}");
+        assert!(json.starts_with(&format!("\"{PREFIX}")), "{json}");
         assert!(!json.contains("FAKE-PASSWORD"));
         let back: Secret = serde_json::from_str(&json).unwrap();
         assert_eq!(back.expose(), Some("FAKE-PASSWORD"));

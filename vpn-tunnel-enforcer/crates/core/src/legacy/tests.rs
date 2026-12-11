@@ -258,7 +258,10 @@ fn key_errors_map_to_app_errors() {
         (e.kind, e.user_msg().key.as_ref()),
         (ErrorKind::Internal, "core.legacy.keyUnavailable")
     );
+    #[cfg(windows)]
     let e: AppError = KeyError::Dpapi(windows::core::Error::empty()).into();
+    #[cfg(not(windows))]
+    let e: AppError = KeyError::Dpapi(crate::dpapi::Error).into();
     assert_eq!(e.kind, ErrorKind::Permission);
     let e: AppError = KeyError::Header.into();
     assert_eq!(e.kind, ErrorKind::Validation);
@@ -770,6 +773,7 @@ fn a_missing_legacy_dir_is_simply_empty() {
     assert!(!dir.path().join("never-created").exists());
     // "Nothing to import" ends the import for good, so a failed check is an error, not "absent"
     // (`<` makes Windows answer ERROR_INVALID_NAME instead of "not found").
+    #[cfg(windows)]
     assert!(
         LegacyDir::at(dir.path().join("bad<name"))
             .stores_present()

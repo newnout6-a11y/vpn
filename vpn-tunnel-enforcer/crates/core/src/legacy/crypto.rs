@@ -72,7 +72,7 @@ pub enum KeyError {
     #[error("os_crypt.encrypted_key does not start with the DPAPI header")]
     Header,
     #[error("DPAPI could not unwrap the key: {0}")]
-    Dpapi(windows::core::Error),
+    Dpapi(dpapi::Error),
     #[error("the unwrapped key has {0} bytes instead of 32")]
     Length(usize),
 }
