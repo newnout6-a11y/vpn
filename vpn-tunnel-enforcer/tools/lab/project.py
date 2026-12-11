@@ -135,6 +135,19 @@ def project(root, dest):
            + engines.read_text()[engines.read_text().index("#[cfg(test)]\nmod echo_tests {"):])
     # Preserve the full original for the crate-wide locale usage test.
     runtime.with_name("echo_projection.rs").write_text(src)
+    # Keep route-confirmation semantics and test their pure/paused portions
+    # without creating adapters or opening a desktop session.
+    with runtime.open("a") as mod:
+        mod.write("#[cfg(test)] mod switch_projection;\n")
+    switch = runtime.with_name("switch_ops.rs")
+    src = ("use vpnte_base::{AppError, AppResult, ErrorKind, Msg};\n"
+           "use std::time::Duration;\nuse tokio_util::sync::CancellationToken;\n"
+           "use super::echo_projection::{EchoFailure, echo_failed, echo_failure};\n"
+           + between(switch, "/// How long a candidate proven", "/// How often a fresh candidate")
+           + between(switch, "fn unconfirmed(", "/// The runtime's effects for one protected switch.")
+           + between(switch, "/// The tunnel's echo", "/// How long a switch's stage")
+           + between(switch, "#[cfg(test)]\nmod confirm_tests {", "#[cfg(test)]\nmod exit_tests {"))
+    runtime.with_name("switch_projection.rs").write_text(src)
     tests = runtime.parent / "tests/mod.rs"
     helper = between(tests, "pub fn local_req()", "/// Obvious fakes:")
     tests.write_text("use std::sync::Arc;\nuse crate::api::{StartRequest, CaptureKind};\n"

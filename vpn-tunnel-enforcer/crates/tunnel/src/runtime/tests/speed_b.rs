@@ -348,6 +348,23 @@ async fn a_spent_budget_still_proves_by_traffic() {
     );
 }
 
+/// A slow Clash read cannot delay the traffic-first branch past the 3 s
+/// proof window. Its usual budgeted fallback follows, not a second poll.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_traffic_read_obeys_the_spent_budget_window() {
+    let (w, h) = switching(true).await;
+    w.budget_spent.store(true, Ordering::SeqCst);
+    w.downloads_ms.store(4_000, Ordering::SeqCst);
+    let (receipt, took) = switch(&w, &h, Origin::User).await;
+    assert!(receipt.committed && receipt.verified(), "{receipt:?}");
+    assert!(near(took, 100 + 3_000 + 300), "{took}: {:?}", w.log());
+    assert_eq!(
+        all(&w, "egress-via").len(),
+        2,
+        "initial proof plus fallback"
+    );
+}
+
 /// A key whose server is a name (the plain test keys dial address literals).
 const HOSTED_KEY: &str = "vless://00000000-0000-4000-8000-000000000002@b.example.com:443?security=tls&sni=example.com&type=tcp#Fake%20H";
 

@@ -81,6 +81,7 @@ def tests(workspace, target, out):
                    "cancel_at_each_boundary_preserves_the_previous_upstream",
                    "a_silent_capture_ends_the_wait_at_the_bound", "tun_form_follows_the_wfp_guard",
                    "a_large_echo_is_an_answer_but_not_an_exit_address",
+                   "switch_proof_compares_the_canonical_address", "traffic_only_proof_bounds_a_stalled_counter_read",
                    "a_stuck_service_is_passed_at_the_hedge", "silence_for_the_whole_budget_is_no_reply",
                    "guard_of_a_new_session", "terminal_outcomes", "slow_retries_back_off_to_five_minutes"),
         "probes": ("oversized_latency_replies_", "bounded_latency_replies_", "oversized_upload_replies_",

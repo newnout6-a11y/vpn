@@ -123,6 +123,26 @@ fn slot_note(slot: EngineSlot) -> StepNote {
 /// How long a candidate proven by its own traffic may take to show it.
 const TRAFFIC_PROOF: Duration = Duration::from_secs(3);
 const TRAFFIC_POLL: Duration = Duration::from_millis(250);
+
+/// A counter read may itself take longer than the entire proof window.
+/// Keep the read and polling delay inside the same stop/deadline race.
+async fn proves_by_download<F: std::future::Future<Output = bool>>(
+    cancel: &CancellationToken,
+    carries: impl Fn() -> F,
+) -> AppResult<bool> {
+    let traffic = async {
+        while !carries().await {
+            tokio::time::sleep(TRAFFIC_POLL).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(AppError::cancelled()),
+        () = tokio::time::sleep(TRAFFIC_PROOF) => Ok(false),
+        () = traffic => Ok(true),
+    }
+}
+
 /// How often a fresh candidate's own downloads are read during its one proof (loopback reads).
 const FRESH_POLL: Duration = Duration::from_millis(50);
 
@@ -267,21 +287,10 @@ impl RuntimeSwitch<'_> {
     /// [`TRAFFIC_PROOF`] prove it; none (an idle session) and it gets the probe it skipped,
     /// behind the budget as before.
     async fn confirm_by_traffic(&mut self, slot: EngineSlot) -> AppResult<()> {
-        let until = tokio::time::Instant::now() + TRAFFIC_PROOF;
-        loop {
-            let carried = self.engines.slot_downloads(self.clash, slot).await;
-            if carried.is_ok_and(|c| c.iter().any(|(_, down)| *down > 0)) {
-                tracing::info!(?slot, "switch: the new slot carries traffic");
-                self.proved_by = Some(StepNote::Traffic);
-                return Ok(());
-            }
-            if tokio::time::Instant::now() >= until {
-                break;
-            }
-            tokio::select! {
-                () = self.cancel.cancelled() => return Err(AppError::cancelled()),
-                () = tokio::time::sleep(TRAFFIC_POLL) => {}
-            }
+        if proves_by_download(self.cancel, || self.carries(slot)).await? {
+            tracing::info!(?slot, "switch: the new slot carries traffic");
+            self.proved_by = Some(StepNote::Traffic);
+            return Ok(());
         }
         let ep = self.slots.endpoints[slot.index()].clone();
         let creds = ep.creds();
@@ -308,7 +317,7 @@ fn tunnel_exit_matches(
     match seen {
         Err(e) if balanced && echo_failure(&e) == Some(EchoFailure::NoAddress) => Ok(()),
         Err(e) => Err(e),
-        Ok(seen) if !balanced && seen != expected => {
+        Ok(seen) if !balanced && seen.to_canonical() != expected.to_canonical() => {
             Err(unconfirmed("tunnel egress differs from the slot's"))
         }
         Ok(_) => Ok(()),
@@ -863,6 +872,42 @@ mod confirm_tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn traffic_only_proof_bounds_a_stalled_counter_read() {
+        let start = tokio::time::Instant::now();
+        let token = CancellationToken::new();
+        let delayed = || async {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            true
+        };
+        assert!(!proves_by_download(&token, delayed).await.unwrap());
+        assert_eq!(start.elapsed(), TRAFFIC_PROOF);
+        let pending = proves_by_download(&token, std::future::pending::<bool>);
+        let stop = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            token.cancel();
+        };
+        let stopped = tokio::time::Instant::now();
+        let (proof, ()) = tokio::join!(pending, stop);
+        assert_eq!(proof.unwrap_err().kind, ErrorKind::Cancelled);
+        assert!(stopped.elapsed() < TRAFFIC_POLL);
+        // Even a ready response must not win when a stop is already pending.
+        let result = proves_by_download(&token, || std::future::ready(true)).await;
+        assert_eq!(result.unwrap_err().kind, ErrorKind::Cancelled);
+    }
+
+    /// A dual-stack echo may spell the same endpoint as IPv4-mapped IPv6.
+    /// This is not a switch failure. Another host remains a mismatch.
+    #[test]
+    fn switch_proof_compares_the_canonical_address() {
+        let v4 = ip("198.51.100.1");
+        let mapped = ip("::ffff:198.51.100.1");
+        assert!(tunnel_exit_matches(Ok(mapped), v4, false).is_ok());
+        assert!(tunnel_exit_matches(Ok(v4), mapped, false).is_ok());
+        assert!(tunnel_exit_matches(Ok(ip("::ffff:198.51.100.2")), v4, false).is_err());
+        assert!(tunnel_exit_matches(Ok(ip("2001:db8::1")), v4, false).is_err());
     }
 
     /// Lab live-8 L8-1: a plain slot's tunnel exit must be the slot's own; a balanced slot's
