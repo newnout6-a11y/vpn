@@ -242,7 +242,7 @@ pub(crate) fn startup_settings(
     can_tunnel: bool,
     level: vpnte_base::types::KillSwitchLevel,
 ) -> Store<Settings> {
-    let pending = !root.join(crate::import::receipt::MARKER).is_file();
+    let pending = crate::import::receipt::Marker::read(root).is_none();
     let mut fresh = false;
     let settings = Store::<Settings>::open_with_initial(root, || {
         fresh = true;

@@ -19,7 +19,7 @@ pub use run::import_if_needed;
 /// What the import did, for the first-run notice and the maintenance page.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportReport {
-    /// `(document, rows)` written into the new data dir (document = its file under the data
+    /// `(document, rows)` written or verified byte-for-byte (document = its file under the data
     /// root, e.g. `profiles.json`; rows = entries in it, 1 for a settings document).
     pub imported: Vec<(String, usize)>,
     /// Encrypted values of the old data that could not be decrypted (the old app's key is
@@ -28,6 +28,8 @@ pub struct ImportReport {
     pub locked: usize,
     /// Invalid rows that were dropped (the owning crate refused them).
     pub dropped: usize,
+    /// Typed proxy receipt names to recheck before discarding legacy data.
+    pub unresolved_tweaks: usize,
     /// Notes for the user: the owning crates' warnings, settings adapted to an unelevated app,
     /// plaintext leftovers of the old app (by file name), files to retry.
     pub notes: Vec<Msg>,

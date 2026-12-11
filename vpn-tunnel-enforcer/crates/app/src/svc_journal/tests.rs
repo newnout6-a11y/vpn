@@ -292,6 +292,7 @@ fn import_notes_become_update_events() {
         imported: vec![("profiles.json".into(), 3)],
         locked: 0,
         dropped: 0,
+        unresolved_tweaks: 0,
         notes: vec![Msg::new("app.import.softMode")],
     };
     let events = import_events(&report, T0);

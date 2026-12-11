@@ -386,6 +386,8 @@ fn pending_preferences_survive_bootstrap_then_import() {
     assert!(settings.read(|s| s.advanced_mode && s.log_key.is_some()));
     assert_eq!(fx.doc("settings.json")["locale"], "en");
     assert_eq!(fx.doc("settings.json")["killSwitch"], "strict");
+    let done = super::receipt::Marker::read(&fx.new.0).unwrap();
+    assert!(done.covers(&vpnte_core::legacy::LegacyDir::at(&fx.old.0), &fx.new.0));
     assert_eq!(fx.old_files(), before);
     assert!(run(&fx.dirs(), &host(false)).is_none());
 }
@@ -438,16 +440,35 @@ fn a_new_receipt_refuses_changed_or_partial_sources() {
     fx.store("i18n", &json!({"locale":"en"}));
     run(&fx.dirs(), &host(false)).unwrap();
     let marker = Marker::read(&fx.new.0).unwrap();
-    assert!(marker.covers(&old));
+    assert!(marker.covers(&old, &fx.new.0));
     let valid = fx.doc(MARKER);
+    let path = fx.new.0.join("settings.json");
+    let content = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(!marker.covers(&old, &fx.new.0));
+    for damaged in [
+        "invalid",
+        " [1]",
+        r#"{"schemaVersion":0}"#,
+        r#"{"schemaVersion":3}"#,
+        r#"{"schemaVersion":2,"proxyOverride":{"host":"127.0.0.1","port":8080,"credentials":"dpapi:v1:bad"}}"#,
+    ] {
+        std::fs::write(&path, damaged).unwrap();
+        assert!(!marker.covers(&old, &fx.new.0), "{damaged}");
+    }
+    std::fs::write(&path, content).unwrap();
+    assert!(marker.covers(&old, &fx.new.0));
     fx.store("i18n", &json!({"locale":"ru"}));
-    assert!(!marker.covers(&old));
+    assert!(!marker.covers(&old, &fx.new.0));
     fx.store("i18n", &json!({"locale":"en"}));
     for (field, value) in [
         ("locked", json!(1)),
         ("dropped", json!(1)),
         ("skipped", json!(1)),
         ("source", json!("none")),
+        ("imported", json!({})),
+        ("imported", json!({"../unrelated.json": 1})),
+        ("importedAt", json!(i64::MAX)),
         ("inputs", json!({})),
         ("schemaVersion", json!(99)),
     ] {
@@ -455,10 +476,29 @@ fn a_new_receipt_refuses_changed_or_partial_sources() {
         partial[field] = value;
         std::fs::write(fx.new.0.join(MARKER), partial.to_string()).unwrap();
         assert!(
-            !Marker::read(&fx.new.0).is_some_and(|m| m.covers(&old)),
+            !Marker::read(&fx.new.0).is_some_and(|m| m.covers(&old, &fx.new.0)),
             "{field}"
         );
     }
+}
+
+#[test]
+fn a_migrated_profile_must_still_open_before_retiring_the_only_backup() {
+    use super::receipt::Marker;
+    use vpnte_core::legacy::LegacyDir;
+    let fx = Fixture::new("receipt-keys");
+    encrypted_install(&fx);
+    let old = LegacyDir::at(&fx.old.0);
+    run(&fx.dirs(), &host(false)).unwrap();
+    let marker = Marker::read(&fx.new.0).unwrap();
+    assert!(marker.covers(&old, &fx.new.0));
+    let path = fx.new.0.join("profiles.json");
+    let mut broken = fx.doc("profiles.json");
+    broken["profiles"][0]["profile"] = json!("dpapi:v1:bad");
+    std::fs::write(&path, broken.to_string()).unwrap();
+    assert!(!marker.covers(&old, &fx.new.0));
+    std::fs::write(&path, r#"{"schemaVersion":1,"profiles":[]}"#).unwrap();
+    assert!(!marker.covers(&old, &fx.new.0));
 }
 
 #[test]
@@ -535,7 +575,7 @@ fn direct_input_with_a_damaged_tail_is_not_a_complete_migration() {
         );
         let marker = Marker::read(&fx.new.0).unwrap();
         assert_eq!(
-            marker.covers(&vpnte_core::legacy::LegacyDir::at(&fx.old.0)),
+            marker.covers(&vpnte_core::legacy::LegacyDir::at(&fx.old.0), &fx.new.0),
             dropped == 0
         );
         assert_eq!(fx.old_files(), before);
@@ -668,4 +708,29 @@ fn locale_fragments_cover_the_code() {
         .collect();
     assert!(!used.is_empty());
     assert_eq!(used, sets[0], "keys in the code vs the fragments");
+}
+
+#[test]
+fn damaged_or_future_markers_do_not_materialize_default_preferences() {
+    use vpnte_base::types::KillSwitchLevel;
+    let fx = Fixture::new("marker-unreadable");
+    fx.store("i18n", &json!({"locale":"en"}));
+    for raw in ["{", "{}", r#"{"schemaVersion":99}"#] {
+        std::fs::write(fx.new.0.join(MARKER), raw).unwrap();
+        let r = run(&fx.dirs(), &host(false)).unwrap();
+        assert!(note(&r, "app.import.retry").is_some());
+        let seed = crate::svc_core::startup_settings(&fx.new.0, false, KillSwitchLevel::Off);
+        assert!(seed.read(|settings| settings.log_key.is_some()));
+        assert!(!seed.path().exists());
+        assert_eq!(std::fs::read_to_string(fx.new.0.join(MARKER)).unwrap(), raw);
+    }
+}
+
+#[test]
+fn an_unreadable_input_directory_is_pending_not_an_empty_install() {
+    let fx = Fixture::new("not-a-file");
+    std::fs::create_dir(fx.old.0.join("settings.json")).unwrap();
+    let result = run(&fx.dirs(), &host(false)).unwrap();
+    assert!(note(&result, "app.import.retry").is_some());
+    assert!(!fx.new.0.join(MARKER).exists());
 }

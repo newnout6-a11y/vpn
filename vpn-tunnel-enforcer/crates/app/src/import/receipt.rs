@@ -7,7 +7,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use vpnte_base::types::{UnixMs, now_ms};
 use vpnte_core::legacy::LegacyDir;
-use vpnte_core::store::write_atomic;
+use vpnte_core::settings::{ProxyOverride, Settings};
+use vpnte_core::store::{Document, write_atomic};
+use vpnte_servers::model::{GroupKind, ServersDoc};
 
 use super::ImportReport;
 
@@ -32,6 +34,8 @@ pub(crate) struct Marker {
     source: Source,
     imported: BTreeMap<String, usize>,
     pub(crate) locked: usize,
+    #[serde(default)]
+    pub(crate) unresolved_tweaks: usize,
     dropped: usize,
     #[serde(default)]
     skipped: Option<usize>,
@@ -54,6 +58,7 @@ impl Marker {
             source: Source::Electron,
             imported: report.imported.iter().cloned().collect(),
             locked: report.locked,
+            unresolved_tweaks: report.unresolved_tweaks,
             dropped: report.dropped,
             skipped: Some(skipped),
             inputs: Some(inputs),
@@ -76,8 +81,16 @@ impl Marker {
         if bytes.len() as u64 > MAX_MARKER_BYTES {
             return None;
         }
+        if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+            return None;
+        }
         let marker: Self = serde_json::from_slice(&bytes).ok()?;
-        if marker.imported_at <= 0 || !matches!(marker.schema_version, 1 | 2) {
+        let shape = match marker.schema_version {
+            1 => marker.skipped.is_none() && marker.inputs.is_none(),
+            2 => marker.skipped.is_some() && marker.inputs.is_some(),
+            _ => false,
+        };
+        if marker.imported_at <= 0 || !shape {
             return None;
         }
         Some(marker)
@@ -86,8 +99,17 @@ impl Marker {
     /// Only called on a confirmed deletion, not on the UI refresh path. Re-open fixed,
     /// registered store names, never a path taken from a receipt. A changed, added or
     /// unreadable source, including a newer schema, needs review rather than deletion.
-    pub(crate) fn covers(&self, legacy: &LegacyDir) -> bool {
-        if self.source != Source::Electron || self.locked != 0 || self.dropped != 0 {
+    pub(crate) fn covers(&self, legacy: &LegacyDir, root: &Path) -> bool {
+        if self.source != Source::Electron
+            || self.locked != 0
+            || self.dropped != 0
+            || self.imported_at > now_ms().saturating_add(5 * 60 * 1000)
+            || self.imported.is_empty()
+            || !self
+                .imported
+                .iter()
+                .all(|(target, rows)| still_present(root, target, *rows))
+        {
             return false;
         }
         let Ok(present) = legacy.stores_present() else {
@@ -150,7 +172,7 @@ impl Marker {
                     .ok()
                     .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
                     .and_then(|d| UnixMs::try_from(d.as_millis()).ok());
-                self.imported.contains_key(target)
+                self.imported.get(target).is_some_and(|n| *n > 0)
                     && modified.is_some_and(|t| t <= self.imported_at)
             }),
             _ => false,
@@ -158,7 +180,92 @@ impl Marker {
     }
 }
 
-pub(super) fn write_marker(path: &Path, marker: &Marker) {
+/// A count in a receipt alone cannot establish that the destination still
+/// exists. Read only known, ordinary document files, never a path from JSON.
+/// The settings may have legitimately changed since import, so do not insist
+/// on identical bytes. A malformed or inaccessible target requires review.
+fn still_present(root: &Path, target: &str, rows: usize) -> bool {
+    match target {
+        // Old system receipts are outside the old data dir, with separate
+        // typed obligations and an independent rollback/recheck.
+        "tweaks.json" => return true,
+        "settings.json"
+        | "protection.json"
+        | "themes.json"
+        | "profiles.json"
+        | "rules.json"
+        | "schedules.json"
+        | "rotation.json"
+        | "history/connections.json"
+        | "history/speed-tests.json"
+        | "history/url-checks.json"
+        | "history/live-checks.json"
+        | "history/traffic-domains.json"
+        | "cache/domain-info.json" => {}
+        _ => return false,
+    }
+    const MAX_TARGET: u64 = 64 << 20;
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Envelope {
+        schema_version: u32,
+    }
+    let path = root.join(target);
+    if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_TARGET) {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if file.take(MAX_TARGET + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > MAX_TARGET
+    {
+        return false;
+    }
+    let data = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let latest = if target == Settings::FILE {
+        Settings::VERSION
+    } else {
+        1
+    };
+    if data.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{')
+        || !serde_json::from_slice::<Envelope>(data)
+            .is_ok_and(|d| (1..=latest).contains(&d.schema_version))
+    {
+        return false;
+    }
+    // A restore under another Windows account can leave syntactically valid
+    // JSON but no readable keys. Do not equate that with a usable copy.
+    match target {
+        Settings::FILE => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct SettingsSecrets {
+                proxy_override: Option<ProxyOverride>,
+            }
+            serde_json::from_slice::<SettingsSecrets>(data).is_ok_and(|settings| {
+                settings
+                    .proxy_override
+                    .and_then(|proxy| proxy.credentials)
+                    .is_none_or(|key| !key.is_locked())
+            })
+        }
+        ServersDoc::FILE => {
+            serde_json::from_slice::<ServersDoc>(data).is_ok_and(|doc| {
+                (if rows > 0 { !doc.profiles.is_empty() } else { !doc.groups.is_empty() })
+                && doc.profiles.iter().all(|row| row.profile().is_ok())
+                && doc.groups.iter().all(|group| {
+                    !matches!(&group.kind, GroupKind::Subscription { url, .. } if url.is_locked())
+                        && group.headers.as_ref().is_none_or(|key| !key.is_locked())
+                        && group.fallback.as_ref().is_none_or(|key| !key.is_locked())
+                })
+            })
+        }
+        _ => true,
+    }
+}
+
+pub(super) fn write_marker(path: &Path, marker: &Marker) -> bool {
     let written = serde_json::to_vec_pretty(marker)
         .map_err(std::io::Error::other)
         .and_then(|mut bytes| {
@@ -167,5 +274,7 @@ pub(super) fn write_marker(path: &Path, marker: &Marker) {
         });
     if let Err(err) = written {
         tracing::warn!(%err, "import marker not written; the import runs again next start");
+        return false;
     }
+    true
 }

@@ -32,13 +32,17 @@ mod servers;
 pub(super) fn all(cx: &mut Ctx<'_>) {
     let settings = cx.open("settings");
     let pending = settings_docs(cx, settings.as_ref());
-    servers::import(cx, settings.as_ref());
     rules(cx);
     history(cx);
     automation(cx);
     probes(cx);
     live_checks(cx);
     forensics(cx);
+    // Profiles contain freshly sealed secrets and generated ids. Do not
+    // publish a document we cannot attribute on the retry of another store.
+    if cx.ready() {
+        servers::import(cx, settings.as_ref());
+    }
     // Last document before the receipt: a transient failure elsewhere must not create
     // settings that could be mistaken for a competing user edit on the next launch.
     if cx.ready()
@@ -238,19 +242,22 @@ pub(super) fn tweaks(
     root: &Path,
     sources: &LegacySources,
     system: &dyn tweaks::Backend,
-) {
+    legacy: &vpnte_core::legacy::LegacyDir,
+) -> bool {
     // The same allow-list as the tunnel's journal, so no record is dropped on the next load.
     let journal = Journal::open(root, hardening::admit);
     if let Some(notice) = journal.notice() {
         tracing::warn!(key = %notice.key, "tweak journal not usable for the old app's leftovers");
     }
-    let done = tweaks::legacy::import(&journal, system, sources);
+    let done = tweaks::legacy::import_with_settings(&journal, system, sources, Some(legacy));
     if done.adopted > 0 {
         report
             .imported
             .push((TweakDoc::FILE.to_owned(), done.adopted));
     }
+    report.unresolved_tweaks = done.unresolved;
     report.notes.extend(done.notice);
+    !done.retry
 }
 
 /// Adopts the old app's browser-policy and location leftovers into the tweak journal (second,

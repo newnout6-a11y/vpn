@@ -373,6 +373,27 @@ fn old_data_directory_is_removed_only_when_safe() {
     std::fs::write(dirs.legacy_electron.join("settings.json"), "{}").expect("old settings");
     previous["importedAt"] = serde_json::json!(vpnte_base::types::now_ms());
     write(&previous.to_string());
+    assert!(remove_old_dir(&dirs).is_err(), "no destination exists");
+    std::fs::write(
+        dirs.root.join("settings.json"),
+        r#"{"schemaVersion":1,"locale":"en"}"#,
+    )
+    .unwrap();
+    previous["imported"]["settings.json"] = serde_json::json!(0);
+    write(&previous.to_string());
+    assert!(
+        remove_old_dir(&dirs).is_err(),
+        "receipt did not import these settings"
+    );
+    previous["imported"]["settings.json"] = serde_json::json!(1);
+    previous["unresolvedTweaks"] = serde_json::json!(1);
+    write(&previous.to_string());
+    assert!(
+        remove_old_dir(&dirs).is_err(),
+        "no journal confirms old proxy resolution"
+    );
+    previous["unresolvedTweaks"] = serde_json::json!(0);
+    write(&previous.to_string());
     remove_old_dir(&dirs).expect("removed");
     assert!(!dirs.legacy_electron.exists());
     remove_old_dir(&dirs).expect("already gone is fine");

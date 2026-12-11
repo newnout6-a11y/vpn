@@ -49,3 +49,16 @@ fn a_damaged_live_history_falls_back_to_its_backup() {
     assert_eq!(rows(&report, FILE), Some(1), "{report:?}");
     assert!(fx.doc(FILE)["targets"]["host:backup.example"].is_array());
 }
+
+#[test]
+fn a_rolling_backup_alone_is_not_an_empty_install() {
+    let fx = Fixture::new("live-bak-only");
+    let backup = old_history("backup.example").to_string();
+    fx.write_file("live-server-checks.json.bak", backup.as_bytes());
+    let before = fx.old_files();
+    let report = run(&fx.dirs(), &host(false)).unwrap();
+    assert_eq!(rows(&report, FILE), Some(1));
+    assert_eq!(fx.old_files(), before);
+    let marker = crate::import::receipt::Marker::read(&fx.new.0).unwrap();
+    assert!(marker.covers(&vpnte_core::legacy::LegacyDir::at(&fx.old.0), &fx.new.0));
+}

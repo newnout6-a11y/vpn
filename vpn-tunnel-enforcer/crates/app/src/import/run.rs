@@ -32,7 +32,7 @@ pub(super) struct Host<'a> {
 /// Imports the old data once, before any store is opened. `None` = nothing to import (or done
 /// earlier). Blocking (file reads, DPAPI): call it before the UI starts.
 pub fn import_if_needed(dirs: &DataDirs) -> Option<ImportReport> {
-    if dirs.root.join(MARKER).exists() {
+    if Marker::read(&dirs.root).is_some() {
         return None;
     }
     // The receipts belong to this account's own old install: an old dir redirected through
@@ -57,28 +57,52 @@ pub fn import_if_needed(dirs: &DataDirs) -> Option<ImportReport> {
 /// The import with an explicit host (see [`import_if_needed`]).
 pub(super) fn run(dirs: &DataDirs, host: &Host<'_>) -> Option<ImportReport> {
     let marker = dirs.root.join(MARKER);
-    if marker.exists() {
-        return None;
+    if !matches!(std::fs::symlink_metadata(&marker), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        // A newer, damaged or inaccessible marker is neither permission to
+        // discard data nor a reason to run a second, competing import.
+        return Marker::read(&dirs.root).is_none().then(|| ImportReport {
+            notes: vec![Msg::new("app.import.retry").arg("files", MARKER)],
+            ..ImportReport::default()
+        });
     }
+    let legacy = LegacyDir::at(&dirs.legacy_electron);
     // The old app's Soft-mode leftovers live outside its data dir and carry their own marker.
     let mut adopted = ImportReport::default();
-    if let Some((sources, system)) = host.tweaks {
-        steps::tweaks(&mut adopted, &dirs.root, sources, system);
+    if let Some((sources, system)) = host.tweaks
+        && !steps::tweaks(&mut adopted, &dirs.root, sources, system, &legacy)
+    {
+        // Hardening also uses the journal's legacyImported bit: do not mark
+        // it before the first transaction has succeeded.
+        adopted
+            .notes
+            .push(Msg::new("app.import.retry").arg("files", "tweaks.json"));
+        return Some(adopted);
     }
     if let Some((sources, system)) = host.hardening {
         steps::hardening(&mut adopted, &dirs.root, sources, system);
     }
-    let legacy = LegacyDir::at(&dirs.legacy_electron);
     let present = match legacy.stores_present() {
         Ok(present) => present,
         Err(err) => {
             // "Nothing to import" ends the import for good, so it must have been observed.
             tracing::warn!(%err, "old data dir not readable; import retried at the next start");
-            return (adopted != ImportReport::default()).then_some(adopted);
+            adopted
+                .notes
+                .push(Msg::new("app.import.retry").arg("files", "*.json"));
+            return Some(adopted);
         }
     };
-    if present.is_empty() {
-        write_marker(&marker, &Marker::empty(&adopted));
+    // A standalone rolling backup may be all that survived a failed old save.
+    let backup = dirs.legacy_electron.join("live-server-checks.json.bak");
+    if present.is_empty()
+        && matches!(std::fs::symlink_metadata(&backup), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        if !write_marker(&marker, &Marker::empty(&adopted)) {
+            adopted
+                .notes
+                .push(Msg::new("app.import.retry").arg("files", MARKER));
+        }
         return (adopted != ImportReport::default()).then_some(adopted);
     }
     tracing::info!(stores = present.len(), "importing the old version's data");
@@ -209,6 +233,16 @@ impl<'a> Ctx<'a> {
         }
         match Store::<T>::install_new(self.root, &doc) {
             Ok(true) => self.imported(T::FILE, rows),
+            Ok(false)
+                if T::FILE != vpnte_core::settings::Settings::FILE
+                    && Store::<T>::contains_exact(self.root, &doc) =>
+            {
+                // A retry can meet a previously imported rule, theme or
+                // protection document. Exact bytes prove representation
+                // only; never use this to adopt the user's settings.
+                self.imported(T::FILE, rows);
+                tracing::debug!(file = T::FILE, "legacy document already represented");
+            }
             Ok(false) => self.kept(T::FILE),
             Err(err) => self.write_failed(T::FILE, &err),
         }
@@ -258,10 +292,11 @@ impl Ctx<'_> {
             self.note(Msg::new("app.import.leftovers").arg("files", leftovers.join(", ")));
         }
         if self.retry.is_empty() {
-            write_marker(
-                marker,
-                &Marker::electron(&self.report, self.skipped, self.inputs),
-            );
+            let done =
+                Marker::electron(&self.report, self.skipped, std::mem::take(&mut self.inputs));
+            if !write_marker(marker, &done) {
+                self.note(Msg::new("app.import.retry").arg("files", MARKER));
+            }
         } else {
             tracing::warn!(files = ?self.retry, "import incomplete; retried at the next start");
             let files = self.retry.join(", ");

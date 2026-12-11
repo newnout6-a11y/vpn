@@ -71,7 +71,7 @@ fn dir_size(dir: &Path) -> Option<u64> {
             if kind.is_dir() {
                 stack.push(entry.path());
             } else if kind.is_file() {
-                total += entry.metadata().ok()?.len();
+                total = total.checked_add(entry.metadata().ok()?.len())?;
             }
         }
     }
@@ -142,10 +142,35 @@ pub(crate) fn remove_old_dir(dirs: &DataDirs) -> AppResult<()> {
             "app.maintenance.legacy.notOldData",
         )));
     }
-    if !marker.covers(&OldDir::at(dir)) {
+    if !marker.covers(&OldDir::at(dir), &dirs.root)
+        || (marker.unresolved_tweaks > 0
+            && !legacy_proxy_resolved(&dirs.root, marker.unresolved_tweaks))
+    {
         return Err(refused("app.maintenance.legacy.importPending"));
     }
     std::fs::remove_dir_all(dir).map_err(io_failure)
+}
+
+/// Only an originally ambiguous migration needs this read-only recheck. An
+/// unverified or missing receipt is not evidence that the old values are safe
+/// to retire. Never adopt a present-day setting by matching it to an archive.
+fn legacy_proxy_resolved(root: &Path, pending: usize) -> bool {
+    use vpnte_automation::hardening;
+    use vpnte_automation::tweaks::{SoftSystem, journal::CheckedJournal, legacy};
+    use vpnte_core::paths::ENV_LEGACY_DIR;
+    if std::env::var_os(ENV_LEGACY_DIR).is_some_and(|s| !s.is_empty()) {
+        return false;
+    }
+    let Ok(Some(journal)) = CheckedJournal::open(root, hardening::admit) else {
+        return false;
+    };
+    let keys = journal.legacy_pending();
+    keys.len() >= pending
+        && legacy::unresolved(
+            &keys,
+            &SoftSystem::current_user(),
+            &legacy::LegacySources::current_user(),
+        ) == 0
 }
 
 /// Neither folder contains the other, compared in their real spelling (case, short names and
@@ -160,8 +185,9 @@ fn apart(dir: &Path, root: &Path) -> bool {
 /// The folder holds the old app's documents or its key file (`Local State`), and is not a data
 /// folder of this version (those carry the import marker and a `settings.json` of their own).
 fn looks_like_old_app(dir: &Path) -> bool {
-    matches!(dir.join(MIGRATION_MARKER).try_exists(), Ok(false))
+    matches!(std::fs::symlink_metadata(dir.join(MIGRATION_MARKER)), Err(err) if err.kind() == io::ErrorKind::NotFound)
         && (dir.join("Local State").is_file()
+            || dir.join("live-server-checks.json.bak").is_file()
             || OldDir::at(dir)
                 .stores_present()
                 .is_ok_and(|stores| !stores.is_empty()))

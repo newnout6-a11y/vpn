@@ -49,6 +49,11 @@ impl CheckedJournal {
         self.journal.doc(|d| d.writer)
     }
 
+    /// Names only. Old receipts can never become new rollback obligations.
+    pub fn legacy_pending(&self) -> Vec<super::LegacyKey> {
+        self.journal.legacy_pending()
+    }
+
     pub fn holds(&self, features: &[Feature]) -> bool {
         self.journal
             .doc(|d| d.records.iter().any(|r| features.contains(&r.feature)))
@@ -106,6 +111,8 @@ fn valid(bytes: &[u8], doc: &TweakDoc, admit_reg: RegAdmit) -> bool {
         #[serde(default = "current")]
         schema_version: u32,
         records: Vec<Record>,
+        #[serde(default)]
+        legacy_pending: Vec<super::LegacyKey>,
     }
     fn current() -> u32 {
         TweakDoc::VERSION
@@ -116,6 +123,7 @@ fn valid(bytes: &[u8], doc: &TweakDoc, admit_reg: RegAdmit) -> bool {
     let mut seen = HashSet::new();
     strict.schema_version == TweakDoc::VERSION
         && strict.records == doc.records
+        && strict.legacy_pending == doc.legacy_pending
         && doc
             .records
             .iter()
@@ -139,6 +147,8 @@ mod tests {
             "{",
             "{}",
             r#"{"records":[null]}"#,
+            r#"{"records":[],"legacyPending":[null]}"#,
+            r#"{"records":[],"legacyPending":[{"env":"unknown"}]}"#,
             r#"{"records":[{"feature":"unexpected"}]}"#,
             r#"{"records":[],"schemaVersion":2}"#,
             r#"{"records":[],"schemaVersion":"1"}"#,
