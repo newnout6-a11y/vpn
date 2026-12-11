@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 
+use crate::smoke_process::{self, Scratch};
+
 const SERVICE: &str = "VpnTunnelEnforcerService";
 const FOLDER: &str = "VPN Tunnel Enforcer Service";
 /// `ERROR_SERVICE_DOES_NOT_EXIST`: `sc.exe query`'s exit code for a service that is not installed.
@@ -26,13 +28,14 @@ fn folder() -> Result<PathBuf> {
 
 /// `sc.exe query`: `None` when the service is not installed, else its text.
 fn query() -> Result<Option<String>> {
-    let out = Command::new("sc.exe")
-        .args(["query", SERVICE])
-        .output()
-        .context("run sc.exe")?;
+    let mut cmd = Command::new("sc.exe");
+    cmd.args(["query", SERVICE]);
+    let out =
+        smoke_process::run(cmd, Duration::from_secs(10))?.context("sc.exe query timed out")?;
     if out.status.code() == Some(NOT_INSTALLED) {
         return Ok(None);
     }
+    ensure!(out.status.success(), "sc.exe query failed: {}", out.status);
     Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
 }
 
@@ -46,13 +49,13 @@ pub fn check_running(app_dir: &Path) -> Result<()> {
     );
     let exe = folder()?.join("vpnte-service.exe");
     ensure!(exe.is_file(), "{} is missing", exe.display());
-    let out = Command::new(app_dir.join("vpnte-service.exe"))
-        .arg("status")
-        .output()
-        .context("run vpnte-service status")?;
+    let mut cmd = Command::new(app_dir.join("vpnte-service.exe"));
+    cmd.arg("status");
+    let out = smoke_process::run(cmd, Duration::from_secs(30))?
+        .context("vpnte-service status timed out")?;
     let said = String::from_utf8_lossy(&out.stderr);
     ensure!(
-        out.status.success() && said.contains("running"),
+        out.status.success() && said.lines().any(|line| line.starts_with("running ")),
         "the helper service does not answer: {said}"
     );
     println!(
@@ -84,15 +87,16 @@ pub fn check_removed() -> Result<()> {
             left.join("\n  ")
         );
     }
-    let dump = env::temp_dir().join(format!("vpnte-smoke-wfp-{}.xml", std::process::id()));
-    let shown = Command::new("netsh.exe")
-        .args(["wfp", "show", "state"])
-        .arg(format!("file={}", dump.display()))
-        .output()
-        .context("run netsh wfp show state")?;
+    let scratch = Scratch::new()?;
+    let dump = scratch.path().join("wfp.xml");
+    let mut cmd = Command::new("netsh.exe");
+    cmd.args(["wfp", "show", "state"])
+        .arg(format!("file={}", dump.display()));
+    let shown = smoke_process::run(cmd, Duration::from_secs(60))?
+        .context("netsh wfp show state timed out")?;
     ensure!(shown.status.success(), "netsh wfp show state failed");
     let state = text(&fs::read(&dump).context("read the WFP state")?).to_ascii_lowercase();
-    let _ = fs::remove_file(&dump);
+    ensure!(state.contains('<') && state.contains('>'), "empty WFP dump");
     for key in WFP_KEYS {
         ensure!(!state.contains(key), "a WFP object of ours is left: {key}");
     }

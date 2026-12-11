@@ -7,17 +7,17 @@
 //! after the uninstall with its folder and WFP objects (`service`). Never run it on a machine that matters.
 use std::env;
 use std::fs;
-use std::io::Read;
 use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use windows_registry::{CURRENT_USER, LOCAL_MACHINE};
 
 use crate::dist;
 use crate::manifest::{self, Expect};
+use crate::smoke_process::{self, Scratch};
 
 mod service;
 
@@ -123,37 +123,16 @@ fn run_bounded_raw(
     if let Some(tail) = raw_tail {
         cmd.raw_arg(tail);
     }
-    let mut child = cmd
-        .envs(envs.iter().copied())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .with_context(|| format!("start {}", program.display()))?;
-    let deadline = Instant::now() + limit;
-    loop {
-        if let Some(status) = child.try_wait()? {
-            let mut out = String::new();
-            if let Some(mut pipe) = child.stdout.take() {
-                pipe.read_to_string(&mut out)?;
-            }
-            return Ok(Some((status.code().unwrap_or(-1), out)));
-        }
-        if Instant::now() >= deadline {
-            kill_tree(&mut child);
-            return Ok(None);
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-/// Stops a child this command started, with everything it spawned (by PID, never by image name).
-fn kill_tree(child: &mut Child) {
-    let pid = child.id().to_string();
-    let _ = Command::new("taskkill")
-        .args(["/PID", &pid, "/T", "/F"])
-        .status();
-    let _ = child.kill();
-    let _ = child.wait();
+    cmd.envs(envs.iter().copied());
+    let Some(output) =
+        smoke_process::run(cmd, limit).with_context(|| format!("run {}", program.display()))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((
+        output.status.code().unwrap_or(-1),
+        String::from_utf8(output.stdout)?,
+    )))
 }
 
 fn expect_exit(program: &Path, args: &[&str], code: i32) -> Result<()> {
@@ -173,16 +152,15 @@ fn expect_exit(program: &Path, args: &[&str], code: i32) -> Result<()> {
 
 /// Runs a copy of the uninstaller outside the install dir with `_?=` so the call waits for the real work.
 fn uninstall(dir: &Path) -> Result<()> {
-    let temp = env::temp_dir().join("vpnte-smoke-uninstall");
-    fs::create_dir_all(&temp)?;
-    let copy = temp.join("uninstall.exe");
+    let temp = Scratch::new()?;
+    let copy = temp.path().join("uninstall.exe");
     fs::copy(dir.join(UNINSTALLER), &copy).context("copy the uninstaller")?;
     // NSIS reads `_?=` only as the last, UNQUOTED parameter (the rest of the command line, spaces
     // included). std quotes an argument that contains a space, which NSIS does not recognise: the
     // uninstaller then copies itself to %TEMP%, relaunches and exits 0 at once, and the relaunched copy
     // runs against its own folder. So the directory goes in raw.
     let inst = format!("_?={}", dir.display());
-    let result = match run_bounded_raw(&copy, &["/S"], Some(&inst), &[], SETUP_TIMEOUT)? {
+    match run_bounded_raw(&copy, &["/S"], Some(&inst), &[], SETUP_TIMEOUT)? {
         Some((0, _)) => Ok(()),
         Some((actual, _)) => Err(anyhow::anyhow!(
             "{} exited with {actual} (expected 0)",
@@ -193,9 +171,7 @@ fn uninstall(dir: &Path) -> Result<()> {
             copy.display(),
             SETUP_TIMEOUT.as_secs()
         )),
-    };
-    let _ = fs::remove_dir_all(&temp);
-    result
+    }
 }
 
 /// Installed tree == verified stage + uninstaller; the Electron installer's values under HKCU; the user's links
@@ -368,16 +344,15 @@ fn check_engines(root: &Path, dir: &Path) -> Result<()> {
 /// version: a hang is a failure, never a fallback to something weaker.
 fn check_app(dir: &Path, version: &str) -> Result<()> {
     let exe = dir.join(EXE);
-    let data = env::temp_dir().join("vpnte-smoke-data");
-    let data = data.to_string_lossy();
-    let envs = [("VPNTE_NO_ELEVATE", "1"), ("VPNTE_DATA_DIR", data.as_ref())];
+    let scratch = Scratch::new()?;
+    let data = scratch.path().to_str().context("smoke path is not UTF-8")?;
+    let envs = [("VPNTE_NO_ELEVATE", "1"), ("VPNTE_DATA_DIR", data)];
     let result = run_bounded(
         &exe,
         &["--no-elevate", "--smoke"],
         &envs,
         Duration::from_secs(60),
     )?;
-    let _ = fs::remove_dir_all(env::temp_dir().join("vpnte-smoke-data"));
     match result {
         Some((0, out)) => {
             let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();

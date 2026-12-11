@@ -9,6 +9,8 @@ mod notices;
 mod nsis_webview2;
 #[cfg(windows)]
 mod smoke;
+#[cfg(any(test, windows))]
+mod smoke_process;
 mod tools;
 
 use std::path::PathBuf;
