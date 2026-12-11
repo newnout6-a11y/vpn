@@ -22,7 +22,7 @@ pub fn connection_duration_ms(row: &SessionRow) -> u64 {
         None => 0,
         Some(end) => row
             .duration_ms
-            .unwrap_or_else(|| u64::try_from(end.saturating_sub(row.started_at)).unwrap_or(0)),
+            .unwrap_or_else(|| vpnte_view::fmt::elapsed_ms(row.started_at, end)),
     }
 }
 
@@ -309,12 +309,14 @@ pub struct Stats {
 /// connections and are left out, by the same rule as the table (the old card only dropped
 /// `start-failed`, so old "never came up" rows still counted there).
 pub fn stats(rows: &[SessionRow], period: Period, now: UnixMs) -> Stats {
-    let since = now - period.window_ms();
+    let since = now.saturating_sub(period.window_ms());
     rows.iter()
-        .filter(|row| row.started_at >= since && !is_start_failure(row))
+        .filter(|row| (since..=now).contains(&row.started_at) && !is_start_failure(row))
         .fold(Stats::default(), |mut acc, row| {
             if row.ended_at.is_some() {
-                acc.total_time_ms += connection_duration_ms(row);
+                acc.total_time_ms = acc
+                    .total_time_ms
+                    .saturating_add(connection_duration_ms(row));
             }
             acc.bytes_down = acc.bytes_down.saturating_add(row.bytes_down);
             acc.bytes_up = acc.bytes_up.saturating_add(row.bytes_up);

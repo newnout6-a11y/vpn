@@ -1432,3 +1432,29 @@ async fn statistics_period_keeps_radio_selection_and_focus_aligned() {
         }
     }
 }
+
+#[test]
+fn extreme_clock_period_filters_future_and_saturates_durations() {
+    let now = 1_800_000_000_000;
+    let past = SessionRow {
+        started_at: now - 1,
+        ended_at: Some(now),
+        duration_ms: Some(u64::MAX),
+        ..row("past")
+    };
+    let current = SessionRow {
+        started_at: now,
+        ended_at: Some(now),
+        duration_ms: Some(50),
+        ..row("current")
+    };
+    let future = SessionRow {
+        started_at: now + 1,
+        ..row("future")
+    };
+    assert_eq!(stats(&[future], Period::Day, now).sessions, 0);
+    let rows = [past, current];
+    let today = stats(&rows, Period::Day, now);
+    assert_eq!((today.sessions, today.total_time_ms), (2, u64::MAX));
+    assert_eq!(stats(&rows, Period::Day, i64::MIN), Stats::default());
+}

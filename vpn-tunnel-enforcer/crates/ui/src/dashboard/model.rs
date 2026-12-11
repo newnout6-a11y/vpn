@@ -98,7 +98,7 @@ pub fn banners(view: &DashboardView) -> Banners {
 
 /// «следующая попытка через 0:40»: the wait left until `at`, as m:ss (never negative).
 pub fn countdown(at: UnixMs, now: UnixMs) -> String {
-    let secs = ((at - now).max(0) + 999) / 1_000;
+    let secs = vpnte_view::fmt::elapsed_ms(now, at).div_ceil(1_000);
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 

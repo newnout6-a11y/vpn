@@ -448,3 +448,10 @@ fn flags_come_from_the_shared_stylesheet() {
         assert!(!has_flag(code), "{code}");
     }
 }
+
+#[test]
+fn extreme_clock_relative_time_keeps_the_direction() {
+    crate::test_locales::init_locales();
+    assert!(relative_time(i64::MIN, i64::MAX, Lang::En).ends_with(" ago"));
+    assert!(relative_time(i64::MAX, i64::MIN, Lang::En).starts_with("in "));
+}

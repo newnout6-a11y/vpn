@@ -5,6 +5,8 @@
 use vpnte_base::Msg;
 use vpnte_base::types::UnixMs;
 
+use crate::fmt::{elapsed_ms, rounded_units};
+
 /// The exit monitor's reads behind the exit line; the app fills it for a running session.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ExitCheck {
@@ -23,7 +25,7 @@ impl ExitCheck {
         let msg = if *ms < 1_000 {
             Msg::new("view.exit.answer.ms").arg("ms", ms)
         } else {
-            let tenths = (ms + 50) / 100;
+            let tenths = rounded_units(*ms, 100);
             Msg::new("view.exit.answer.seconds")
                 .arg("whole", tenths / 10)
                 .arg("tenth", tenths % 10)
@@ -44,7 +46,7 @@ impl ExitCheck {
 
 /// `{base}.s|m|h` with `n`: seconds under a minute, minutes under an hour, then hours.
 fn aged(base: &str, at: UnixMs, now: UnixMs) -> Msg {
-    let s = u64::try_from(now - at).unwrap_or(0) / 1_000;
+    let s = elapsed_ms(at, now) / 1_000;
     let (unit, n) = match s {
         0..60 => ("s", s),
         60..3_600 => ("m", s / 60),
@@ -103,5 +105,21 @@ mod tests {
         );
         assert_eq!(ExitCheck::default().checked_ago(T), None);
         assert_eq!(ExitCheck::default().answer(), None);
+    }
+
+    #[test]
+    fn extreme_clock_exit_age_and_answer_do_not_wrap() {
+        let check = ExitCheck {
+            passed_at: Some(i64::MIN),
+            answered: Some(("test".into(), u64::MAX)),
+            failed: false,
+        };
+        let hours = check.checked_ago(i64::MAX).expect("held");
+        assert_eq!(hours.key, "view.exit.checked.h");
+        assert_eq!(hours.args[0].1, (u64::MAX / 3_600_000).to_string());
+        assert_eq!(
+            check.answer().expect("answer").args[0].1,
+            (u64::MAX / 1_000).to_string()
+        );
     }
 }

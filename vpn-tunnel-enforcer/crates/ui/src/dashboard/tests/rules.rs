@@ -446,3 +446,13 @@ fn the_node_line_says_its_state_in_sentence_case() {
         assert!(!rule.contains("uppercase"), "{rule}");
     }
 }
+
+#[test]
+fn extreme_clock_retry_text_never_wraps() {
+    assert_eq!(countdown(i64::MIN, i64::MAX), "0:00");
+    let secs = u64::MAX.div_ceil(1_000);
+    assert_eq!(
+        countdown(i64::MAX, i64::MIN),
+        format!("{}:{:02}", secs / 60, secs % 60)
+    );
+}

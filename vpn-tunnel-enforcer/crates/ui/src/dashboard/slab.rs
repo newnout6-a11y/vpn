@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use dioxus::prelude::*;
 use vpnte_base::Msg;
 use vpnte_base::types::{UnixMs, now_ms};
-use vpnte_view::fmt::{elapsed, format_uptime};
+use vpnte_view::fmt::{elapsed, elapsed_ms, format_uptime};
 use vpnte_view::identity::ExitIp;
 use vpnte_view::labels::{
     ExitCheck, PowerLook, RealLine, cancel_label, exit_line, power_button, real_line, status_label,
@@ -117,8 +117,8 @@ fn SlotWait(until: UnixMs) -> Element {
             loop {
                 let at = now_ms();
                 now.set(at);
-                let left = until - at;
-                if left <= 0 {
+                let left = elapsed_ms(at, until);
+                if left == 0 {
                     return;
                 }
                 // wake when the count changes
@@ -126,7 +126,7 @@ fn SlotWait(until: UnixMs) -> Element {
                     0 => 1_000,
                     part => part,
                 };
-                tokio::time::sleep(Duration::from_millis(ms as u64 + 5)).await;
+                tokio::time::sleep(Duration::from_millis(ms + 5)).await;
             }
         }
     });
@@ -141,8 +141,8 @@ fn SlotWait(until: UnixMs) -> Element {
 /// «…следующее соединение с сервером через N с» (the app's own pacing, as the Servers page says
 /// it): whole seconds left, rounded up; `None` once the slot came.
 fn slot_wait_line(until: UnixMs, now: UnixMs) -> Option<Msg> {
-    let left = until - now;
-    let seconds = (left + 999) / 1_000;
+    let left = elapsed_ms(now, until);
+    let seconds = left.div_ceil(1_000);
     (left > 0).then(|| Msg::new("ui.dashboard.provingSlot").arg("seconds", seconds))
 }
 
@@ -195,8 +195,8 @@ fn Uptime(since: UnixMs) -> Element {
             loop {
                 now.set(now_ms());
                 // wake on the next whole second of the session clock
-                let ms = 1_000 - (now_ms() - since).rem_euclid(1_000);
-                tokio::time::sleep(Duration::from_millis(ms as u64 + 5)).await;
+                let ms = 1_000 - elapsed_ms(since, now_ms()) % 1_000;
+                tokio::time::sleep(Duration::from_millis(ms + 5)).await;
             }
         }
     });
@@ -620,5 +620,12 @@ mod tests {
             deadline: Some(now + Duration::from_millis(600)),
         };
         assert!(renders_within(Some(filling), Duration::from_secs(3)).await);
+    }
+
+    #[test]
+    fn extreme_clock_slot_wait_drops_expired_and_rounds_up_the_future() {
+        assert_eq!(slot_wait_line(i64::MIN, i64::MAX), None);
+        let wait = slot_wait_line(i64::MAX, i64::MIN).expect("wait");
+        assert_eq!(wait.args[0].1, u64::MAX.div_ceil(1_000).to_string());
     }
 }

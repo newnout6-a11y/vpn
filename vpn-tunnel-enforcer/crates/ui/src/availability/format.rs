@@ -62,7 +62,7 @@ pub fn path_status(path: &PathReport) -> (&'static str, Tone) {
 
 /// «N с назад» … «N д назад» (old `formatAge`: whole units, floor; a future time reads as 0 s).
 pub fn format_age(lang: Lang, now: UnixMs, then: UnixMs) -> String {
-    let sec = (now - then).max(0) / 1000;
+    let sec = vpnte_view::fmt::elapsed_ms(then, now) / 1_000;
     let (key, n) = if sec < 60 {
         ("ui.availability.ago.seconds", sec)
     } else if sec < 3600 {
@@ -346,5 +346,15 @@ mod tests {
             vec![row("DNS", "не разрешился", Mark::Fail, None)]
         );
         assert!(stage_rows(ru, &PathReport::default()).is_empty());
+    }
+
+    #[test]
+    fn extreme_clock_history_age_never_wraps() {
+        crate::test_locales::init_locales();
+        assert_eq!(format_age(Lang::Ru, i64::MIN, i64::MAX), "0 с назад");
+        assert_eq!(
+            format_age(Lang::Ru, i64::MAX, i64::MIN),
+            format!("{} д назад", u64::MAX / 86_400_000)
+        );
     }
 }

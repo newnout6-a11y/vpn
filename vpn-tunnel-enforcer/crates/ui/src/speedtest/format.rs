@@ -116,7 +116,7 @@ pub fn live_line(lang: Lang, p: &SpeedProgress, now: UnixMs) -> Option<String> {
         return None;
     }
     if let Some(at) = p.slot_at.filter(|at| *at > now) {
-        let seconds = (at - now + 999) / 1000;
+        let seconds = vpnte_view::fmt::elapsed_ms(now, at).div_ceil(1_000);
         let args = [("seconds", seconds.to_string())];
         return Some(text_with(lang, "ui.speedTest.live.slot", &args));
     }
@@ -553,5 +553,19 @@ mod tests {
             (Some("48.6"), Some("42.3"))
         );
         assert_eq!(readout(None, None), Readout::default());
+    }
+
+    #[test]
+    fn extreme_clock_progress_slot_rounds_up_without_overflow() {
+        crate::test_locales::init_locales();
+        let p = SpeedProgress {
+            slot_at: Some(i64::MAX),
+            ..SpeedProgress::default()
+        };
+        let line = live_line(Lang::En, &p, i64::MIN).expect("wait");
+        assert!(
+            line.contains(&u64::MAX.div_ceil(1_000).to_string()),
+            "{line}"
+        );
     }
 }

@@ -405,7 +405,7 @@ pub fn traffic(used: u64, total: u64) -> (u8, Tone, bool) {
 /// day, else days (rounded), with the words of `ui.servers.when.*`.
 pub fn relative_time(ts: UnixMs, now: UnixMs, lang: Lang) -> String {
     const MINUTE: f64 = 60_000.0;
-    let diff = (ts - now) as f64;
+    let diff = (i128::from(ts) - i128::from(now)) as f64;
     let abs = diff.abs();
     let (n, unit) = if abs < MINUTE {
         ((diff / 1000.0).round(), "seconds")

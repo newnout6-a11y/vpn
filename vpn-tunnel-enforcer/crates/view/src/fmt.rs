@@ -33,17 +33,28 @@ pub fn format_uptime(d: Duration) -> String {
     )
 }
 
+/// Nonnegative distance between wall-clock readings, including opposite
+/// extremes of signed millisecond stamps. Clock rollback reads as zero.
+pub fn elapsed_ms(since: UnixMs, now: UnixMs) -> u64 {
+    now.abs_diff(since.min(now))
+}
+
+/// Round positive milliseconds half up, without adding to a potentially
+/// saturated duration first. Callers use nonzero unit sizes.
+pub(crate) fn rounded_units(ms: u64, unit: u64) -> u64 {
+    ms / unit + u64::from(ms % unit >= unit.div_ceil(2))
+}
+
 /// Time from `since` to `now`; a clock that went backwards reads as zero.
 pub fn elapsed(since: UnixMs, now: UnixMs) -> Duration {
-    Duration::from_millis(u64::try_from(now.saturating_sub(since)).unwrap_or(0))
+    Duration::from_millis(elapsed_ms(since, now))
 }
 
 /// Whole minutes since `ts` (rounded, never negative); `None` when never checked. A zero stamp
 /// counts as never checked, as in the old documents.
 pub fn minutes_ago(ts: Option<UnixMs>, now: UnixMs) -> Option<u64> {
     let ts = ts.filter(|&t| t != 0)?;
-    let minutes = (now.saturating_sub(ts) as f64 / 60_000.0).round();
-    Some(minutes.max(0.0) as u64)
+    Some(rounded_units(elapsed_ms(ts, now), 60_000))
 }
 
 #[cfg(test)]

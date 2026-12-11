@@ -5,6 +5,8 @@
 use vpnte_base::Msg;
 use vpnte_base::types::UnixMs;
 
+use crate::fmt::{elapsed_ms, rounded_units};
+
 /// One operation's steps, oldest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepsView {
@@ -145,13 +147,13 @@ pub fn duration(ms: u64) -> Msg {
     if ms < 1_000 {
         return Msg::new("view.steps.ms").arg("ms", ms);
     }
-    let tenths = (ms + 50) / 100;
+    let tenths = rounded_units(ms, 100);
     if tenths < 100 {
         return Msg::new("view.steps.seconds")
             .arg("whole", tenths / 10)
             .arg("tenth", tenths % 10);
     }
-    Msg::new("view.steps.wholeSeconds").arg("s", (ms + 500) / 1_000)
+    Msg::new("view.steps.wholeSeconds").arg("s", rounded_units(ms, 1_000))
 }
 
 /// The step's time at `now`: its own once it ended, the time so far while it runs, the seconds
@@ -159,10 +161,10 @@ pub fn duration(ms: u64) -> Msg {
 pub fn step_time(step: &StepView, now: UnixMs) -> Option<Msg> {
     match step.state {
         StepState::Done | StepState::Failed => step.ms.map(duration),
-        StepState::Running => Some(duration(since(step.started_at, now))),
+        StepState::Running => Some(duration(elapsed_ms(step.started_at, now))),
         StepState::Waiting => {
-            let left = step.until? - now;
-            (left > 0).then(|| Msg::new("view.steps.left").arg("s", (left + 999) / 1_000))
+            let left = elapsed_ms(now, step.until?);
+            (left > 0).then(|| Msg::new("view.steps.left").arg("s", left.div_ceil(1_000)))
         }
         StepState::Stopped => None,
     }
@@ -193,10 +195,6 @@ pub fn failure(view: &StepsView) -> Option<&Msg> {
         .find(|s| s.state == StepState::Failed);
     step.and_then(|s| s.reason.as_ref())
         .or_else(|| view.end.as_ref()?.reason.as_ref())
-}
-
-fn since(at: UnixMs, now: UnixMs) -> u64 {
-    u64::try_from(now - at).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -367,5 +365,27 @@ mod tests {
                 assert_resolves(&headline(&view).expect("line"), &cats);
             }
         }
+    }
+
+    #[test]
+    fn extreme_clock_running_waiting_and_durations_never_wrap() {
+        let waiting = StepView {
+            until: Some(i64::MAX),
+            ..step(StepState::Waiting)
+        };
+        let left = step_time(&waiting, i64::MIN).expect("positive wait");
+        assert_eq!(left.args[0].1, u64::MAX.div_ceil(1_000).to_string());
+        let running = StepView {
+            started_at: i64::MIN,
+            ..step(StepState::Running)
+        };
+        let elapsed = step_time(&running, i64::MAX).expect("elapsed");
+        assert_eq!(elapsed, duration(u64::MAX));
+        assert_eq!(elapsed.args[0].1, u64::MAX.div_ceil(1_000).to_string());
+        let future = StepView {
+            started_at: i64::MAX,
+            ..step(StepState::Running)
+        };
+        assert_eq!(step_time(&future, i64::MIN), Some(duration(0)));
     }
 }
