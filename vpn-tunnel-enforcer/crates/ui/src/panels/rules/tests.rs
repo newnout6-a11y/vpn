@@ -226,6 +226,7 @@ const NOW: UnixMs = 1_794_396_896_000;
 fn server(id: &str, ping: Option<u32>, health: ServerHealth, ago: Option<i64>) -> ServerRowView {
     ServerRowView {
         id: id.into(),
+        endpoint_tag: 0,
         name: id.into(),
         country: Some(id[4..6].to_uppercase()),
         protocol: Some("vless".into()),
@@ -402,4 +403,48 @@ fn local_pings_follow_the_route() {
     assert_eq!(server_lines(&view, &local, NOW)[0].ping, None);
     local.clear();
     assert_eq!(local.get("srv-nl-ams"), None);
+}
+
+#[test]
+fn failure_restores_only_the_matching_unsuperseded_answer() {
+    let mut local = LocalPings::default();
+    let mut view = reference();
+    let id = view.rows[0].id.clone();
+    let a = local.begin(&id);
+    local.finish(&id, a, Some(40));
+    let b = local.begin(&id);
+    local.failed(&id, b);
+    assert_eq!(local.get(&id), Some(LocalPing::Done(Some(40))));
+    let bulk = local.begin_bulk();
+    let c = local.begin(&id);
+    local.finish_bulk(bulk);
+    assert_eq!(local.get(&id), Some(LocalPing::Pinging));
+    local.failed(&id, c);
+    assert_eq!(local.get(&id), None);
+    let d = local.begin(&id);
+    local.finish(&id, d, Some(9));
+    view.rows[0].endpoint_tag = 123;
+    assert_eq!(local.for_row(&view.rows[0]), None);
+    assert_ne!(server_lines(&view, &local, NOW)[0].ping, Some(9));
+    let e = local.begin_at(&id, 123);
+    local.failed(&id, e);
+    assert_eq!(local.get(&id), None);
+}
+
+#[test]
+fn removing_and_readding_a_row_invalidates_its_ticket_only() {
+    let mut view = reference();
+    let a = view.rows.remove(0);
+    let b = &view.rows[0];
+    let mut local = LocalPings::default();
+    let first = local.begin(&a.id);
+    let other = local.begin(&b.id);
+    local.sync_endpoints(&view);
+    let latest = local.begin(&a.id);
+    local.finish(&a.id, first, Some(1));
+    local.finish(&b.id, other, Some(2));
+    assert_eq!(local.get(&a.id), Some(LocalPing::Pinging));
+    assert_eq!(local.get(&b.id), Some(LocalPing::Done(Some(2))));
+    local.finish(&a.id, latest, Some(77));
+    assert_eq!(local.get(&a.id), Some(LocalPing::Done(Some(77))));
 }

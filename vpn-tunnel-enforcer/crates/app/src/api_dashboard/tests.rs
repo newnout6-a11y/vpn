@@ -583,6 +583,23 @@ fn summary(id: &str, archived: Option<ArchiveReason>) -> ServerSummary {
     }
 }
 
+#[test]
+fn dashboard_endpoint_tag_tracks_the_address_not_the_caption() {
+    let tag = |s: &ServerSummary| project::server_rows(std::slice::from_ref(s))[0].endpoint_tag;
+    let mut row = summary("same", None);
+    let initial = tag(&row);
+    row.name = "renamed".into();
+    assert_eq!(tag(&row), initial);
+    row.port += 1;
+    assert_ne!(tag(&row), initial);
+    row.port -= 1;
+    row.server = "new.example.invalid".into();
+    let moved = tag(&row);
+    assert_ne!(moved, initial);
+    row.protocol = "trojan".into();
+    assert_ne!(tag(&row), moved);
+}
+
 /// Servers removed by the user or from their subscription are left out of the panel.
 #[test]
 fn server_rows_leave_out_archived_and_map_health() {

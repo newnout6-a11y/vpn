@@ -206,6 +206,7 @@ fn foreign_vpn_notice_while_our_tunnel_is_down() {
 fn row(id: &str, ping: Option<u32>, health: ServerHealth) -> ServerRowView {
     ServerRowView {
         id: id.into(),
+        endpoint_tag: 0,
         name: format!("{id} name"),
         country: Some("NL".into()),
         protocol: Some("vless".into()),

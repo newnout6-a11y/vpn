@@ -156,6 +156,7 @@ fn servers(scene: DemoScene, now: UnixMs) -> ServersView {
         .map(
             |&(id, name, cc, protocol, ping, health, ago)| ServerRowView {
                 id: id.into(),
+                endpoint_tag: 0,
                 name: name.into(),
                 country: Some(cc.into()),
                 protocol: Some(protocol.into()),

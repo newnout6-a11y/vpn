@@ -9,7 +9,9 @@ use vpnte_base::types::UnixMs;
 use vpnte_view::fmt::minutes_ago;
 use vpnte_view::identity::{LocalPing, ServerHealth, best_index, ping_of};
 
-use super::model::{ProxiesView, ProxyChoice, ProxyHealth, ProxyRowView, ServersView};
+use super::model::{
+    ProxiesView, ProxyChoice, ProxyHealth, ProxyRowView, ServerRowView, ServersView,
+};
 
 /// Refresh cadence while a running proxy is starting or unhealthy.
 pub const UNSTABLE_REFRESH: Duration = Duration::from_secs(3);
@@ -192,42 +194,132 @@ pub fn proxy_meta(row: &ProxyRowView, render: impl Fn(&Msg) -> String) -> (Strin
     (head, tail.map(|t| format!("{DOT}{t}")))
 }
 
-/// Pings measured from the servers panel, valid for one route (see [`ServersView::tun_running`]).
-/// Shared with the slab's node line, so both show the same number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PanelPing {
+    epoch: u64,
+    endpoint_tag: u64,
+    state: LocalPing,
+    // Restore a prior answer on a backend error, not on Ok(None) (no answer).
+    previous: Option<(u64, Option<u32>)>,
+}
+
+/// Pings measured from the servers panel, shared with the slab's node line.
+/// An id can be reused for a different endpoint after a subscription refresh.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LocalPings {
     route: u64,
-    pings: HashMap<String, LocalPing>,
+    pings: HashMap<String, PanelPing>,
 }
 
 impl LocalPings {
     /// The panel's measurement for a server, if any.
     pub fn get(&self, id: &str) -> Option<LocalPing> {
-        self.pings.get(id).copied()
+        self.pings.get(id).map(|p| p.state)
     }
 
-    /// Marks a measurement as started; returns the route it belongs to.
+    /// Check at read time too: the two consumers subscribe independently.
+    pub(crate) fn for_row(&self, row: &ServerRowView) -> Option<LocalPing> {
+        self.pings
+            .get(&row.id)
+            .filter(|p| p.endpoint_tag == row.endpoint_tag)
+            .map(|p| p.state)
+    }
+
+    /// Starts a measurement for an untagged row and returns its ticket.
     pub fn begin(&mut self, id: &str) -> u64 {
-        self.pings.insert(id.to_owned(), LocalPing::Pinging);
+        self.begin_at(id, 0)
+    }
+
+    pub(super) fn begin_at(&mut self, id: &str, endpoint_tag: u64) -> u64 {
+        let old = self.pings.get(id).copied();
+        if old.is_some() {
+            self.route += 1;
+        }
+        let previous = old
+            .filter(|p| p.endpoint_tag == endpoint_tag)
+            .and_then(|p| match p.state {
+                LocalPing::Pinging => p.previous,
+                LocalPing::Done(ms) => Some((p.epoch, ms)),
+            });
+        self.pings.insert(
+            id.to_owned(),
+            PanelPing {
+                epoch: self.route,
+                endpoint_tag,
+                state: LocalPing::Pinging,
+                previous,
+            },
+        );
         self.route
     }
 
-    /// Stores a finished measurement unless the route changed since it started.
-    pub fn finish(&mut self, id: &str, route: u64, ms: Option<u32>) {
-        if route == self.route {
-            self.pings.insert(id.to_owned(), LocalPing::Done(ms));
+    fn pending(&mut self, id: &str, epoch: u64) -> Option<&mut PanelPing> {
+        self.pings
+            .get_mut(id)
+            .filter(|p| p.epoch == epoch && p.state == LocalPing::Pinging)
+    }
+
+    /// Stores the result only while the matching measurement is outstanding.
+    pub fn finish(&mut self, id: &str, epoch: u64, ms: Option<u32>) {
+        if let Some(p) = self.pending(id, epoch) {
+            p.state = LocalPing::Done(ms);
+            p.previous = None;
         }
     }
 
-    /// Forgets every measurement (after «ping all» stored fresh values).
+    pub(super) fn failed(&mut self, id: &str, epoch: u64) {
+        let Some(p) = self.pending(id, epoch) else {
+            return;
+        };
+        if let Some((previous_epoch, ms)) = p.previous.take() {
+            p.epoch = previous_epoch;
+            p.state = LocalPing::Done(ms);
+        } else {
+            self.pings.remove(id);
+            self.route += 1;
+        }
+    }
+
+    /// An older bulk operation only supersedes individual pings started before it.
+    pub(super) fn begin_bulk(&mut self) -> u64 {
+        let through = self.route;
+        self.route += 1;
+        through
+    }
+
+    pub(super) fn finish_bulk(&mut self, through: u64) {
+        self.pings.retain(|_, p| {
+            p.previous = p.previous.filter(|(epoch, _)| *epoch > through);
+            p.epoch > through
+        });
+    }
+
+    pub(super) fn sync_endpoints(&mut self, view: &ServersView) {
+        if self.pings.is_empty() {
+            return;
+        }
+        let tags: HashMap<_, _> = view
+            .rows
+            .iter()
+            .map(|r| (r.id.as_str(), r.endpoint_tag))
+            .collect();
+        let count = self.pings.len();
+        self.pings
+            .retain(|id, p| tags.get(id.as_str()) == Some(&p.endpoint_tag));
+        if self.pings.len() != count {
+            self.route += 1;
+        }
+    }
+
+    /// Forgets every measurement, including results still outstanding.
     pub fn clear(&mut self) {
+        self.route += 1;
         self.pings.clear();
     }
 
     /// The route changed: forget everything and discard measurements still in flight.
     pub fn new_route(&mut self) {
-        self.route += 1;
-        self.pings.clear();
+        self.clear();
     }
 }
 
@@ -337,7 +429,7 @@ pub fn server_lines(view: &ServersView, local: &LocalPings, now: UnixMs) -> Vec<
     let pings: Vec<Option<u32>> = view
         .rows
         .iter()
-        .map(|r| ping_of(local.get(&r.id), r.ping, r.health_latency))
+        .map(|r| ping_of(local.for_row(r), r.ping, r.health_latency))
         .collect();
     let best = best_index(
         pings
@@ -361,9 +453,9 @@ pub fn server_lines(view: &ServersView, local: &LocalPings, now: UnixMs) -> Vec<
                 selected,
                 muted: row.health == ServerHealth::Offline && !selected,
                 best: best == Some(i),
-                pinging: local.get(&row.id) == Some(LocalPing::Pinging),
+                pinging: local.for_row(row) == Some(LocalPing::Pinging),
                 ping,
-                ping_title: ping_title(local.get(&row.id), row.ping, row.health_latency),
+                ping_title: ping_title(local.for_row(row), row.ping, row.health_latency),
                 health: row.health,
                 state,
                 age: checked.map(age),

@@ -391,7 +391,7 @@ pub trait PanelsApi: 'static {
 }
 pub struct ServersView { pub rows: Vec<ServerRowView>, pub active_id: Option<String>,
     pub tun_running: bool /*flip clears panel pings*/, pub locked: bool /*op or switch in flight*/ }
-pub struct ServerRowView { id, name, country: Option<String>, protocol: Option<String>, ping, health_latency: Option<u32>,
+pub struct ServerRowView { id, endpoint_tag: u64, name, country: Option<String>, protocol: Option<String>, ping, health_latency: Option<u32>,
     health: vpnte_view::identity::ServerHealth, checked_at: Option<UnixMs> }
 // a row reads «Netherlands · Amsterdam» over «работает · 9 мин назад» / «не отвечает · 2 мин назад» /
 // «не проверялся», the ping «166 мс» on the right; hover: what the key check sent and how long the

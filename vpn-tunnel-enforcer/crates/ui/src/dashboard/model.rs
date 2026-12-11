@@ -117,7 +117,7 @@ pub struct NodeLine {
 pub fn node_line(servers: &ServersView, local: &LocalPings) -> Option<NodeLine> {
     let id = servers.active_id.as_deref()?;
     let row = servers.rows.iter().find(|row| row.id == id)?;
-    let ping = ping_of(local.get(&row.id), row.ping, row.health_latency);
+    let ping = ping_of(local.for_row(row), row.ping, row.health_latency);
     Some(NodeLine {
         name: row.name.clone(),
         country: row.country.clone(),

@@ -45,14 +45,31 @@ pub(super) fn ServersPanel(
             now.set(now_ms());
         }
     });
-    // Endpoint round trips depend on the route: a connect or disconnect voids the panel's pings.
-    let last_route = use_hook(|| Rc::new(Cell::new(None::<bool>)));
+    // A server switch can change the route without an intervening disconnected frame.
+    let last_route = use_hook(|| Rc::new(Cell::new(None)));
     use_effect(move || {
-        let running = view.read().tun_running;
-        if last_route.get().is_some_and(|was| was != running) {
+        let rows = view.read();
+        let active = rows
+            .active_id
+            .as_deref()
+            .filter(|_| rows.tun_running)
+            .map(|id| {
+                let tag = rows
+                    .rows
+                    .iter()
+                    .find(|row| row.id == id)
+                    .map(|row| row.endpoint_tag);
+                (id.to_owned(), tag)
+            });
+        let next = (rows.tun_running, active);
+        if last_route
+            .replace(Some(next.clone()))
+            .is_some_and(|was| was != next)
+        {
             local.write().new_route();
+        } else {
+            local.write().sync_endpoints(&rows);
         }
-        last_route.set(Some(running));
     });
 
     // A second click can arrive before the re-render has disabled the button: ignore it.
@@ -64,9 +81,10 @@ pub(super) fn ServersPanel(
             }
             let api = api.clone();
             pinging_all.set(true);
+            let through = local.write().begin_bulk();
             spawn(async move {
                 match api.ping_all().await {
-                    Ok(()) => local.write().clear(),
+                    Ok(()) => local.write().finish_bulk(through),
                     Err(err) => {
                         tracing::warn!(%err, "ping all failed");
                         let notice = Notice::new(Level::Error, Msg::new("swiss.pingFailed"));
@@ -80,17 +98,25 @@ pub(super) fn ServersPanel(
     let ping_one = use_callback({
         let api = api.clone();
         move |id: String| {
-            if local.peek().get(&id) == Some(LocalPing::Pinging) {
-                return;
-            }
+            let epoch = {
+                let rows = view.peek();
+                let Some(row) = rows.rows.iter().find(|r| r.id == id) else {
+                    return;
+                };
+                if local.peek().for_row(row) == Some(LocalPing::Pinging) {
+                    return;
+                }
+                local.write().begin_at(&id, row.endpoint_tag)
+            };
             let api = api.clone();
-            let route = local.write().begin(&id);
             spawn(async move {
-                let ms = api.ping_one(&id).await.unwrap_or_else(|err| {
-                    tracing::debug!(%err, "server ping failed");
-                    None
-                });
-                local.write().finish(&id, route, ms);
+                match api.ping_one(&id).await {
+                    Ok(ms) => local.write().finish(&id, epoch, ms),
+                    Err(err) => {
+                        tracing::debug!(%err, "server ping failed");
+                        local.write().failed(&id, epoch);
+                    }
+                }
             });
         }
     });
@@ -275,5 +301,139 @@ mod tests {
                 |(name, value): &(&str, String)| *name == "class" && value.contains("is-offline");
             assert!(seen.attrs.iter().any(offline), "the offline row is marked");
         });
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    use crate::panels::demo::{DemoPanels, DemoScene};
+    use crate::test_support::{click, settle};
+    use dioxus::core::{AttributeValue, ElementId, Mutation, Mutations};
+
+    type Panel = (Signal<ServersView>, Signal<LocalPings>);
+    type Observe = Rc<Cell<Option<Panel>>>;
+
+    fn root() -> Element {
+        let api = use_context::<Rc<dyn PanelsApi>>();
+        let view = use_signal(|| api.servers().borrow().clone());
+        let local = use_signal(LocalPings::default);
+        use_context::<Observe>().set(Some((view, local)));
+        rsx! { ServersPanel { view, local, on_notice: None } }
+    }
+
+    async fn panel() -> (VirtualDom, Panel, ElementId, ElementId) {
+        crate::test_locales::init_locales();
+        dioxus::html::set_event_converter(Box::new(dioxus::html::SerializedHtmlEventConverter));
+        let (api, _feed) = DemoPanels::handle(DemoScene::Connected);
+        let observe = Observe::default();
+        let mut dom = VirtualDom::new(root)
+            .with_root_context(api)
+            .with_root_context(observe.clone());
+        let mut mount = Mutations::default();
+        dom.rebuild(&mut mount);
+        let one = mount
+            .edits
+            .iter()
+            .find_map(|m| match m {
+                Mutation::SetAttribute {
+                    id,
+                    name: "class",
+                    value: AttributeValue::Text(v),
+                    ..
+                } if v.contains("swiss-server-ping") => Some(*id),
+                _ => None,
+            })
+            .expect("first row ping");
+        let all = mount
+            .edits
+            .iter()
+            .find_map(|m| match m {
+                Mutation::NewEventListener { id, name }
+                    if name == "click" && !mount.edits.iter().any(|e| {
+                        matches!(e, Mutation::SetAttribute { id: other, name: "title", .. } if other == id)
+                    }) => Some(*id),
+                _ => None,
+            })
+            .expect("panel header button");
+        settle(&mut dom, 4, 10).await;
+        (dom, observe.get().expect("panel"), one, all)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refresh_keeps_renames_but_drops_a_replaced_or_removed_endpoint() {
+        for removed in [false, true] {
+            let (mut dom, (mut view, local), one, _) = panel().await;
+            let id = dom.in_runtime(|| view.peek().rows[0].id.clone());
+            click(&dom, one);
+            settle(&mut dom, 4, 10).await;
+            dom.in_runtime(|| view.write().rows[0].name = "renamed".into());
+            settle(&mut dom, 4, 10).await;
+            dom.in_runtime(|| {
+                assert_eq!(local.peek().get(&id), Some(LocalPing::Pinging));
+                if removed {
+                    view.write().rows.remove(0);
+                } else {
+                    view.write().rows[0].endpoint_tag += 1;
+                }
+            });
+            settle(&mut dom, 4, 10).await;
+            tokio::time::advance(Duration::from_secs(1)).await;
+            settle(&mut dom, 4, 10).await;
+            dom.in_runtime(|| assert_eq!(local.peek().get(&id), None));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn switching_the_active_server_while_connected_discards_the_old_ping() {
+        let (mut dom, (mut view, local), one, _) = panel().await;
+        let id = dom.in_runtime(|| view.peek().rows[0].id.clone());
+        click(&dom, one);
+        settle(&mut dom, 4, 10).await;
+        dom.in_runtime(|| {
+            let next = view.peek().rows[1].id.clone();
+            view.write().active_id = Some(next);
+        });
+        settle(&mut dom, 4, 10).await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        settle(&mut dom, 4, 10).await;
+        dom.in_runtime(|| assert_eq!(local.peek().get(&id), None));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_older_bulk_completion_does_not_forget_a_newer_local_ping() {
+        let (mut dom, (view, mut local), one, all) = panel().await;
+        let id = dom.in_runtime(|| view.peek().rows[0].id.clone());
+        let older = dom.in_runtime(|| {
+            let other = view.peek().rows[1].id.clone();
+            let epoch = local.write().begin(&other);
+            local.write().finish(&other, epoch, Some(99));
+            other
+        });
+        click(&dom, all);
+        settle(&mut dom, 4, 10).await;
+        click(&dom, one);
+        settle(&mut dom, 4, 10).await;
+        tokio::time::advance(Duration::from_millis(800)).await;
+        settle(&mut dom, 4, 10).await;
+        let result = dom.in_runtime(|| local.peek().get(&id));
+        assert!(matches!(result, Some(LocalPing::Done(Some(_)))));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        settle(&mut dom, 4, 10).await;
+        dom.in_runtime(|| {
+            assert_eq!(local.peek().get(&older), None, "bulk must have completed");
+            assert_eq!(local.peek().get(&id), result);
+        });
+    }
+
+    #[test]
+    fn clearing_and_restarting_does_not_resurrect_a_late_measurement() {
+        let mut local = LocalPings::default();
+        let first = local.begin("same");
+        local.clear();
+        let second = local.begin("same");
+        local.finish("same", second, Some(77));
+        local.finish("same", first, Some(1));
+        assert_eq!(local.get("same"), Some(LocalPing::Done(Some(77))));
     }
 }

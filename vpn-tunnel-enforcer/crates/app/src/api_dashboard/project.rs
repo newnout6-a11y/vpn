@@ -1,6 +1,8 @@
 //! Pure projections of the backend's published state into the start page's and the tray's view
 //! models. No I/O, no clock reads: callers pass every fact (unit-tested in `tests.rs`).
+use std::hash::{BuildHasher, RandomState};
 use std::net::IpAddr;
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use vpnte_base::Msg;
@@ -443,11 +445,15 @@ pub(super) fn traffic_sample(s: &TrafficStats) -> TrafficSample {
 /// The servers panel's rows: archived servers (removed by the user or from their subscription)
 /// are left out.
 pub(super) fn server_rows(servers: &[ServerSummary]) -> Vec<ServerRowView> {
+    // Only equality within this process matters; never project the address or
+    // decrypt a profile to invalidate a stale dashboard measurement.
+    static TAGS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
     servers
         .iter()
         .filter(|s| s.archived.is_none())
         .map(|s| ServerRowView {
             id: s.id.as_str().to_owned(),
+            endpoint_tag: TAGS.hash_one((&s.protocol, &s.server, s.port)),
             name: s.name.clone(),
             country: s.country.map(|c| c.as_str().to_owned()),
             protocol: Some(s.protocol.clone()).filter(|p| !p.is_empty()),

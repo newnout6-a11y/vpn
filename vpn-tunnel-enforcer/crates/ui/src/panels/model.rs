@@ -23,6 +23,8 @@ pub struct ServersView {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ServerRowView {
     pub id: String,
+    /// Process-local identity of the address being timed. Not a credential, never displayed.
+    pub endpoint_tag: u64,
     pub name: String,
     /// ISO 3166-1 alpha-2 code, upper case; `None` renders no flag.
     pub country: Option<String>,
