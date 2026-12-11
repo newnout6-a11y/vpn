@@ -428,3 +428,159 @@ mod dom {
         }
     }
 }
+
+mod editing {
+    use super::*;
+    use crate::schedule::demo::DemoSchedule;
+    use crate::test_support::{button, click, input, settle};
+    use crate::widgets::Toasts;
+    use dioxus::core::{AttributeValue, ElementId, Mutation, Mutations};
+    use std::time::Duration;
+
+    fn root() -> Element {
+        Toasts::use_provider();
+        rsx! { SchedulePage {} }
+    }
+
+    fn find(edits: &Mutations, name: &str, value: &str) -> ElementId {
+        edits
+            .edits
+            .iter()
+            .find_map(|m| match m {
+                Mutation::SetAttribute {
+                    name: n,
+                    value: AttributeValue::Text(v),
+                    id,
+                    ..
+                } if *n == name && v == value => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {name}={value}"))
+    }
+
+    struct Page {
+        dom: VirtualDom,
+        api: Rc<DemoSchedule>,
+        name: ElementId,
+        save: ElementId,
+        toggle: Option<ElementId>,
+    }
+
+    impl Page {
+        async fn open(editing: bool) -> Self {
+            crate::test_locales::init_locales();
+            dioxus::html::set_event_converter(Box::new(dioxus::html::SerializedHtmlEventConverter));
+            let api = Rc::new(DemoSchedule::new("empty"));
+            if editing {
+                let mut draft = ScheduleForm {
+                    name: "original".into(),
+                    ..Default::default()
+                };
+                draft.toggle_day(1);
+                api.create(draft.input(&[]).unwrap()).await.unwrap();
+            }
+            let mut dom =
+                VirtualDom::new(root).with_root_context(api.clone() as Rc<dyn ScheduleApi>);
+            let mut mount = Mutations::default();
+            dom.rebuild(&mut mount);
+            let toggle = editing.then(|| find(&mount, "aria-label", "original"));
+            let open = if editing {
+                let label = dom.in_runtime(|| {
+                    crate::lang::translate_now("schedule.editItem", &[("name", "original".into())])
+                });
+                find(&mount, "aria-label", &label)
+            } else {
+                button(&dom, &mount, "schedule.create")
+            };
+            click(&dom, open);
+            let mut form = Mutations::default();
+            dom.render_immediate(&mut form);
+            let name = find(&form, "data-w-autofocus", "true");
+            let save = button(&dom, &form, "schedule.save");
+            if !editing {
+                click(&dom, find(&form, "aria-pressed", "false"));
+            }
+            input(&dom, name, "submitted");
+            settle(&mut dom, 5, 10).await;
+            Self {
+                dom,
+                api,
+                name,
+                save,
+                toggle,
+            }
+        }
+
+        fn entries(&self) -> Vec<ScheduleEntry> {
+            self.api.state().borrow().schedules.ready().unwrap().clone()
+        }
+
+        async fn finish(&mut self) {
+            settle(&mut self.dom, 3, 10).await;
+            tokio::time::advance(Duration::from_secs(1)).await;
+            settle(&mut self.dom, 6, 10).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn save_reads_the_latest_valid_value_even_before_rerender() {
+        let mut p = Page::open(false).await;
+        input(&p.dom, p.name, "latest");
+        click(&p.dom, p.save);
+        p.finish().await;
+        assert_eq!(p.entries()[0].name, "latest");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn save_rejects_a_now_invalid_form_even_before_rerender() {
+        let mut p = Page::open(false).await;
+        input(&p.dom, p.name, " ");
+        click(&p.dom, p.save);
+        p.finish().await;
+        assert!(p.entries().is_empty());
+    }
+
+    async fn save_twice(edit: bool) {
+        let mut p = Page::open(edit).await;
+        click(&p.dom, p.save);
+        settle(&mut p.dom, 3, 10).await;
+        input(&p.dom, p.name, "next");
+        p.finish().await;
+        let first = p.entries();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].name, "submitted");
+        click(&p.dom, p.save);
+        p.finish().await;
+        let second = p.entries();
+        assert_eq!(
+            second.len(),
+            1,
+            "a second Save is an update, not another Create"
+        );
+        assert_eq!(second[0].id, first[0].id);
+        assert_eq!(second[0].name, "next");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn creating_retains_a_newer_draft_for_an_update_without_duplicates() {
+        save_twice(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn editing_retains_a_newer_draft_for_the_next_save() {
+        save_twice(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saving_a_rename_does_not_undo_a_row_toggle() {
+        let mut p = Page::open(true).await;
+        click(&p.dom, p.toggle.unwrap());
+        p.finish().await;
+        assert!(!p.entries()[0].enabled);
+        click(&p.dom, p.save);
+        p.finish().await;
+        let entries = p.entries();
+        assert_eq!(entries[0].name, "submitted");
+        assert!(!entries[0].enabled);
+    }
+}

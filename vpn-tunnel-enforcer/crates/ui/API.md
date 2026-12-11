@@ -873,7 +873,7 @@ link is `ErrorKind::Validation`. Demos: `availability::demo::DemoAvailability`,
 pub trait ScheduleApi: 'static {        // root component SchedulePage
     fn state(&self) -> watch::Receiver<ScheduleSnapshot>; // { schedules: Load<Vec<ScheduleEntry>>, next: Option<NextEvent>, servers: Vec<ServerChoice> }
     async fn reload(&self) -> AppResult<()>;
-    async fn create(&self, input: ScheduleInput) -> AppResult<()>;
+    async fn create(&self, input: ScheduleInput) -> AppResult<String>; // stable id for follow-up edits
     async fn update(&self, id: String, input: ScheduleInput) -> AppResult<()>;   // replaces every field
     async fn set_enabled(&self, id: String, enabled: bool) -> AppResult<()>;
     async fn delete(&self, id: String) -> AppResult<()>;                         // unknown id is not an error

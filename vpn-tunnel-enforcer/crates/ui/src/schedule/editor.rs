@@ -39,22 +39,45 @@ pub(super) fn FormPanel(
     let Some(draft) = form.read().clone() else {
         return rsx! {};
     };
-    let checked = draft.input(&servers);
-    let problem = checked.as_ref().err().map(|p| t!(p.msg_key()));
+    let problem = draft.input(&servers).err().map(|p| t!(p.msg_key()));
     let editing = draft.editing.clone();
     let save = move |_| {
-        let Ok(input) = checked.clone() else {
+        // An input event (or a server-list refresh) can beat the next render.
+        let Some(submitted) = form.peek().clone() else {
             return;
         };
-        let (api, id) = (api.clone(), editing.clone());
+        if save_job.running() || submitted.editing != editing {
+            return;
+        }
+        let Ok(input) = submitted.input(&api.state().borrow().servers) else {
+            return;
+        };
+        let api = api.clone();
         failure.set(None);
         save_job.start(move |_| async move {
-            let result = match id {
-                Some(id) => api.update(id, input).await,
+            let result = match submitted.editing.clone() {
+                Some(id) => api.update(id.clone(), input).await.map(|()| id),
                 None => api.create(input).await,
             };
+            if !form
+                .peek()
+                .as_ref()
+                .is_some_and(|f| f.editing == submitted.editing)
+            {
+                return Ok(());
+            }
             match result {
-                Ok(()) => form.set(None),
+                Ok(id) => {
+                    if form.peek().as_ref() == Some(&submitted) {
+                        form.set(None);
+                    } else if submitted.editing.is_none()
+                        && let Some(f) = form.write().as_mut()
+                    {
+                        // The user typed ahead. A subsequent Save must update
+                        // this row, not insert another copy with a different id.
+                        f.editing = Some(id);
+                    }
+                }
                 Err(err) if err.kind == ErrorKind::Cancelled => {}
                 Err(err) => {
                     tracing::warn!(error = %err, "schedule save failed");

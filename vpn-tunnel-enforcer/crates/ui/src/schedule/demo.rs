@@ -187,13 +187,13 @@ impl ScheduleApi for DemoSchedule {
         Ok(())
     }
 
-    async fn create(&self, input: ScheduleInput) -> AppResult<()> {
+    async fn create(&self, input: ScheduleInput) -> AppResult<String> {
         self.pause().await?;
         let id = format!("demo-{}", self.next_id.replace(self.next_id.get() + 1));
-        let entry = self.stored(id, input);
+        let entry = self.stored(id.clone(), input);
         self.entries.borrow_mut().push(entry);
         self.publish();
-        Ok(())
+        Ok(id)
     }
 
     async fn update(&self, id: String, input: ScheduleInput) -> AppResult<()> {

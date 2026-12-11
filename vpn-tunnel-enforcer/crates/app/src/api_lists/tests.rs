@@ -246,7 +246,8 @@ async fn schedules_are_edited_through_the_scheduler() {
     let mut state = api.state();
     assert!(entries(&state.borrow()).is_empty());
 
-    api.create(input("  Work  ", true, Upstream::LocalProxy, ""))
+    let id = api
+        .create(input("  Work  ", true, Upstream::LocalProxy, ""))
         .await
         .expect("create");
     let list = entries(&state.borrow_and_update());
@@ -261,7 +262,7 @@ async fn schedules_are_edited_through_the_scheduler() {
         (Capture::Proxy, Upstream::LocalProxy)
     );
     assert_eq!(created.profile_id, "");
-    let id = created.id.clone();
+    assert_eq!(id, created.id);
 
     let mut renamed = input("Evenings", false, Upstream::LocalProxy, "");
     renamed.capture = Capture::Tun;

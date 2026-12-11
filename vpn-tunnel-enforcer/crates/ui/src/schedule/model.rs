@@ -16,8 +16,8 @@ pub trait ScheduleApi: 'static {
     fn state(&self) -> watch::Receiver<ScheduleSnapshot>;
     /// Reads the schedules again after a failed read (the result arrives through `state`).
     async fn reload(&self) -> AppResult<()>;
-    /// Adds a schedule.
-    async fn create(&self, input: ScheduleInput) -> AppResult<()>;
+    /// Adds a schedule and returns its stable id so further edits update that same row.
+    async fn create(&self, input: ScheduleInput) -> AppResult<String>;
     /// Replaces every field of schedule `id` (the id stays).
     async fn update(&self, id: String, input: ScheduleInput) -> AppResult<()>;
     /// Switches schedule `id` on or off.

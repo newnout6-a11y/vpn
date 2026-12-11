@@ -119,15 +119,15 @@ impl<C: Coordinator> ScheduleApi for ScheduleService<C> {
         Ok(())
     }
 
-    async fn create(&self, input: ScheduleInput) -> AppResult<()> {
+    async fn create(&self, input: ScheduleInput) -> AppResult<String> {
         let shared = self.0.clone();
         // Store writes are blocking file I/O; the blocking pool also finishes them when the
         // page drops this call. The scheduler wakes its task itself.
         blocking(move || {
             let _one = shared.writes.lock();
-            shared.scheduler.create(shared.draft(input)?)?;
+            let entry = shared.scheduler.create(shared.draft(input)?)?;
             shared.publish();
-            Ok(())
+            Ok(entry.id)
         })
         .await
     }

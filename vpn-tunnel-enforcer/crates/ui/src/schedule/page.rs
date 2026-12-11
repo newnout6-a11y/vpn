@@ -202,9 +202,28 @@ fn ScheduleCard(
     let toggle = {
         let (api, id) = (api.clone(), entry.id.clone());
         move |on: bool| {
+            if toggle_job.running() || delete_job.running() {
+                return;
+            }
+            // The row switch also edits this field of the open form. Otherwise
+            // saving an unrelated rename would silently undo the user's switch.
             let (api, id) = (api.clone(), id.clone());
+            let sync = form
+                .peek()
+                .as_ref()
+                .is_some_and(|f| f.editing.as_ref() == Some(&id) && f.enabled != on);
+            if sync && let Some(f) = form.write().as_mut() {
+                f.enabled = on;
+            }
             toggle_job.start(move |_| async move {
-                if let Err(err) = api.set_enabled(id, on).await {
+                if let Err(err) = api.set_enabled(id.clone(), on).await {
+                    if sync
+                        && let Some(f) = form.write().as_mut()
+                        && f.editing.as_ref() == Some(&id)
+                        && f.enabled == on
+                    {
+                        f.enabled = !on;
+                    }
                     toasts.failed(&Msg::new("schedule.toggleFailed"), &err);
                 }
                 Ok(())
@@ -214,6 +233,9 @@ fn ScheduleCard(
     let delete = {
         let (api, id) = (api.clone(), entry.id.clone());
         move |_| {
+            if toggle_job.running() || delete_job.running() {
+                return;
+            }
             let (api, id) = (api.clone(), id.clone());
             delete_job.start(move |_| async move {
                 match api.delete(id.clone()).await {
