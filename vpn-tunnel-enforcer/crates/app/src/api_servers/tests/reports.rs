@@ -391,15 +391,17 @@ fn bulk_exports_carry_amneziawg_servers_back() {
     let want = ids([link_id, a.identity(), b.identity()]);
     assert_eq!(read_back(&two.body), want);
 
-    // Without a mihomo form a second AmneziaWG server is left out (and counted), never written
-    // as a second `.conf` that would break the whole file's import.
+    // Previously (2 exported, 1 skipped) because bare .conf files cannot be
+    // concatenated. The JSON string reader now imports the second .conf independently.
     let mut no_mihomo = keys(&[&a, &b]);
     if let Some(Some(key)) = no_mihomo.last_mut() {
         key.mihomo = None;
     }
     let file = keys_file(&no_mihomo, now).expect("exportable");
-    assert_eq!((file.exported, file.skipped), (2, 1));
-    assert_eq!(read_back(&file.body), ids([link_id, a.identity()]));
+    assert!(file.json);
+    assert_eq!((file.exported, file.skipped), (3, 0));
+    assert_eq!(read_back(&file.body), want);
+    assert!(!format!("{file:?}").contains("[Interface]"));
 
     let mut json = keys(&[&a]);
     json.push(bulk(SharedKey::Json(

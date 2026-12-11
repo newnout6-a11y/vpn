@@ -120,7 +120,7 @@ pub(super) async fn proxy_list(
     Ok(path.map(|p| report(&p, lines.len(), skipped, hidden)))
 }
 
-/// The share form of a profile: a lossless link, else a JSON document.
+/// The share form of a profile: a lossless link, a JSON document or a WireGuard .conf.
 pub(super) fn share(profile: &Profile) -> AppResult<SharedKey> {
     export_share(profile)
         .ok_or_else(|| AppError::validation(Msg::new("app.servers.export.unsupported")))
@@ -191,7 +191,7 @@ async fn save_file(
 }
 
 /// A bulk key file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct KeysFile {
     pub body: String,
     /// A JSON array (some key had no lossless link) instead of a text list.
@@ -200,7 +200,18 @@ pub(super) struct KeysFile {
     pub skipped: usize,
 }
 
-/// One server of a bulk export: its share form and, for an AmneziaWG `.conf`, its mihomo entry.
+// The file's body is the full unredacted credential set. Never derive Debug for it.
+impl std::fmt::Debug for KeysFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeysFile")
+            .field("json", &self.json)
+            .field("exported", &self.exported)
+            .field("skipped", &self.skipped)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One server of a bulk export: its share form and, for a WireGuard/AmneziaWG `.conf`, its mihomo entry.
 /// No `Debug`: both are the credentials.
 #[derive(Clone, PartialEq)]
 pub(super) struct BulkKey {
@@ -224,12 +235,16 @@ impl BulkKey {
 /// AmneziaWG servers have no link form and are written so that the import reads them back
 /// (PR review 4547397546): it takes one `.conf` next to links, or one mihomo `proxies:`
 /// document next to links and inside a JSON string, but never two `.conf` files in one text.
-/// So a text file carries a single AmneziaWG server as its `.conf`, several as one `proxies:`
-/// document (one without a mihomo form is left out and counted as skipped); a JSON file carries
-/// each as its mihomo document, else its `.conf`.
+/// A text file carries a single `.conf`, or several as one `proxies:` document. Switch to
+/// a JSON array if any of several configs has no mihomo form. Each remains a separate
+/// string (mihomo or `.conf`), so one config never overwrites or hides another.
 pub(super) fn keys_file(keys: &[Option<BulkKey>], now: UnixMs) -> Option<KeysFile> {
     let found: Vec<&BulkKey> = keys.iter().flatten().collect();
-    let json = found.iter().any(|k| matches!(k.share, SharedKey::Json(_)));
+    let mut configs = found
+        .iter()
+        .filter(|k| matches!(k.share, SharedKey::Conf(_)));
+    let json = found.iter().any(|k| matches!(k.share, SharedKey::Json(_)))
+        || (configs.clone().nth(1).is_some() && configs.any(|k| k.mihomo.is_none()));
     let (body, exported) = if json {
         let items: Vec<serde_json::Value> = found.iter().map(|k| json_item(k)).collect();
         let exported = items.len();
@@ -279,8 +294,7 @@ fn text_lines(found: &[&BulkKey]) -> (Vec<String>, usize) {
     (lines, carried)
 }
 
-/// One item of a JSON file; an AmneziaWG server as its mihomo document (the import reads YAML
-/// inside a string, not a `.conf`), else as its `.conf`.
+/// One item of a JSON file; either a mihomo document or a `.conf` can be a string.
 fn json_item(key: &BulkKey) -> serde_json::Value {
     match &key.share {
         SharedKey::Uri(uri) => serde_json::Value::String(uri.clone()),
