@@ -87,6 +87,11 @@ pub fn capabilities(p: &Profile) -> Capabilities {
     }
 
     let mut msgs = Vec::new();
+    // Share links can legitimately omit the interface address. Retain the
+    // original for copying, but explain the missing field before a failed start.
+    if matches!(&p.kind, Kind::Wireguard(wg) if wg.local_address.is_empty()) {
+        msgs.push(Msg::new("profiles.emit.wireguard.noAddress"));
+    }
     // No bundled engine runs AmneziaWG: the first thing to know, then any parameter that cannot
     // work (a stored profile is checked again before any start).
     if let Kind::Amneziawg { awg, .. } = &p.kind {

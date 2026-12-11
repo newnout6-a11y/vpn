@@ -1,5 +1,5 @@
 //! JSON string values that carry more content, read like a pasted text (profiles spec §3.4): JSON
-//! documents anywhere in the string, then Clash YAML and share links in what they leave over, each
+//! documents anywhere in the string, then Clash YAML, a WireGuard file and share links in the rest, each
 //! format adding its entries; up to two base64 layers.
 use std::borrow::Cow;
 
@@ -68,6 +68,13 @@ fn layer_import(text: &str, depth: usize, out: &mut Out) -> bool {
     }
     if let Some(report) = clash {
         out.extend(report);
+    }
+    // Mixed bulk exports can contain a .conf as a JSON string when there is
+    // no lossless link, engine endpoint or mihomo representation.
+    if rest.contains('[')
+        && let Some(result) = crate::wg_ini::parse_wg_ini(&rest)
+    {
+        out.push(result, || "[Interface]".to_owned());
     }
     // Share-link schemes only: `http(s)://` in JSON are web pages, feed URLs or local proxy
     // settings far more often than keys.

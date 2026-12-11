@@ -167,7 +167,7 @@ fn prefixes(v: &Value) -> Result<Vec<IpNet>, String> {
         .into_iter()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| interface_address(s).ok_or_else(|| format!("invalid address {s}")))
+        .map(|s| interface_address(s).ok_or_else(|| "invalid address".to_owned()))
         .collect()
 }
 

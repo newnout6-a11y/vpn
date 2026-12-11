@@ -422,6 +422,18 @@ fn skip_reasons_have_messages() {
     );
 }
 
+#[test]
+fn addressless_wireguard_link_is_retained_with_a_preflight_diagnostic() {
+    let link = "wg://private:public@wg.example:51820";
+    let p = crate::uri::parse_uri(link).unwrap();
+    let warning = "profiles.emit.wireguard.noAddress";
+    crate::test_locales::assert_localized(warning);
+    assert_eq!(keys(&capabilities(&p)), [warning]);
+    assert_eq!(crate::export::export_uri(&p).as_deref(), Some(link));
+    let complete = crate::uri::parse_uri(&format!("{link}?address=10.0.0.2")).unwrap();
+    assert!(keys(&capabilities(&complete)).is_empty());
+}
+
 /// AmneziaWG: obfuscated, no TLS, and the summary says first that no bundled engine runs it;
 /// parameters that cannot work are listed too. Its skip reasons have messages of their own.
 #[test]

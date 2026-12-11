@@ -13,7 +13,7 @@
       "amneziawg": "AmneziaWG cannot run on sing-box or Xray: it needs the mihomo engine, a lab feature this build does not run."
     },
     "export": {
-      "sharedAsConf": "No share link can carry an AmneziaWG key, so it was exported as a .conf file (AmneziaVPN and AmneziaWG import it)."
+      "sharedAsConf": "The key was exported as a .conf file to preserve all WireGuard or AmneziaWG settings."
     },
     "deeplink": {
       "amneziaDamaged": "This AmneziaVPN key (vpn://) is damaged: it does not decode.",

@@ -323,6 +323,46 @@ fn wireguard_conf() {
     assert_eq!(wg.peers[0].port, 51820);
 }
 
+#[test]
+fn multi_peer_wireguard_dns_and_per_peer_settings_survive_share_and_bulk_import() {
+    use vpnte_profiles::export::{Shared, export_share};
+    let key = |n: u8| STANDARD.encode([n; 32]);
+    let conf = format!(
+        "[Interface]\nPrivateKey = {}\nAddress = 10.8.0.2/32, fd00::2/128\nDNS = 10.8.0.1, fd00::1\nMTU = 1330\n\n\
+        [Peer]\nPublicKey = {}\nAllowedIPs = 10.8.0.0/16\nEndpoint = wg-a.example:51820\nPersistentKeepalive = 25\n\n\
+        [Peer]\nPublicKey = {}\nPresharedKey = {}\nAllowedIPs = fd00::/8\nEndpoint = [2001:db8::4]:51821\nPersistentKeepalive = 30\n",
+        key(1),
+        key(2),
+        key(3),
+        key(4)
+    );
+    let original = parse(&conf).profiles.remove(0);
+    let shared = export_share(&original).expect("a lossless export");
+    assert!(matches!(shared, Shared::Conf(_)));
+    assert_eq!(parse(&shared.text()).profiles, [original.clone()]);
+    let bulk = serde_json::json!([VLESS, shared.text()]).to_string();
+    let report = parse(&bulk);
+    assert!(report.skipped.is_empty());
+    assert_eq!(report.profiles.len(), 2);
+    assert_eq!(report.profiles[1], original);
+
+    // Endpoint JSON cannot carry DNS, and a .conf cannot carry custom dial options.
+    let mut unrepresentable = original;
+    unrepresentable.dial.udp_fragment = Some(true);
+    assert!(export_share(&unrepresentable).is_none());
+}
+
+#[test]
+fn invalid_wireguard_address_is_not_quoted_in_skip_diagnostics() {
+    let doc = serde_json::json!({"endpoints":[{
+        "type":"wireguard","private_key":"key","address":["SECRET_ADDR"],
+        "peers":[{"address":"wg.example","port":51820,"public_key":"peer"}]
+    }]});
+    let report = parse(&doc.to_string());
+    assert!(!report.skipped.is_empty());
+    assert!(!format!("{:?}", report.skipped).contains("SECRET_ADDR"));
+}
+
 /// One sing-box VLESS outbound as a JSON object with the given tag and server.
 fn vless_outbound(tag: &str, server: &str) -> String {
     format!(

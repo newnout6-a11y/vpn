@@ -1,4 +1,4 @@
-//! Exporters: share link (URI), share document (link, JSON or an AmneziaWG `.conf`), plain
+//! Exporters: share link (URI), share document (link, JSON or a WireGuard/AmneziaWG `.conf`), plain
 //! proxy-list line, and WireGuard / AmneziaWG as a `.conf` or a mihomo proxy.
 //!
 //! Exports are not redacted: they exist to hand the key to the user (clipboard, file), and the
@@ -34,8 +34,8 @@ pub enum Shared {
     Uri(String),
     /// A JSON document: sing-box `{"remarks", "outbounds"|"endpoints"}` or a provider Xray document.
     Json(Value),
-    /// An AmneziaWG `.conf` ([`export_conf`]): no link format carries AmneziaWG and no engine
-    /// JSON either.
+    /// A WireGuard or AmneziaWG `.conf` ([`export_conf`]) when a link or the
+    /// engine's endpoint JSON would lose settings.
     Conf(String),
 }
 
@@ -54,7 +54,7 @@ impl std::fmt::Debug for Shared {
 }
 
 impl Shared {
-    /// The text to copy or save: the link, or the JSON document on one line.
+    /// The text to copy or save: a link, a JSON document on one line, or a `.conf`.
     pub fn text(&self) -> String {
         match self {
             Shared::Uri(uri) => uri.clone(),
@@ -89,7 +89,7 @@ pub fn export_uri(p: &Profile) -> Option<String> {
     schemes::link(p)
 }
 
-/// The key as a link when the link is lossless, otherwise as a JSON document: the provider Xray
+/// The key as a link when the link is lossless, otherwise as a `.conf` or JSON document: the provider Xray
 /// document for a native graph, else `{"remarks", "outbounds"|"endpoints"}` from
 /// [`emit_singbox`](crate::emit_singbox::emit_singbox) with the default policy. `None`: neither
 /// a link nor the engine JSON can carry the key (e.g. an Xray-only transport with dial options).
@@ -99,6 +99,15 @@ pub fn export_share(p: &Profile) -> Option<Shared> {
     }
     if matches!(p.kind, Kind::Amneziawg { .. }) {
         return export_conf(p).map(Shared::Conf);
+    }
+    if matches!(&p.kind, Kind::Wireguard(wg) if !wg.dns.is_empty()) {
+        // A sing-box endpoint has no DNS field. Do not silently drop custom
+        // resolvers or add an unknown option to the engine's schema. Fall back
+        // only to a document we can actually import with the same tunnel data.
+        let conf = export_conf(p)?;
+        let again = crate::wg_ini::parse_wg_ini(&conf)?.ok()?;
+        return (again.kind == p.kind && again.server == p.server && again.port == p.port)
+            .then_some(Shared::Conf(conf));
     }
     let doc = match &p.native_xray {
         Some(graph) => crate::xray_native::export_document(graph, &p.name).ok()?,

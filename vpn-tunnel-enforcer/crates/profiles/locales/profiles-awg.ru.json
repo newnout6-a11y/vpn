@@ -13,7 +13,7 @@
       "amneziawg": "AmneziaWG нельзя запустить на sing-box или Xray: нужен движок mihomo — лабораторная функция, которую эта сборка не запускает."
     },
     "export": {
-      "sharedAsConf": "Ссылка не может передать ключ AmneziaWG, поэтому он выгружен файлом .conf (его импортируют AmneziaVPN и AmneziaWG)."
+      "sharedAsConf": "Чтобы сохранить все настройки ключа WireGuard или AmneziaWG, он экспортирован в формате .conf."
     },
     "deeplink": {
       "amneziaDamaged": "Ключ AmneziaVPN (vpn://) повреждён: он не декодируется.",
