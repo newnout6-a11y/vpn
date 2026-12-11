@@ -45,11 +45,14 @@ pub struct ClashSnapshot {
 }
 
 /// One open flow.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct ClashConn {
     pub id: String,
     pub metadata: ClashMeta,
+    /// Optional per-flow rule reported by the running engine. Never written to history.
+    #[serde(deserialize_with = "optional_rule")]
+    pub rule: String,
     /// Cumulative bytes of this flow.
     #[serde(deserialize_with = "lenient_u64")]
     pub upload: u64,
@@ -60,14 +63,39 @@ pub struct ClashConn {
     pub chains: Vec<String>,
 }
 
+// Neither the rule text nor the id, host, IP or chain labels belong in logs.
+impl fmt::Debug for ClashConn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClashConn")
+            .field("upload", &self.upload)
+            .field("download", &self.download)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Flow metadata: `host` is the sniffed domain, else the requested FQDN, else empty.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct ClashMeta {
     #[serde(deserialize_with = "null_as_empty")]
     pub host: String,
     #[serde(rename = "destinationIP", deserialize_with = "null_as_empty")]
     pub destination_ip: String,
+}
+
+impl fmt::Debug for ClashMeta {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClashMeta").finish_non_exhaustive()
+    }
+}
+
+/// Older engines may report no rule, null or another shape: this is not evidence
+/// of a match, but does not invalidate the other fields of the flow.
+fn optional_rule<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::String(rule) => rule,
+        _ => String::new(),
+    })
 }
 
 /// Why a poll gave no snapshot.
@@ -281,6 +309,22 @@ mod tests {
         assert_eq!(c.metadata.host, "github.com");
         assert_eq!(c.metadata.destination_ip, "198.51.100.7");
         assert_eq!(c.chains.last().map(String::as_str), Some("proxy-out"));
+        assert_eq!(c.rule, "final");
+        let debug = format!("{s:?} {:?}", c.metadata);
+        for field in ["github.com", "final", "proxy-out", "198.51.100.7", "c1"] {
+            assert!(!debug.contains(field));
+        }
+    }
+
+    #[test]
+    fn unknown_rule_shapes_still_deliver_flows_without_claiming_a_match() {
+        let s = parse_snapshot(
+            br#"{"connections":[{"id":"a"},{"id":"b","rule":null},
+            {"id":"c","rule":{"kind":"unknown"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(s.connections.len(), 3);
+        assert!(s.connections.iter().all(|c| c.rule.is_empty()));
     }
 
     /// trafficConnections.test.ts: `{connections: null}` is an empty snapshot; F-089: anything

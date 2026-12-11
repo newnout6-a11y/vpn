@@ -21,7 +21,7 @@ mod history;
 mod service;
 
 pub use history::History;
-pub use service::{HistoryService, NewConnectionHook};
+pub use service::{HistoryService, NewConnectionHook, SnapshotHook};
 
 /// Most-recent domains kept (by last sight).
 pub const MAX_DOMAINS: usize = 2000;

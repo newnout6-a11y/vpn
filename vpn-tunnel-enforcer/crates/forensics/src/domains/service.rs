@@ -1,7 +1,6 @@
 //! The history as a service: Clash API polling while the engine runs, log-line observation and
 //! the delayed writer.
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 use tokio::sync::{Notify, watch};
@@ -12,18 +11,28 @@ use vpnte_core::store::Store;
 
 use super::history::History;
 use super::{DomainRecord, DomainsDoc, PERSIST_DELAY};
-use crate::connections::{ClashEndpoint, ClashPoller, FailureCounter, POLL_INTERVAL, SourceHealth};
+use crate::connections::{
+    ClashEndpoint, ClashPoller, ClashSnapshot, FailureCounter, POLL_INTERVAL, PollError,
+    SourceHealth,
+};
 
-/// Called with the host of every newly seen connection (the domain-rule hit counter, F-011).
+/// Called with the host of every newly seen connection.
 pub type NewConnectionHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// A borrowed successful snapshot of this specific run, including empty snapshots.
+/// Use only in memory for quick accounting. Never log the payload or persist raw
+/// ids or rules. The hook must not do I/O or call polling start/stop: a replacement
+/// waits for it to finish so a stale callback cannot cross the run boundary.
+pub type SnapshotHook = Arc<dyn Fn(&ClashSnapshot) + Send + Sync>;
 
 struct Shared {
     history: Mutex<History>,
     store: Arc<Store<DomainsDoc>>,
     health: watch::Sender<SourceHealth>,
     revision: watch::Sender<u64>,
-    /// Bumped by every start / stop of polling: outcomes of an older run never set the health.
-    run: AtomicU64,
+    /// Serialises replacing/stopping a run with acceptance of its last outstanding
+    /// poll. Cancellation alone loses the race against an already-ready HTTP response.
+    run: Mutex<u64>,
     dirty: Notify,
     /// Serialises persists so an older document never overwrites a newer one.
     write: tokio::sync::Mutex<()>,
@@ -34,6 +43,66 @@ impl Shared {
     fn changed(&self) {
         self.revision.send_modify(|r| *r = r.wrapping_add(1));
         self.dirty.notify_one();
+    }
+
+    /// Called only under HistoryService.poller, never with a history lock.
+    fn next_run(&self, reset: bool) -> u64 {
+        let mut current = self.run.lock();
+        *current = current.wrapping_add(1);
+        if reset {
+            self.history.lock().end_run();
+        }
+        self.health.send_replace(SourceHealth::Idle);
+        *current
+    }
+
+    fn on_poll(
+        &self,
+        run: u64,
+        outcome: Result<ClashSnapshot, PollError>,
+        failures: &mut FailureCounter,
+        new_hosts: &mut Vec<String>,
+        hook: Option<&SnapshotHook>,
+    ) {
+        let current = self.run.lock();
+        if *current != run {
+            return;
+        }
+        let health = failures.record(outcome.is_ok());
+        if let Ok(snapshot) = outcome {
+            let changed = self
+                .history
+                .lock()
+                .merge_snapshot(&snapshot, now_ms(), new_hosts);
+            if changed {
+                self.changed();
+            }
+            // No history or store lock held. The generation barrier covers acceptance
+            // and delivery together, so returning from stop/replacement fences both.
+            if let Some(hook) = hook {
+                hook(&snapshot);
+            }
+        }
+        if let Some(health) = health {
+            let flipped = self.health.send_if_modified(|h| {
+                let flip = *h != health;
+                *h = health;
+                flip
+            });
+            if flipped && health == SourceHealth::Unavailable {
+                tracing::warn!("traffic history source unavailable: Clash API polls keep failing");
+            }
+        }
+        // The legacy callback is reentrant and is not the accounting hook.
+        drop(current);
+        for host in new_hosts.drain(..) {
+            if let Some(hook) = &self.on_new {
+                if *self.run.lock() != run {
+                    break;
+                }
+                hook(&host);
+            }
+        }
     }
 
     /// Writes the pending changes, if any; on failure they stay pending.
@@ -93,7 +162,7 @@ impl HistoryService {
             store,
             health: watch::Sender::new(SourceHealth::Idle),
             revision: watch::Sender::new(0),
-            run: AtomicU64::new(0),
+            run: Mutex::new(0),
             dirty: Notify::new(),
             write: tokio::sync::Mutex::new(()),
             on_new,
@@ -115,53 +184,45 @@ impl HistoryService {
 
     /// Starts polling the Clash API of a new engine run (replaces a previous poller).
     pub fn start_polling(&self, endpoint: &ClashEndpoint) -> AppResult<()> {
-        // Dropping the previous run's poller stops it, even if the new one cannot start.
-        drop(self.poller.lock().take());
-        let run = self.shared.run.fetch_add(1, Ordering::SeqCst) + 1;
-        self.shared.health.send_replace(SourceHealth::Idle);
+        self.start(endpoint, None)
+    }
+
+    /// Like [`Self::start_polling`], with an in-memory [`SnapshotHook`] bound only
+    /// to this run. No additional HTTP requests or log lines are produced.
+    pub fn start_polling_with_snapshot(
+        &self,
+        endpoint: &ClashEndpoint,
+        hook: SnapshotHook,
+    ) -> AppResult<()> {
+        self.start(endpoint, Some(hook))
+    }
+
+    fn start(&self, endpoint: &ClashEndpoint, hook: Option<SnapshotHook>) -> AppResult<()> {
+        // Keep replacement atomic even when creation of the new poller fails.
+        let mut active = self.poller.lock();
+        let replacing = active.is_some();
+        drop(active.take());
+        let run = self.shared.next_run(replacing);
         let shared = Arc::clone(&self.shared);
         let mut failures = FailureCounter::default();
         let mut new_hosts = Vec::new();
-        let poller = ClashPoller::spawn(endpoint, POLL_INTERVAL, move |outcome| {
-            let health = failures.record(outcome.is_ok());
-            if let Ok(snapshot) = outcome {
-                let changed =
-                    shared
-                        .history
-                        .lock()
-                        .merge_snapshot(&snapshot, now_ms(), &mut new_hosts);
-                if changed {
-                    shared.changed();
-                }
-                // Outside the lock: the hook is foreign code.
-                for host in new_hosts.drain(..) {
-                    if let Some(hook) = &shared.on_new {
-                        hook(&host);
-                    }
-                }
-            }
-            let flipped = health.is_some_and(|health| {
-                shared.health.send_if_modified(|h| {
-                    let flip = shared.run.load(Ordering::SeqCst) == run && *h != health;
-                    if flip {
-                        *h = health;
-                    }
-                    flip
-                })
-            });
-            if flipped && health == Some(SourceHealth::Unavailable) {
-                tracing::warn!("traffic history source unavailable: Clash API polls keep failing");
-            }
-        })?;
-        *self.poller.lock() = Some(poller);
+        *active = Some(ClashPoller::spawn(
+            endpoint,
+            POLL_INTERVAL,
+            move |outcome| {
+                shared.on_poll(run, outcome, &mut failures, &mut new_hosts, hook.as_ref());
+            },
+        )?);
         Ok(())
     }
 
     /// Stops polling (engine stopped) and writes the pending changes.
     pub async fn stop_polling(&self) -> AppResult<()> {
-        self.shared.run.fetch_add(1, Ordering::SeqCst);
-        drop(self.poller.lock().take());
-        self.shared.health.send_replace(SourceHealth::Idle);
+        {
+            let mut active = self.poller.lock();
+            drop(active.take());
+            self.shared.next_run(true);
+        }
         self.flush().await
     }
 
@@ -204,5 +265,78 @@ impl HistoryService {
 impl Drop for HistoryService {
     fn drop(&mut self) {
         self.writer.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{connections::parse_snapshot, test_support::TempDir};
+
+    #[tokio::test]
+    async fn stale_completion_cannot_merge_deliver_or_change_the_new_runs_health() {
+        let root = TempDir::new("history-generation");
+        let service = HistoryService::open(Arc::new(Store::open(root.path())), None);
+        let shared = &service.shared;
+        let mut failures = FailureCounter::default();
+        let mut hosts = Vec::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let hook: SnapshotHook = {
+            let shared = Arc::clone(shared);
+            let seen = Arc::clone(&seen);
+            Arc::new(move |s| {
+                assert!(
+                    shared.run.try_lock().is_none(),
+                    "replacement waits for delivery"
+                );
+                assert!(
+                    shared.history.try_lock().is_some(),
+                    "no history lock during callback"
+                );
+                seen.lock().push(s.connections.len());
+            })
+        };
+        let mut deliver = |run, body: &[u8]| {
+            shared.on_poll(
+                run,
+                parse_snapshot(body),
+                &mut failures,
+                &mut hosts,
+                Some(&hook),
+            );
+        };
+        let old = shared.next_run(false);
+        deliver(
+            old,
+            br#"{"connections":[{"id":"reused","metadata":{"host":"old.example"}}]}"#,
+        );
+        let current = shared.next_run(true);
+        deliver(
+            old,
+            br#"{"connections":[{"id":"late","metadata":{"host":"late.example"}}]}"#,
+        );
+        deliver(current, b"bad");
+        assert_eq!(*service.health().borrow(), SourceHealth::Idle);
+        assert_eq!(*seen.lock(), [1]);
+        assert_eq!(service.list().len(), 1);
+        deliver(
+            current,
+            br#"{"connections":[{"id":"reused","metadata":{"host":"new.example"}}]}"#,
+        );
+        deliver(current, br#"{"connections":null}"#);
+        for _ in 0..crate::connections::FAILURE_LIMIT {
+            deliver(old, b"bad");
+        }
+        assert_eq!(*seen.lock(), [1, 1, 0]);
+        assert_eq!(*service.health().borrow(), SourceHealth::Ok);
+        assert!(service.list().iter().any(|r| r.domain == "new.example"));
+        service.stop_polling().await.unwrap();
+        deliver(
+            current,
+            br#"{"connections":[{"id":"after","metadata":{"host":"stopped.example"}}]}"#,
+        );
+        assert_eq!(service.list().len(), 2);
+        assert_eq!(*seen.lock(), [1, 1, 0]);
+        assert_eq!(*service.health().borrow(), SourceHealth::Idle);
     }
 }

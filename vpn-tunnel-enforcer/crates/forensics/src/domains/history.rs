@@ -297,11 +297,17 @@ impl History {
     /// Forgets everything (records, live ids, name maps). Engine logs are not touched (B-22).
     pub fn clear(&mut self) {
         self.records.clear();
+        self.end_run();
+        self.dirty = true;
+    }
+
+    /// New engine connections may reuse ids and answer contexts. Keep the saved
+    /// aggregate history and configured infrastructure, never per-run associations.
+    pub(super) fn end_run(&mut self) {
         self.seen.clear();
         self.aliases.clear();
         self.ip_names.clear();
         self.recent.clear();
-        self.dirty = true;
     }
 
     /// The document to persist when something changed since the last call (pruned first).

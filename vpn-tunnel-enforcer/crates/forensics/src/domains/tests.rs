@@ -22,6 +22,7 @@ fn conn(id: &str, host: &str, up: u64, down: u64) -> ClashConn {
         },
         upload: up,
         download: down,
+        rule: String::new(),
         chains: Vec::new(),
     }
 }
@@ -450,24 +451,51 @@ async fn service_polls_persists_and_reloads() {
     let changes = service.changes();
     let port = mock_clash(
         "200 OK",
-        r#"{"connections":[{"id":"c1","metadata":{"host":"github.com"},"upload":5,"download":7}]}"#,
+        r#"{"connections":[{"id":"private-id","metadata":{"host":"github.com"},"upload":5,"download":7,"rule":"private-rule","chains":["child","route"]}]}"#,
     )
     .await;
     let endpoint = ClashEndpoint {
         port,
         secret: "00112233445566778899aabbccddeeff".into(),
     };
-    service.start_polling(&endpoint).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let samples = Arc::clone(&seen);
+    service
+        .start_polling_with_snapshot(
+            &endpoint,
+            Arc::new(move |snapshot| {
+                let conn = &snapshot.connections[0];
+                samples.lock().push((
+                    conn.id.clone(),
+                    conn.metadata.host.clone(),
+                    conn.rule.clone(),
+                    conn.chains.clone(),
+                ));
+            }),
+        )
+        .unwrap();
     eventually(|| service.list().iter().any(|r| r.domain == "github.com")).await;
     assert!(changes.has_changed().unwrap());
     eventually(|| *service.health().borrow() == SourceHealth::Ok).await;
+    eventually(|| !hits.lock().is_empty() && !seen.lock().is_empty()).await;
     assert_eq!(*hits.lock(), ["github.com"]);
+    assert_eq!(
+        seen.lock()[0],
+        (
+            "private-id".into(),
+            "github.com".into(),
+            "private-rule".into(),
+            vec!["child".into(), "route".into()]
+        )
+    );
     service.observe_log_line(&format!(
         "{PREFIX} [3 1ms] dns: exchanged A docs.example.org. 60 IN A 198.51.100.8"
     ));
     service.stop_polling().await.unwrap();
     assert_eq!(*service.health().borrow(), SourceHealth::Idle);
     let saved = store.snapshot();
+    let json = serde_json::to_string(&saved).unwrap();
+    assert!(!json.contains("private-id") && !json.contains("private-rule"));
     assert_eq!(saved.domains["github.com"].connections, 1);
     assert_eq!(saved.domains["docs.example.org"].lookups, 1);
     drop(service);
