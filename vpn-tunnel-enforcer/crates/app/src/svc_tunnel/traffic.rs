@@ -3,10 +3,15 @@
 //!
 //! Counters come from the engine's Clash API totals for both captures: the forensics
 //! `RateSampler` reads a TUN adapter by LUID, and a Soft (proxy capture) session has no adapter.
+mod hits;
+#[cfg(test)]
+mod tests;
+
 use std::collections::VecDeque;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use hits::RuleHits;
 use parking_lot::Mutex;
 use serde_json::{Map, Value};
 use tokio::sync::watch;
@@ -16,6 +21,7 @@ use vpnte_base::types::{UnixMs, now_ms};
 use vpnte_core::settings::Settings;
 use vpnte_core::store::Store;
 use vpnte_engine::clash_api::{ClashApi, ClashEndpoint as EngineEndpoint};
+use vpnte_engine::routing::RulesDoc;
 use vpnte_forensics::connections::ClashEndpoint;
 use vpnte_forensics::domains::HistoryService;
 use vpnte_forensics::traffic::{
@@ -24,7 +30,7 @@ use vpnte_forensics::traffic::{
 use vpnte_probes::diagnostics::snapshot::AppState;
 use vpnte_probes::diagnostics::{SnapshotReason, Snapshotter};
 use vpnte_servers::store::Servers;
-use vpnte_tunnel::api::TunStatus;
+use vpnte_tunnel::api::{RuleSetProof, TunStatus};
 use vpnte_tunnel::history::SessionMode;
 use vpnte_tunnel::lifecycle::Forensics;
 
@@ -58,7 +64,8 @@ pub(super) struct SessionForensics {
     servers: Arc<Servers>,
     /// System snapshots around each session (support reads them in the diagnostics archive).
     snapshots: Arc<Snapshotter>,
-    sampling: Mutex<Option<CancellationToken>>,
+    sampling: Arc<Mutex<Sampling>>,
+    hits: Arc<RuleHits>,
     shutdown: CancellationToken,
 }
 
@@ -66,6 +73,7 @@ impl SessionForensics {
     pub fn new(
         status: watch::Receiver<TunStatus>,
         domains: Arc<HistoryService>,
+        rules: Arc<Store<RulesDoc>>,
         servers: Arc<Servers>,
         snapshots: Arc<Snapshotter>,
         shutdown: CancellationToken,
@@ -76,7 +84,8 @@ impl SessionForensics {
             domains,
             servers,
             snapshots,
-            sampling: Mutex::new(None),
+            sampling: Arc::default(),
+            hits: RuleHits::new(rules),
             shutdown,
         }
     }
@@ -88,9 +97,20 @@ impl SessionForensics {
 
     /// Writes the domain history out (app exit).
     pub async fn flush(&self) {
-        if let Err(e) = self.domains.flush().await {
-            tracing::warn!(error = %e, "domain history not flushed");
+        flush_domains(self.domains.clone(), self.hits.clone()).await;
+    }
+
+    fn detach(&self) {
+        {
+            let mut active = self.sampling.lock();
+            if let Some(token) = active.cancel.take() {
+                token.cancel();
+            }
+            active.pause(&self.domains);
+            active.last = None;
+            self.tx.send_replace(TrafficStats::empty("", now_ms()));
         }
+        self.snapshot(SnapshotReason::TunPostStop);
     }
 
     /// A snapshot in the background: the session's start or stop never waits for it.
@@ -104,8 +124,10 @@ impl SessionForensics {
 impl Forensics for SessionForensics {
     fn start_session(&self, mode: SessionMode, _target: &str) {
         let token = self.shutdown.child_token();
-        if let Some(old) = self.sampling.lock().replace(token.clone()) {
-            old.cancel();
+        {
+            let mut active = self.sampling.lock();
+            active.begin(token.clone());
+            self.tx.send_replace(TrafficStats::empty("", now_ms()));
         }
         // Server names are infrastructure, not visited sites.
         self.domains.set_server_hosts(self.servers.all_hosts());
@@ -114,20 +136,21 @@ impl Forensics for SessionForensics {
             self.tx.clone(),
             self.status.clone(),
             self.domains.clone(),
+            self.hits.clone(),
+            self.sampling.clone(),
             token,
         ));
         self.snapshot(SnapshotReason::TunPostStart);
     }
 
+    fn interrupted(&self) {
+        self.detach();
+        tokio::spawn(flush_domains(self.domains.clone(), self.hits.clone()));
+    }
+
     async fn stop_session(&self, _reason: &str) -> bool {
-        if let Some(token) = self.sampling.lock().take() {
-            token.cancel();
-        }
-        if let Err(e) = self.domains.stop_polling().await {
-            tracing::warn!(error = %e, "domain history polling did not stop cleanly");
-        }
-        self.tx.send_replace(TrafficStats::empty("", now_ms()));
-        self.snapshot(SnapshotReason::TunPostStop);
+        self.detach();
+        self.flush().await;
         // No packet capture in this build: nothing whose stop could be unconfirmed.
         true
     }
@@ -138,44 +161,190 @@ impl Forensics for SessionForensics {
     }
 }
 
+/// One sing-box controller and the rule set of the current run. An in-place
+/// switch changes the logical session but keeps this identity and its counters.
+#[derive(Clone, PartialEq, Eq)]
+struct Run {
+    ep: EngineEndpoint,
+    started_at: Option<UnixMs>,
+    proof: Option<RuleSetProof>,
+}
+
+impl Run {
+    fn current(status: &TunStatus) -> Option<Self> {
+        if !status.running {
+            return None;
+        }
+        let session = status.session.as_ref()?;
+        Some(Self {
+            ep: EngineEndpoint {
+                port: session.clash_port,
+                secret: session.clash_secret.clone(),
+            },
+            started_at: status.started_at,
+            proof: status.domain_rules,
+        })
+    }
+
+    fn matches(&self, status: &TunStatus) -> bool {
+        self.proof == status.domain_rules && self.controller_matches(status)
+    }
+
+    fn controller_matches(&self, status: &TunStatus) -> bool {
+        status.running
+            && status.started_at == self.started_at
+            && status
+                .session
+                .as_ref()
+                .is_some_and(|s| s.clash_port == self.ep.port && s.clash_secret == self.ep.secret)
+    }
+}
+
+/// Serialises cancellation with poller replacement and publication, never with
+/// a network read or a disk write. The last raw totals belong to one controller.
+#[derive(Default)]
+struct Sampling {
+    cancel: Option<CancellationToken>,
+    polling: Option<Run>,
+    last: Option<(Run, (u64, u64))>,
+}
+
+impl Sampling {
+    fn begin(&mut self, cancel: CancellationToken) {
+        if let Some(old) = self.cancel.replace(cancel) {
+            old.cancel();
+        }
+    }
+
+    fn pause(&mut self, domains: &HistoryService) {
+        if self.polling.take().is_some() {
+            domains.pause_polling();
+        }
+    }
+
+    fn bind(
+        &mut self,
+        run: &Run,
+        domains: &HistoryService,
+        hits: &Arc<RuleHits>,
+        status: &watch::Receiver<TunStatus>,
+    ) {
+        if self.polling.as_ref() == Some(run) {
+            return;
+        }
+        let ep = ClashEndpoint {
+            port: run.ep.port,
+            secret: run.ep.secret.clone(),
+        };
+        let started = match hits.hook(run.clone(), status.clone()) {
+            Some(hook) => domains.start_polling_with_snapshot(&ep, hook),
+            None => domains.start_polling(&ep),
+        };
+        match started {
+            Ok(()) => self.polling = Some(run.clone()),
+            Err(e) => {
+                self.polling = None;
+                tracing::warn!(error = %e, "domain history polling not started");
+            }
+        }
+    }
+
+    fn seed(&self, now: UnixMs, status: &TunStatus) -> Meter {
+        let mut meter = Meter::new(now);
+        // A server switched in-place. The previous logical session has
+        // already accounted for these bytes from this same controller.
+        if let Some((run, raw)) = &self.last
+            && run.controller_matches(status)
+        {
+            meter.baseline = Some(*raw);
+        }
+        meter
+    }
+}
+
+async fn flush_domains(domains: Arc<HistoryService>, hits: Arc<RuleHits>) {
+    let (history, counters) = tokio::join!(domains.flush(), hits.flush());
+    if let Err(e) = history {
+        tracing::warn!(error = %e, "domain history not flushed");
+    }
+    if let Err(e) = counters {
+        tracing::warn!(error = %e, "rule hit counters not flushed");
+    }
+}
+
 /// Polls the Clash totals of whichever engine run serves the session; a new run (crash or
 /// protected restart: new endpoint, totals from zero) re-points the domain history as well.
 async fn sample(
     tx: watch::Sender<TrafficStats>,
-    status: watch::Receiver<TunStatus>,
+    mut status: watch::Receiver<TunStatus>,
     domains: Arc<HistoryService>,
+    hits: Arc<RuleHits>,
+    sampling: Arc<Mutex<Sampling>>,
     cancel: CancellationToken,
 ) {
-    let mut meter = Meter::new(now_ms());
-    let mut run: Option<(EngineEndpoint, ClashApi)> = None;
+    let (mut meter, mut previous) = {
+        let active = sampling.lock();
+        if cancel.is_cancelled() {
+            return;
+        }
+        let last = active.last.as_ref().map(|(run, _)| run.clone());
+        (active.seed(now_ms(), &status.borrow()), last)
+    };
+    let mut run: Option<(Run, ClashApi)> = None;
     let mut ticker = tokio::time::interval(SAMPLE_INTERVAL);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    loop {
+    let mut last_flush = tokio::time::Instant::now();
+    'sample: loop {
         tokio::select! {
+            biased;
             () = cancel.cancelled() => return,
             _ = ticker.tick() => {}
+            changed = status.changed() => {
+                if changed.is_err() { return; }
+                // A step, warning or reachability update must not trigger extra requests.
+                if run.as_ref().is_some_and(|(known, _)| known.matches(&status.borrow())) {
+                    continue;
+                }
+            }
         }
-        let current = status.borrow().session.as_ref().map(|s| {
-            let ep = EngineEndpoint {
-                port: s.clash_port,
-                secret: s.clash_secret.clone(),
-            };
-            (ep, s.tun_alias.clone().unwrap_or_default())
-        });
-        let Some((ep, adapter)) = current else {
+        if last_flush.elapsed() >= std::time::Duration::from_secs(30) {
+            last_flush = tokio::time::Instant::now();
+            if hits.pending() {
+                let hits = hits.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = hits.flush().await {
+                        tracing::warn!(error = %e, "rule hit counters not flushed");
+                    }
+                });
+            }
+        }
+        let current = Run::current(&status.borrow_and_update());
+        let Some(current) = current else {
+            let mut active = sampling.lock();
+            if cancel.is_cancelled() {
+                return;
+            }
+            active.pause(&domains);
+            run = None;
             continue;
         };
-        if run.as_ref().is_none_or(|(known, _)| *known != ep) {
-            meter.new_run();
-            let polled = ClashEndpoint {
-                port: ep.port,
-                secret: ep.secret.clone(),
-            };
-            if let Err(e) = domains.start_polling(&polled) {
-                tracing::warn!(error = %e, "domain history polling not started");
+        {
+            let mut active = sampling.lock();
+            if cancel.is_cancelled() {
+                return;
             }
-            run = match ClashApi::new(&ep) {
-                Ok(api) => Some((ep, api)),
+            active.bind(&current, &domains, &hits, &status);
+        }
+        if run.as_ref().is_none_or(|(known, _)| *known != current) {
+            if previous
+                .as_ref()
+                .is_some_and(|old| old.ep != current.ep || old.started_at != current.started_at)
+            {
+                meter.new_run();
+            }
+            previous = Some(current.clone());
+            run = match ClashApi::new(&current.ep) {
+                Ok(api) => Some((current.clone(), api)),
                 Err(e) => {
                     tracing::warn!(error = %e, "clash api unusable");
                     None
@@ -183,15 +352,42 @@ async fn sample(
             };
         }
         let totals = match &run {
-            Some((_, api)) => tokio::select! {
-                () = cancel.cancelled() => return,
-                read = api.connections() => read.ok().map(|c| (c.download_total, c.upload_total)),
-            },
+            Some((_, api)) => {
+                let read = api.connections();
+                tokio::pin!(read);
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return,
+                        changed = status.changed() => {
+                            if changed.is_err() { return; }
+                            if !current.matches(&status.borrow()) {
+                                // Re-bind immediately without waiting for a stalled old API.
+                                ticker.reset_immediately();
+                                continue 'sample;
+                            }
+                        }
+                        read = &mut read => break read.ok().map(|c| (c.download_total, c.upload_total)),
+                    }
+                }
+            }
             None => None,
         };
+        let mut active = sampling.lock();
         if cancel.is_cancelled() {
-            // The session ended during the read: its zeroed stats must stay the last word.
             return;
+        }
+        let live = status.borrow();
+        if !current.matches(&live) {
+            continue;
+        }
+        let adapter = live
+            .session
+            .as_ref()
+            .and_then(|s| s.tun_alias.clone())
+            .unwrap_or_default();
+        if let Some(bytes) = totals {
+            active.last = Some((current, bytes));
         }
         tx.send_replace(meter.tick(now_ms(), totals, adapter));
     }
@@ -201,9 +397,10 @@ async fn sample(
 #[derive(Debug, Default)]
 pub(super) struct Meter {
     started: UnixMs,
-    /// Bytes of the session's finished engine runs.
-    base: (u64, u64),
-    /// Last read of the current run: when, down, up.
+    /// Sum of positive byte deltas in this *logical* session only.
+    accumulated: (u64, u64),
+    /// Last run's absolute counters, used when switching in place.
+    baseline: Option<(u64, u64)>,
     last: Option<(UnixMs, u64, u64)>,
     smooth: (f64, f64),
     peak: (f64, f64),
@@ -218,15 +415,23 @@ impl Meter {
         }
     }
 
-    /// The engine run changed: its totals restart from zero.
+    /// The engine run changed; don't subtract the old endpoint's counters.
     pub fn new_run(&mut self) {
-        if let Some((_, down, up)) = self.last.take() {
-            self.base.0 += down;
-            self.base.1 += up;
+        self.last = None;
+        self.baseline = None;
+    }
+
+    /// A counter may reset independently; a drop does not replay the opposite
+    /// direction's accumulated bytes. A missing interval gives no rate.
+    fn delta(current: u64, previous: u64, secs: f64) -> (u64, f64) {
+        match current.checked_sub(previous) {
+            Some(delta) if secs > 0.0 => (delta, delta as f64 / secs),
+            Some(delta) => (delta, 0.0),
+            None => (current, 0.0),
         }
     }
 
-    /// One sample: `totals` = (down, up) of the current run, `None` = not readable now.
+    /// One sample: totals = (down, up) of the current run, None = not readable now.
     pub fn tick(
         &mut self,
         now: UnixMs,
@@ -242,16 +447,17 @@ impl Meter {
             ..TrafficStats::default()
         };
         if let Some((down, up)) = totals {
-            if self.last.is_some_and(|(_, d, u)| down < d || up < u) {
-                self.new_run();
-            }
-            let (rate_down, rate_up) = match self.last {
-                Some((at, d, u)) if now > at => {
-                    let secs = (now - at) as f64 / 1000.0;
-                    ((down - d) as f64 / secs, (up - u) as f64 / secs)
+            let (before_down, before_up, secs) = match self.last {
+                Some((at, d, u)) => (d, u, now.saturating_sub(at) as f64 / 1000.0),
+                None => {
+                    let (d, u) = self.baseline.take().unwrap_or_default();
+                    (d, u, 0.0)
                 }
-                _ => (0.0, 0.0),
             };
+            let (extra_down, rate_down) = Self::delta(down, before_down, secs);
+            let (extra_up, rate_up) = Self::delta(up, before_up, secs);
+            self.accumulated.0 = self.accumulated.0.saturating_add(extra_down);
+            self.accumulated.1 = self.accumulated.1.saturating_add(extra_up);
             self.last = Some((now, down, up));
             self.smooth = (
                 smooth(self.smooth.0, rate_down, SMOOTHING_ALPHA),
@@ -267,9 +473,8 @@ impl Meter {
             stats.total_down = down;
             stats.total_up = up;
         }
-        let (down, up) = self.last.map_or((0, 0), |(_, d, u)| (d, u));
-        stats.session_down = self.base.0 + down;
-        stats.session_up = self.base.1 + up;
+        stats.session_down = self.accumulated.0;
+        stats.session_up = self.accumulated.1;
         stats.smooth_down_bps = self.smooth.0;
         stats.smooth_up_bps = self.smooth.1;
         stats.peak_down_bps = self.peak.0;

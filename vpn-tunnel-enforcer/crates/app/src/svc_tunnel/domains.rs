@@ -68,6 +68,12 @@ impl DomainHistory {
 /// capture's requests take its mixed inbound (the app never uses the system proxy implicitly);
 /// without a session nowhere, so a lookup can never show the user's own address to a site.
 pub(crate) fn enrich_inputs(enabled: bool, status: &TunStatus) -> EnrichInputs {
+    if !status.running {
+        return EnrichInputs {
+            enabled,
+            route: None,
+        };
+    }
     let route = match (status.capture, status.session.as_ref()) {
         (Some(CaptureKind::Tun), Some(_)) => Some(Route::Direct),
         (Some(CaptureKind::Proxy), Some(s)) => s

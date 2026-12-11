@@ -215,6 +215,7 @@ pub fn build(backend: &Arc<Backend>) -> AppResult<Built> {
     let forensics = Arc::new(traffic::SessionForensics::new(
         status,
         domains.history.clone(),
+        b.rules.clone(),
         b.servers.clone(),
         snapshots,
         b.shutdown.clone(),

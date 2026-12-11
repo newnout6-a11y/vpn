@@ -68,6 +68,9 @@ pub trait Monitor: Send + Sync {
 pub trait Forensics: Send + Sync {
     /// A session began (`target`: proxy address or server name).
     fn start_session(&self, mode: SessionMode, target: &str);
+    /// Runtime ended unexpectedly. Fence the old sampler *before* admitting
+    /// another session; enqueue persistence separately, without blocking recovery.
+    fn interrupted(&self);
     /// Ends the session; `false` when a capture could not be confirmed stopped.
     async fn stop_session(&self, reason: &str) -> bool;
     /// `(down, up)` bytes of the current session. Read before anything stops.

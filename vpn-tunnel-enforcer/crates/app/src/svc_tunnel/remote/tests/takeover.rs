@@ -57,6 +57,7 @@ impl Monitor for Quiet {
 #[async_trait]
 impl Forensics for Quiet {
     fn start_session(&self, _: SessionMode, _: &str) {}
+    fn interrupted(&self) {}
     async fn stop_session(&self, _: &str) -> bool {
         true
     }

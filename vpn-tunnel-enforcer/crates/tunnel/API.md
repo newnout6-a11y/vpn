@@ -373,6 +373,7 @@ pub trait ProfileSource: Send + Sync { fn resolve(&self, id: Option<&str>) -> Op
 pub trait Monitor: Send + Sync { fn suppress_leak_tests(&self, span: Duration); fn start(&self, generation: Option<u64>);
     fn stop(&self); fn egress_ip(&self) -> Option<String>; }
 #[async_trait] pub trait Forensics: Send + Sync { fn start_session(&self, mode: SessionMode, target: &str);
+    fn interrupted(&self); // synchronous detach on unexpected stop; flush may be deferred
     async fn stop_session(&self, reason: &str) -> bool; fn session_bytes(&self) -> (u64, u64); }
 #[async_trait] pub trait ExternalProxies: Send + Sync { async fn stop_all(&self, reason: &str); }
 pub enum NoticeKind { VpnConnect, VpnDisconnect, ConnectionError, ProfileRotation }

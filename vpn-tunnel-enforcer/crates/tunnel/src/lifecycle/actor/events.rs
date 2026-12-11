@@ -370,10 +370,9 @@ impl Actor {
         let outcome = outcome::unexpected_end(&signals, live.facts(self.deps.monitor.egress_ip()));
         let headline = outcome.headline.clone();
         self.end_session(outcome, bytes, false).await;
-        let forensics = self.deps.forensics.clone();
-        tokio::spawn(async move {
-            forensics.stop_session("status:stopped").await;
-        });
+        // A detached stop could run after the subsequent start and end the
+        // new counters. Only the disk flush, never detaching, is asynchronous.
+        self.deps.forensics.interrupted();
         if notify {
             let kind = NoticeKind::VpnDisconnect;
             self.notify(Level::Warn, "stopped", kind, Some(headline));

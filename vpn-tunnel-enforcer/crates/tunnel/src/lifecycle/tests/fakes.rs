@@ -779,9 +779,12 @@ impl super::super::Forensics for Services {
     fn start_session(&self, _mode: crate::history::SessionMode, _target: &str) {
         self.counters.lock().forensics_starts += 1;
     }
-    async fn stop_session(&self, _reason: &str) -> bool {
+    fn interrupted(&self) {
         self.counters.lock().forensics_stops += 1;
         *self.bytes.lock() = (0, 0);
+    }
+    async fn stop_session(&self, _reason: &str) -> bool {
+        self.interrupted();
         !*self.capture_stop_fails.lock()
     }
     fn session_bytes(&self) -> (u64, u64) {

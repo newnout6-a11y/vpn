@@ -230,6 +230,13 @@ fn site_name_lookups_follow_the_session() {
     };
     let idle = enrich_inputs(true, &TunStatus::default());
     assert!(idle.enabled && idle.route.is_none());
+    for mut stale in [
+        running(CaptureKind::Tun, None),
+        running(CaptureKind::Proxy, Some(20808)),
+    ] {
+        stale.running = false;
+        assert!(enrich_inputs(true, &stale).route.is_none());
+    }
     let tun = enrich_inputs(true, &running(CaptureKind::Tun, None));
     assert_eq!(tun.route, Some(Route::Direct));
     let soft = enrich_inputs(false, &running(CaptureKind::Proxy, Some(20808)));
