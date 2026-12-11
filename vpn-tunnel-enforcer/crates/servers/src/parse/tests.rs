@@ -339,7 +339,10 @@ fn multi_peer_wireguard_dns_and_per_peer_settings_survive_share_and_bulk_import(
     let original = parse(&conf).profiles.remove(0);
     let shared = export_share(&original).expect("a lossless export");
     assert!(matches!(shared, Shared::Conf(_)));
-    assert_eq!(parse(&shared.text()).profiles, [original.clone()]);
+    assert_eq!(
+        parse(&shared.text()).profiles,
+        std::slice::from_ref(&original)
+    );
     let bulk = serde_json::json!([VLESS, shared.text()]).to_string();
     let report = parse(&bulk);
     assert!(report.skipped.is_empty());
