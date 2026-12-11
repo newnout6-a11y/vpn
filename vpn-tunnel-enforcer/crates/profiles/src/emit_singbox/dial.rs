@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::check::{command, sing_box};
+use super::check::command;
 use super::tests::{hy2, tls};
 use super::{EmitPolicy, emit_singbox};
 
@@ -163,7 +163,8 @@ fn assert_cannot_dial(mixed: u16, target: u16, why: &str) {
 #[test]
 #[ignore = "starts two sing-box processes on loopback"]
 fn hy2_dials_without_utls_and_fails_with_it() {
-    let Some(exe) = sing_box() else { return };
+    let exe = crate::test_engines::bundled("sing-box.exe")
+        .expect("requires the Windows sing-box test bundle");
     let (key, cert) = keypair(&exe);
     let (hy2_port, target) = (free_udp_port(), echo_server());
     let _server = run(
@@ -205,7 +206,8 @@ fn hy2_dials_without_utls_and_fails_with_it() {
 #[test]
 #[ignore = "starts two sing-box processes on loopback"]
 fn shadowtls_v3_dials_without_record_fragment_and_fails_with_it() {
-    let Some(exe) = sing_box() else { return };
+    let exe = crate::test_engines::bundled("sing-box.exe")
+        .expect("requires the Windows sing-box test bundle");
     let (key, cert) = keypair(&exe);
     let (st_port, ss_port, camouflage) = (free_tcp_port(), free_tcp_port(), free_tcp_port());
     let target = echo_server();

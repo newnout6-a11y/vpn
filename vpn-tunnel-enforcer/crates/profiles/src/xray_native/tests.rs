@@ -685,13 +685,7 @@ fn xray_check(config: &Value) -> Option<Result<(), String>> {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    let exe = std::path::Path::new(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../resources/xray.exe"
-    ));
-    if !exe.exists() {
-        return None;
-    }
+    let exe = crate::test_engines::checker("VPNTE_TEST_XRAY", "xray.exe")?;
     let mut cmd = Command::new(exe);
     cmd.args(["run", "-test", "-config", "stdin:"])
         .stdin(Stdio::piped())
@@ -785,6 +779,10 @@ fn runtime_config(c: &CompiledGraph) -> Value {
 /// AT-04-002 (real binary): the full synthetic VLESS/Hysteria/bridge graph, its re-import and
 /// the exported document itself pass the bundled Xray's config check.
 #[test]
+#[cfg_attr(
+    not(windows),
+    ignore = "requires VPNTE_TEST_XRAY for offline configuration checks"
+)]
 fn bundled_xray_accepts_compiled_and_exported_graphs() {
     let graph = import(&document()).unwrap();
     let exported = export_document(&graph, "Norway").unwrap();
@@ -795,7 +793,8 @@ fn bundled_xray_accepts_compiled_and_exported_graphs() {
         ("exported", exported),
     ] {
         match xray_check(&config) {
-            None => return,
+            None if cfg!(windows) => return,
+            None => panic!("set VPNTE_TEST_XRAY for this test"),
             Some(result) => assert_eq!(result, Ok(()), "{what}: {config}"),
         }
     }

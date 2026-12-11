@@ -2,6 +2,8 @@
 
 mod common;
 #[cfg(test)]
+mod test_engines;
+#[cfg(test)]
 mod test_locales;
 
 /// This crate's locale fragments as `(ru_json, en_json)` layers, one per work package in file-name

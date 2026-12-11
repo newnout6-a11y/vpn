@@ -16,13 +16,21 @@ use crate::model::{
     Transport,
 };
 
-/// The bundled engine; `None` (tests skip quietly) when it is not on this machine.
+/// Optional for tests that also exercise the emitter. Only the config checker
+/// uses this override; live dial tests require the Windows bundle.
 pub(crate) fn sing_box() -> Option<PathBuf> {
-    let exe = PathBuf::from(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../resources/sing-box.exe"
-    ));
-    exe.is_file().then_some(exe)
+    crate::test_engines::checker("VPNTE_TEST_SING_BOX", "sing-box.exe")
+}
+
+fn required_checker() -> Option<PathBuf> {
+    let exe = sing_box();
+    // Keep Windows source-only checkouts working without a staged bundle.
+    // Explicitly selecting a native test on Linux must never silently pass.
+    assert!(
+        cfg!(windows) || exe.is_some(),
+        "set VPNTE_TEST_SING_BOX for this test"
+    );
+    exe
 }
 
 /// `exe args…` without a console window.
@@ -53,7 +61,7 @@ pub(crate) fn check(exe: &Path, fragment: &SingBoxFragment) -> Result<(), String
     outbounds.push(json!({ "type": "direct", "tag": "direct-out" }));
     let mut config = json!({
         "log": { "level": "error" },
-        "dns": { "servers": [{ "type": "udp", "tag": "dns-bootstrap", "server": "1.1.1.1" }] },
+        "dns": { "servers": [{ "type": "udp", "tag": "dns-bootstrap", "server": "127.0.0.1" }] },
         "outbounds": outbounds,
         "route": { "final": tag },
     });
@@ -621,10 +629,18 @@ fn valid_wireguard_keys(p: &mut Profile) {
 /// AT-04-002: every emitted shape passes the bundled sing-box 1.14 `check`; no hysteria2 /
 /// tuic / QUIC-transport outbound carries uTLS (`check` cannot see that dial failure).
 #[test]
+#[cfg_attr(
+    not(windows),
+    ignore = "requires VPNTE_TEST_SING_BOX for offline configuration checks"
+)]
 fn every_shape_passes_sing_box_check() {
-    let Some(exe) = sing_box() else { return };
+    let Some(exe) = required_checker() else {
+        return;
+    };
     let mut failures = Vec::new();
-    for (name, mut p, policy) in cases() {
+    let shapes = cases();
+    let count = shapes.len();
+    for (name, mut p, policy) in shapes {
         valid_wireguard_keys(&mut p);
         let fragment =
             emit_singbox(&p, "proxy-out", &policy).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -641,12 +657,19 @@ fn every_shape_passes_sing_box_check() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    eprintln!("sing-box check accepted {count} emitted profile shapes");
 }
 
 /// The harness itself catches what it must: an unknown key (P-06) and uTLS on naive (P-02).
 #[test]
+#[cfg_attr(
+    not(windows),
+    ignore = "requires VPNTE_TEST_SING_BOX for offline configuration checks"
+)]
 fn check_rejects_what_the_emitter_must_never_write() {
-    let Some(exe) = sing_box() else { return };
+    let Some(exe) = required_checker() else {
+        return;
+    };
     let base = json!({ "type": "trojan", "tag": "proxy-out", "server": "t.example.com", "server_port": 443, "password": "p" });
     let mut udp = base.clone();
     udp["udp"] = json!(true);
