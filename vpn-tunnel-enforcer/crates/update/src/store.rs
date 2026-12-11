@@ -13,7 +13,9 @@ mod install;
 mod state;
 mod switch;
 
+use std::io;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use minisign_verify::PublicKey;
 
@@ -68,6 +70,12 @@ pub struct EngineStore {
     keys: &'static [PublicKey],
     /// A downloaded version equal to the bundled one counts too ([`EngineStore::not_below_bundled`]).
     equal_ok: bool,
+    /// Clone-shared guard for short read/modify/write transactions. Never held
+    /// over extraction, engine startup, an async suspension or a network call.
+    mutation: Arc<Mutex<()>>,
+    /// While extraction or a version/config check is in progress, that directory
+    /// is deliberately not in the index yet. Never prune it as an orphan.
+    installing: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl EngineStore {
@@ -83,6 +91,8 @@ impl EngineStore {
             resources,
             keys,
             equal_ok: false,
+            mutation: Arc::default(),
+            installing: Arc::default(),
         }
     }
 
@@ -99,6 +109,12 @@ impl EngineStore {
     /// `version` of `id` is past the bundled engine (or equal to it, see `not_below_bundled`).
     fn above_bundled(&self, id: &str, version: Version) -> bool {
         bundled_version(id).is_none_or(|b| version > b || (self.equal_ok && version == b))
+    }
+
+    fn writing(&self) -> MutexGuard<'_, ()> {
+        self.mutation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The folder of version `version` of engine `id`.
@@ -158,17 +174,47 @@ impl EngineStore {
 
     /// The exe of a downloaded `version` when it may run (see [`EngineStore::resolve`]).
     fn usable(&self, id: &str, version: Version) -> Option<PathBuf> {
-        let dir = self.version_dir(id, version);
-        let exe = dir.join(exe_name(id)?);
-        if !exe.is_file() || !engine_allowed(id, version) || !self.above_bundled(id, version) {
-            return None;
+        self.checked_usable(id, version).ok().flatten()
+    }
+
+    /// A read-only start can always use the bundled fallback. Cleanup additionally
+    /// needs proof: a temporary IO failure does not invalidate a signed installation.
+    fn checked_usable(&self, id: &str, version: Version) -> io::Result<Option<PathBuf>> {
+        let Some(name) = exe_name(id) else {
+            return Ok(None);
+        };
+        if !engine_allowed(id, version) || !self.above_bundled(id, version) {
+            return Ok(None);
         }
-        let bytes = std::fs::read(dir.join(FEED_FILE)).ok()?;
-        let sig = std::fs::read_to_string(dir.join(SIG_FILE)).ok()?;
-        let feed = verify(&bytes, &sig, self.keys).ok()?;
-        let entry = feed.engine(id)?;
-        let app_ok = entry.app.contains(policy::app_version());
-        (entry.version == version && app_ok).then_some(exe)
+        let dir = self.version_dir(id, version);
+        let exe = dir.join(name);
+        let read = || -> io::Result<_> {
+            Ok((
+                exe.metadata()?.is_file(),
+                std::fs::read(dir.join(FEED_FILE))?,
+                std::fs::read(dir.join(SIG_FILE))?,
+            ))
+        };
+        let (is_file, bytes, sig) = match read() {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        if !is_file {
+            return Ok(None);
+        }
+        if self.keys.is_empty() {
+            return Err(io::Error::other("no verification key available"));
+        }
+        let Some(feed) = std::str::from_utf8(&sig)
+            .ok()
+            .and_then(|sig| verify(&bytes, sig, self.keys).ok())
+        else {
+            return Ok(None);
+        };
+        Ok(feed
+            .engine(id)
+            .filter(|entry| entry.version == version && entry.app.contains(policy::app_version()))
+            .map(|_| exe))
     }
 }
 

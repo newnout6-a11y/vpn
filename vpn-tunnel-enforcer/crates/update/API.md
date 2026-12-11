@@ -114,6 +114,14 @@ the app still offers them). The bundled files are never touched. `resolve` uses 
 files exist, its stored feed verifies and lists it, it fits the compiled range and the entry's app
 range, and it is newer than the bundled one.
 
+A read-only selection may use the bundled fallback on an IO failure. An unreadable index is
+**not** an empty index for any mutation. Cleanup waits for a readable index, defers on sharing
+violations and only removes canonical version directories of known engines. Same-version
+retries validate and hold the existing signed files instead of erasing an active or previous
+installation. If the selected pair changed during those checks, the newer manual switch wins.
+The guards serialize clones of the same store, not independent processes: callers still need the
+single-writer data-root lock. The helper does not opt a failed version back in.
+
 ## Wiring
 - App: `svc_core::build` resolves `Backend::engines` through `EngineStore::resolve` (after `tidy`);
   `svc_update` runs the checker, the offers, the downloads, installs and the app's own update.

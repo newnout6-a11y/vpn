@@ -117,10 +117,23 @@ impl StoreState {
 
 /// Reads `<root>\state.json`; missing or unreadable reads as "everything bundled".
 pub(super) fn read(root: &Path) -> StoreState {
-    std::fs::read(root.join(STATE_FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    read_checked(root).unwrap_or_default()
+}
+
+/// Mutating cleanup must not treat an unavailable/corrupt record as a confirmed empty store.
+pub(super) fn read_checked(root: &Path) -> std::io::Result<StoreState> {
+    let bytes = std::fs::read(root.join(STATE_FILE))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+}
+
+/// Only a missing index may be initialized. A sharing violation or damaged JSON
+/// must not discard the other engine's records or the user's rollback copy.
+pub(super) fn for_update(root: &Path) -> std::io::Result<StoreState> {
+    match read_checked(root) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(StoreState::default()),
+        result => result,
+    }
 }
 
 /// Writes `<root>\state.json` atomically.

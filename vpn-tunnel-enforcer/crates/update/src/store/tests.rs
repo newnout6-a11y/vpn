@@ -359,3 +359,203 @@ async fn the_service_store_takes_the_bundled_version_from_the_feed() {
     );
     assert!(matches!(resolved.origin, Origin::Downloaded { version, .. } if version == bundled()));
 }
+
+/// A missing or temporarily corrupt index is not proof that every version folder is unused.
+#[test]
+fn cleanup_does_not_erase_versions_when_the_store_index_cannot_be_read() {
+    let dir = TempDir::new("unreadable-index");
+    let root = dir.path().join("engines");
+    let store = EngineStore::new(root.clone(), dir.path().join("bundled"));
+    let folder = store.version_dir("sing-box", next());
+    std::fs::create_dir_all(&folder).unwrap();
+    let marker = folder.join("fixture.txt");
+    std::fs::write(&marker, b"fixture").unwrap();
+    store.tidy("sing-box");
+    assert!(marker.is_file(), "initially missing index");
+    std::fs::write(root.join(state::STATE_FILE), b"{").unwrap();
+    store.tidy("sing-box");
+    assert!(marker.is_file(), "corrupt index");
+    // A successfully decoded, explicitly empty index can still reclaim an orphan.
+    state::write(&root, &StoreState::default()).unwrap();
+    store.tidy("sing-box");
+    assert!(!folder.exists());
+}
+
+/// AT-11-010: read-only resolution may fall back but a failed read is not permission
+/// to replace the index or erase another engine's rollback state.
+#[tokio::test]
+async fn a_corrupt_index_blocks_writes_but_not_the_bundled_fallback() {
+    let s = setup(next());
+    let index = s.store.root.join(state::STATE_FILE);
+    let dir = s.store.version_dir("sing-box", next());
+    std::fs::create_dir_all(&dir).unwrap();
+    let marker = dir.join("fixture.txt");
+    std::fs::write(&marker, b"saved").unwrap();
+    std::fs::write(&index, b"{").unwrap();
+    assert_eq!(s.store.resolve("sing-box").origin, Origin::Bundled);
+    assert!(s.store.record_start("sing-box", false).is_err());
+    assert!(s.store.revert_previous("sing-box").is_err());
+    assert!(s.store.revert_bundled("xray").is_err());
+    assert!(matches!(
+        s.install(&Fake {
+            version: next(),
+            refuse: None
+        })
+        .await,
+        Err(InstallError::Io(_))
+    ));
+    assert_eq!(std::fs::read(index).unwrap(), b"{");
+    assert_eq!(std::fs::read(marker).unwrap(), b"saved");
+}
+
+/// A sharing violation during early startup is not a missing or invalid signed feed.
+#[tokio::test]
+async fn a_held_feed_or_index_is_retried_without_destroying_the_installation() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let s = setup(next());
+    s.install(&Fake {
+        version: next(),
+        refuse: None,
+    })
+    .await
+    .unwrap();
+    let before = s.store.state();
+    let dir = s.store.version_dir("sing-box", next());
+    for path in [
+        s.store.root.join(state::STATE_FILE),
+        dir.join(FEED_FILE),
+        dir.join(SIG_FILE),
+    ] {
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert_eq!(s.store.resolve("sing-box").origin, Origin::Bundled);
+        s.store.tidy("sing-box");
+        drop(held);
+        assert_eq!(s.store.state(), before);
+        assert!(matches!(
+            s.store.resolve("sing-box").origin,
+            Origin::Downloaded { .. }
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_refused_retry_keeps_the_active_and_previous_copies() {
+    let s = setup(next());
+    let archive = std::fs::read(&s.archive).unwrap();
+    let accept = Fake {
+        version: next(),
+        refuse: None,
+    };
+    let refuse = Fake {
+        version: next(),
+        refuse: Some("config not accepted"),
+    };
+    s.install(&accept).await.unwrap();
+    let dir = s.store.version_dir("sing-box", next());
+    let files = [
+        "sing-box.exe",
+        "libcronet.dll",
+        "wintun.dll",
+        FEED_FILE,
+        SIG_FILE,
+    ];
+    let snapshot = || files.map(|name| std::fs::read(dir.join(name)).unwrap());
+    let stored = snapshot();
+    for previous in [false, true] {
+        if previous {
+            s.store.revert_bundled("sing-box").unwrap();
+        }
+        let before = s.store.state();
+        std::fs::write(&s.archive, &archive).unwrap();
+        assert!(matches!(
+            s.install(&refuse).await,
+            Err(InstallError::ConfigRefused(_))
+        ));
+        assert_eq!(s.store.state(), before);
+        assert_eq!(snapshot(), stored);
+    }
+    std::fs::write(&s.archive, &archive).unwrap();
+    s.install(&accept).await.unwrap();
+    assert!(matches!(
+        s.store.resolve("sing-box").origin,
+        Origin::Downloaded { .. }
+    ));
+    assert_eq!(snapshot(), stored);
+}
+
+#[test]
+fn the_trial_counter_never_wraps_around() {
+    let s = setup(next());
+    let mut state = StoreState::default();
+    let record = state.engine_mut("sing-box");
+    record.active = Choice::Downloaded(next());
+    record.trial = Some(u8::MAX);
+    state::write(&s.store.root, &state).unwrap();
+    assert_eq!(
+        s.store.record_start("sing-box", false).unwrap().unwrap().to,
+        Choice::Bundled
+    );
+}
+
+#[test]
+fn pruning_only_reclaims_version_directories_of_known_engines() {
+    let s = setup(next());
+    state::write(&s.store.root, &StoreState::default()).unwrap();
+    for (id, name) in [
+        ("sing-box", "notes"),
+        ("sing-box", "+1.2.3"),
+        ("other", "1.2.3"),
+    ] {
+        let dir = s.store.root.join(id).join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        s.store.prune(id);
+        assert!(dir.is_dir());
+    }
+}
+
+/// A user switch can happen while the in-flight install is checking a config. It
+/// wins over completion. Startup maintenance must not remove the checked folder.
+#[tokio::test]
+async fn a_late_check_does_not_override_a_manual_revert() {
+    struct Switch<'a>(&'a EngineStore);
+    impl EngineCheck for Switch<'_> {
+        async fn version(&self, id: &str, exe: &Path) -> std::io::Result<Version> {
+            self.0.prune(id);
+            self.0.tidy(id);
+            assert!(exe.is_file());
+            Ok(next())
+        }
+        async fn check_configs(&self, id: &str, _: &Path) -> Result<(), String> {
+            self.0.revert_bundled(id).unwrap();
+            Ok(())
+        }
+    }
+    let s = setup(next());
+    let archive = std::fs::read(&s.archive).unwrap();
+    s.install(&Fake {
+        version: next(),
+        refuse: None,
+    })
+    .await
+    .unwrap();
+    std::fs::write(&s.archive, archive).unwrap();
+    let held = crate::download::Verified {
+        path: s.archive.clone(),
+        file: open_held(&s.archive).unwrap(),
+    };
+    let result = s
+        .store
+        .install(&s.entry, &s.feed, &s.sig, held, &Switch(&s.store.clone()))
+        .await;
+    assert!(matches!(result, Err(InstallError::Io(_))));
+    assert_eq!(s.store.resolve("sing-box").origin, Origin::Bundled);
+    assert!(s.store.revert_previous("sing-box").unwrap());
+    assert!(matches!(
+        s.store.resolve("sing-box").origin,
+        Origin::Downloaded { .. }
+    ));
+}

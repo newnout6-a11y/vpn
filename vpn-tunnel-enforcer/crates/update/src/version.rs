@@ -25,7 +25,10 @@ impl FromStr for Version {
         let mut next = || -> Result<u16, BadVersion> {
             let part = parts.next().ok_or(BadVersion)?;
             // "01" would compare equal to "1" but read as a different version in a file name.
-            if part.is_empty() || (part.len() > 1 && part.starts_with('0')) {
+            if part.is_empty()
+                || !part.bytes().all(|c| c.is_ascii_digit())
+                || (part.len() > 1 && part.starts_with('0'))
+            {
                 return Err(BadVersion);
             }
             part.parse().map_err(|_| BadVersion)

@@ -17,7 +17,9 @@ use windows::core::GUID;
 /// The local root for the data root `data_root` (see the module docs).
 pub fn local_root(data_root: &Path) -> AppResult<PathBuf> {
     let roaming = known_folder(&FOLDERID_RoamingAppData)?;
-    if data_root.starts_with(&roaming) {
+    // A portable/test profile may itself live under Roaming. Only the canonical
+    // profile owns the shared LOCALAPPDATA engine and installer cache.
+    if data_root == roaming.join(APP_DIR_NAME) {
         Ok(known_folder(&FOLDERID_LocalAppData)?.join(APP_DIR_NAME))
     } else {
         Ok(data_root.join("local"))
@@ -60,5 +62,10 @@ mod tests {
         let local = local_root(&roaming).unwrap();
         assert!(local.ends_with(APP_DIR_NAME) && !local.starts_with(&roaming));
         assert_eq!(engines_dir(&local), local.join("engines"));
+        let nested = roaming.join("isolated-test");
+        let sibling = roaming.with_file_name("vpnte-test-profile");
+        for root in [&nested, &sibling] {
+            assert_eq!(local_root(root).unwrap(), root.join("local"));
+        }
     }
 }

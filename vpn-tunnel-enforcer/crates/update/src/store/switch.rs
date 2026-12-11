@@ -6,13 +6,14 @@ use super::{EngineStore, RolledBack};
 impl EngineStore {
     /// «Вернуть предыдущую»: active and previous swap. `Ok(false)` = nothing to go back to.
     pub fn revert_previous(&self, id: &str) -> std::io::Result<bool> {
-        let mut state = self.state();
+        let _guard = self.writing();
+        let mut state = state::for_update(&self.root)?;
         let record = state.engine_mut(id);
         let Some(previous) = record.previous else {
             return Ok(false);
         };
         if let Choice::Downloaded(v) = previous
-            && self.usable(id, v).is_none()
+            && self.checked_usable(id, v)?.is_none()
         {
             return Ok(false);
         }
@@ -27,7 +28,8 @@ impl EngineStore {
 
     /// «Вернуть встроенную»: the bundled engine runs again; the downloaded one stays as previous.
     pub fn revert_bundled(&self, id: &str) -> std::io::Result<()> {
-        let mut state = self.state();
+        let _guard = self.writing();
+        let mut state = state::for_update(&self.root)?;
         let record = state.engine_mut(id);
         if record.active != Choice::Bundled {
             record.previous = Some(record.active);
@@ -42,7 +44,8 @@ impl EngineStore {
     /// A start with engine `id` ended: `ok` = it ran, `false` = it failed to start or refused
     /// the config. The third failure in a row of a fresh install switches back by itself.
     pub fn record_start(&self, id: &str, ok: bool) -> std::io::Result<Option<RolledBack>> {
-        let mut state = self.state();
+        let _guard = self.writing();
+        let mut state = state::for_update(&self.root)?;
         let Some(record) = state.engines.get_mut(id) else {
             return Ok(None);
         };
@@ -52,7 +55,7 @@ impl EngineStore {
         let rolled = if ok {
             record.trial = None;
             None
-        } else if failures + 1 >= TRIAL_FAILURES {
+        } else if failures.saturating_add(1) >= TRIAL_FAILURES {
             let to = record.previous.take().unwrap_or(Choice::Bundled);
             record.active = to;
             record.previous = Some(Choice::Downloaded(from));
@@ -78,13 +81,28 @@ impl EngineStore {
     /// update, outside the compiled range, a feed that no longer verifies) are dropped from the
     /// record and from disk; the bundled engine takes their place.
     pub fn tidy(&self, id: &str) {
-        let mut state = self.state();
+        let Ok(_installation) = self.installing.try_lock() else {
+            return;
+        };
+        let _guard = self.writing();
+        let Some(mut state) = self.cleanup_state(id) else {
+            return;
+        };
         if let Some(record) = state.engines.get_mut(id) {
             let usable = |c: Option<Choice>| match c {
-                Some(Choice::Downloaded(v)) => self.usable(id, v).map(|_| Choice::Downloaded(v)),
-                other => other,
+                Some(Choice::Downloaded(v)) => self
+                    .checked_usable(id, v)
+                    .map(|exe| exe.map(|_| Choice::Downloaded(v))),
+                other => Ok(other),
             };
-            let (active, previous) = (usable(Some(record.active)), usable(record.previous));
+            let (Ok(active), Ok(previous)) = (usable(Some(record.active)), usable(record.previous))
+            else {
+                tracing::warn!(
+                    engine = id,
+                    "engine cleanup deferred: files temporarily unreadable"
+                );
+                return;
+            };
             if active != Some(record.active) || previous != record.previous {
                 tracing::info!(
                     engine = id,
@@ -97,16 +115,41 @@ impl EngineStore {
                 }
                 if let Err(err) = state::write(&self.root, &state) {
                     tracing::warn!(%err, "engine state not written");
+                    return;
                 }
             }
         }
-        self.prune(id);
+        self.prune_except(id, &state);
     }
 
-    /// Removes downloaded versions of `id` that are neither active nor previous (and any other
-    /// leftover folder). A folder still in use (an engine running from it) stays for next time.
+    fn cleanup_state(&self, id: &str) -> Option<state::StoreState> {
+        super::exe_name(id)?;
+        match state::read_checked(&self.root) {
+            Ok(state) => Some(state),
+            Err(err) => {
+                // A read-only engine choice may fall back to bundled. It is not evidence
+                // that every downloaded version, including the user's rollback copy, is garbage.
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(engine = id, %err, "engine cleanup deferred: state unreadable");
+                }
+                None
+            }
+        }
+    }
+
+    /// Removes only version directories of known engines, and only after reading an
+    /// authoritative index. Files still in use stay for next time.
     pub fn prune(&self, id: &str) {
-        let state = self.state();
+        let Ok(_installation) = self.installing.try_lock() else {
+            return;
+        };
+        let _guard = self.writing();
+        if let Some(state) = self.cleanup_state(id) {
+            self.prune_except(id, &state);
+        }
+    }
+
+    pub(super) fn prune_except(&self, id: &str, state: &state::StoreState) {
         let keep: Vec<String> = state
             .engine(id)
             .map(|r| [Some(r.active), r.previous])
@@ -123,7 +166,10 @@ impl EngineStore {
         };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if entry.path().is_dir()
+            if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && name
+                    .parse::<crate::version::Version>()
+                    .is_ok_and(|v| v.to_string() == name)
                 && !keep.contains(&name)
                 && let Err(err) = std::fs::remove_dir_all(entry.path())
             {

@@ -15,6 +15,9 @@ fn versions_parse_and_order_numerically() {
         "1.14.4-rc.1",
         "v1.14.4",
         "01.2.3",
+        "+1.2.3",
+        "1.+2.3",
+        "1.2.+3",
     ] {
         assert_eq!(bad.parse::<Version>(), Err(BadVersion), "{bad}");
     }

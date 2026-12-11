@@ -1,8 +1,8 @@
 //! Installing a version (research §4.7 steps 1-4): the verified archive -> only the members the
 //! signed feed lists, each checked -> the version's folder -> the engine reports the feed's version
 //! inside this build's range -> every config the app would build now passes the engine's own
-//! check -> `state.json` switched (atomic write). Any refusal leaves nothing behind.
-use std::fs::OpenOptions;
+//! check -> `state.json` switched (atomic write). A retry must never delete a referenced copy.
+use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::state::{self, Choice};
 use super::{EngineStore, exe_name};
-use crate::download::{Verified, parse_sha};
+use crate::download::{Verified, open_held, parse_sha, sha256_of};
 use crate::feed::{EngineEntry, FEED_FILE, MemberEntry, SIG_FILE, verify};
 use crate::policy::{self, engine_allowed};
 use crate::version::Version;
@@ -58,8 +58,8 @@ pub struct Installed {
 
 impl EngineStore {
     /// Installs `entry` from `archive` (downloaded and verified against the feed); `feed` and
-    /// `sig` are the signed feed that lists it, stored with the version. The archive file is
-    /// removed afterwards either way.
+    /// `sig` are the signed feed that lists it, stored with the version. A verified cache
+    /// file is discarded after extraction or reuse, not on failed preflight.
     pub async fn install(
         &self,
         entry: &EngineEntry,
@@ -78,33 +78,79 @@ impl EngineStore {
             Ok(signed) if signed.engine(id) == Some(entry) => {}
             _ => return Err(InstallError::Feed),
         }
-        // Unpacked straight into the version's own folder: an elevated check of the new engine
-        // (the pin check) accepts only a folder named after the version, next to its feed. The
-        // folder is not used before `state.json` points at it, and a refusal removes it.
+        let _installation = self.installing.lock().await;
         let target = self.version_dir(id, version);
-        if target.exists() {
-            std::fs::remove_dir_all(&target)?;
+        let selection =
+            |state: &state::StoreState| state.engine(id).map(|r| (r.active, r.previous));
+        let before = match state::read_checked(&self.root) {
+            Ok(state) => Some(state),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.into()),
+        };
+        let original = before.as_ref().and_then(selection);
+        let choice = Choice::Downloaded(version);
+        let in_use =
+            original.is_some_and(|(active, previous)| active == choice || previous == Some(choice));
+        let exists = target.try_exists()?;
+        let reuse = exists && (in_use || before.is_none());
+        if reuse {
+            // A second offer of this version must not unpack over a running engine
+            // or its rollback copy. Reuse only the very same signed bytes; elevated
+            // starts still apply the normal release pins. Check configs again.
+            let Verified { path, file } = archive;
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            if self.checked_usable(id, version)?.is_none() {
+                return Err(InstallError::Feed);
+            }
+            let (entry_copy, dir, resources) =
+                (entry.clone(), target.clone(), self.resources.clone());
+            let _held =
+                tokio::task::spawn_blocking(move || hold_existing(&entry_copy, &dir, &resources))
+                    .await
+                    .map_err(io::Error::other)??;
+            check_engine(entry, &target, check).await?;
+        } else {
+            // A fresh directory in the final location is required by the pin check.
+            // Only a valid index can authorize replacing an orphan from a past run.
+            if exists {
+                std::fs::remove_dir_all(&target)?;
+            }
+            std::fs::create_dir_all(self.root.join(id))?;
+            std::fs::create_dir(&target)?;
+            if let Err(err) = self
+                .stage(entry, (feed, sig), archive, &target, check)
+                .await
+            {
+                let _ = std::fs::remove_dir_all(&target);
+                return Err(err);
+            }
         }
-        let result = self
-            .stage(entry, (feed, sig), archive, &target, check)
-            .await;
-        if result.is_err() {
-            let _ = std::fs::remove_dir_all(&target);
+        let _guard = self.writing();
+        let mut state = if before.is_some() {
+            state::read_checked(&self.root)?
+        } else {
+            state::for_update(&self.root)?
+        };
+        if selection(&state) != original {
+            return Err(io::Error::other("engine switched during validation").into());
         }
-        result?;
-        let mut state = self.state();
         let record = state.engine_mut(id);
         let previous = record.active;
-        if previous != Choice::Downloaded(version) {
+        if previous != choice {
             record.previous = Some(previous);
+            record.active = choice;
         }
-        record.active = Choice::Downloaded(version);
-        record.trial = Some(0);
-        record
-            .installed
-            .insert(version.to_string(), vpnte_base::types::now_ms());
+        if !reuse || previous != choice {
+            record.trial = Some(0);
+        }
+        if !reuse || !record.installed.contains_key(&version.to_string()) {
+            record
+                .installed
+                .insert(version.to_string(), vpnte_base::types::now_ms());
+        }
         state::write(&self.root, &state)?;
-        self.prune(id);
+        self.prune_except(id, &state);
         tracing::info!(engine = id, %version, %previous, "engine installed");
         Ok(Installed {
             id: id.to_owned(),
@@ -122,10 +168,6 @@ impl EngineStore {
         dir: &Path,
         check: &impl EngineCheck,
     ) -> Result<(), InstallError> {
-        if dir.exists() {
-            std::fs::remove_dir_all(dir)?;
-        }
-        std::fs::create_dir_all(dir)?;
         let (members, into) = (entry.files.clone(), dir.to_owned());
         let Verified { path, mut file } = archive;
         let extracted = tokio::task::spawn_blocking(move || {
@@ -147,19 +189,70 @@ impl EngineStore {
         }
         std::fs::write(dir.join(FEED_FILE), feed)?;
         std::fs::write(dir.join(SIG_FILE), sig)?;
-        let exe = dir.join(exe_name(&entry.id).unwrap_or_default());
-        let got = check.version(&entry.id, &exe).await?;
-        if got != entry.version {
-            return Err(InstallError::VersionMismatch {
-                got: got.to_string(),
-                want: entry.version,
-            });
-        }
-        check
-            .check_configs(&entry.id, &exe)
-            .await
-            .map_err(InstallError::ConfigRefused)
+        check_engine(entry, dir, check).await
     }
+}
+
+async fn check_engine(
+    entry: &EngineEntry,
+    dir: &Path,
+    check: &impl EngineCheck,
+) -> Result<(), InstallError> {
+    let exe = dir.join(exe_name(&entry.id).unwrap_or_default());
+    let got = check.version(&entry.id, &exe).await?;
+    if got != entry.version {
+        return Err(InstallError::VersionMismatch {
+            got: got.to_string(),
+            want: entry.version,
+        });
+    }
+    check
+        .check_configs(&entry.id, &exe)
+        .await
+        .map_err(InstallError::ConfigRefused)
+}
+
+/// Re-hash existing files against the current signed entry without allowing a
+/// writer to replace them between the check and the probe. Do not repair in place.
+fn hold_existing(
+    entry: &EngineEntry,
+    dir: &Path,
+    resources: &Path,
+) -> Result<Vec<File>, InstallError> {
+    let mut held = Vec::new();
+    let exe = exe_name(&entry.id).ok_or(InstallError::Feed)?;
+    if !entry.files.iter().any(|m| m.name == exe)
+        || (entry.id == policy::SINGBOX && !entry.files.iter().any(|m| m.name == "libcronet.dll"))
+    {
+        return Err(InstallError::Feed);
+    }
+    for member in &entry.files {
+        let pin = member_pin(member)?;
+        let mut file = open_held(&dir.join(&member.name))?;
+        if file.metadata()?.len() > MEMBER_CAP || sha256_of(&mut file)? != pin {
+            return Err(InstallError::Member(member.name.clone()));
+        }
+        held.push(file);
+    }
+    if entry.id == policy::SINGBOX {
+        let mut dll = open_held(&dir.join("wintun.dll"))?;
+        let mut bundled = open_held(&resources.join("wintun.dll"))?;
+        if dll.metadata()?.len() > MEMBER_CAP || sha256_of(&mut dll)? != sha256_of(&mut bundled)? {
+            return Err(InstallError::Member("wintun.dll".into()));
+        }
+        held.push(dll);
+    }
+    Ok(held)
+}
+
+fn member_pin(member: &MemberEntry) -> Result<[u8; 32], InstallError> {
+    if member.name.is_empty()
+        || member.name.contains(['/', '\\', ':'])
+        || member.name.starts_with('.')
+    {
+        return Err(InstallError::Member(member.name.clone()));
+    }
+    parse_sha(&member.sha256).ok_or_else(|| InstallError::Member(member.name.clone()))
 }
 
 /// Writes exactly the listed members of `archive` into `dir`, each checked against its SHA-256.
@@ -172,13 +265,7 @@ pub(super) fn extract(
     let bad = |m: &MemberEntry| InstallError::Member(m.name.clone());
     let mut zip = zip::ZipArchive::new(archive).map_err(|e| io::Error::other(e.to_string()))?;
     for member in members {
-        let pin = parse_sha(&member.sha256).ok_or_else(|| bad(member))?;
-        if member.name.is_empty()
-            || member.name.contains(['/', '\\', ':'])
-            || member.name.starts_with('.')
-        {
-            return Err(bad(member));
-        }
+        let pin = member_pin(member)?;
         let mut from = zip.by_name(&member.path).map_err(|_| bad(member))?;
         let mut out = OpenOptions::new()
             .write(true)
