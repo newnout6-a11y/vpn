@@ -44,6 +44,9 @@ function Invoke-LabCase([string] $Binary, [string] $Name, [string] $Directory,
             throw "Open output handle after $Name"
         }
         Assert-OnePass $Name $stdout.Result $stderr.Result $proc.ExitCode
+        foreach ($line in ($stdout.Result -split "\r?\n")) {
+            if ($line -cmatch '^LAB_STEP [a-z0-9_]{1,60}$') { Write-Host $line }
+        }
         Write-Host "PASS $Name ms=$($watch.ElapsedMilliseconds)"
     } finally { $proc.Dispose() }
 }

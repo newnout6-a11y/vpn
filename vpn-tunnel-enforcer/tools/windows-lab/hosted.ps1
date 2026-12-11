@@ -101,32 +101,7 @@ if ($drive.DriveFormat -ne 'NTFS' -or $drive.AvailableFreeSpace -lt 8GB -or
     throw 'Fresh NTFS build directory required'
 }
 
-function Assert-Pristine {
-    if (Get-CimInstance Win32_Service -Filter "Name='VpnTunnelEnforcerService'") {
-        throw 'Unexpected VPNTE service'
-    }
-    foreach ($root in @($env:APPDATA,$env:LOCALAPPDATA,$env:ProgramFiles,$env:ProgramData)) {
-        foreach ($leaf in @('VPN Tunnel Enforcer','VPN Tunnel Enforcer Service','vpn-tunnel-enforcer','Programs\VPN Tunnel Enforcer')) {
-            if (Test-Path -LiteralPath (Join-Path $root $leaf)) { throw 'Unexpected VPNTE state' }
-        }
-    }
-}
-
-function Get-NetworkFingerprint {
-    $records = @(
-        Get-NetRoute -PolicyStore ActiveStore | ForEach-Object {
-            "R/$($_.InterfaceIndex)/$($_.DestinationPrefix)/$($_.NextHop)/$($_.RouteMetric)"
-        }
-        Get-DnsClientServerAddress | ForEach-Object {
-            "D/$($_.InterfaceIndex)/$($_.AddressFamily)/$($_.ServerAddresses -join ',')"
-        }
-        Get-NetFirewallProfile | ForEach-Object {
-            "F/$($_.Name)/$($_.Enabled)/$($_.DefaultInboundAction)/$($_.DefaultOutboundAction)"
-        }
-    ) | Sort-Object
-    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($records -join "`n"))))
-}
-
+. "$PSScriptRoot/snapshot.ps1"
 Assert-Pristine
 Write-Host "Windows build=$($os.BuildNumber); temp=NTFS; compiler=$(rustc -V); exact cases=$($seen.Count)"
 $artifacts = Build-LabTests @($cases.Keys)
