@@ -873,7 +873,9 @@ no fragment key is unused).
   and its kill fallback against a stand-in that ignores CTRL_BREAK (ping); that sing-box with a
   real TUN closes its adapter on CTRL_BREAK is read from the 1.14.4 / sing-tun source and proven
   only by the elevated `tunnel/tests/e2e_tun.rs` in CI. The proxy capture runs live in a
-  loopback test (HTTP GET, CONNECT and SOCKS5 through `proxy-in`); process rules against proxy
+  loopback test (HTTP GET, CONNECT and SOCKS5 through `proxy-in`); set
+  `VPNTE_REQUIRE_TEST_SING_BOX=1` for `live_proxy_capture_serves_http_and_socks5` to fail
+  instead of skipping if the executable is missing. Process rules against proxy
   clients and SOCKS5 UDP through it were not executed (source-verified only).
 - Not here: a sing-box config for a standalone loopback proxy / probe instance (no TUN):
   `proxies` / `probes` compose it from `vpnte_profiles::emit_singbox` + an authenticated mixed

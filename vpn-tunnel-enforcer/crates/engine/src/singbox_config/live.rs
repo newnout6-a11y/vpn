@@ -1,8 +1,8 @@
 //! Live loopback test of proxy capture: the bundled sing-box runs a proxy-capture config and a
 //! local HTTP server is fetched through the mixed port as an HTTP proxy (absolute-form GET and
 //! CONNECT) and as SOCKS5. Loopback only: no internet, no TUN, no system proxy. The upstream is
-//! a dead loopback port, so a fetch succeeds only through the private-destination rule.
-//! Skipped quietly without the binary.
+//! a reserved loopback port. The origin must answer all three requests directly.
+//! Set VPNTE_REQUIRE_TEST_SING_BOX=1 to fail instead of skipping without the binary.
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -40,24 +40,27 @@ fn free_ports<const N: usize>() -> [u16; N] {
 }
 
 /// Answers `count` requests with `vpnte-ok:<request target>`, then stops.
-fn http_server(count: usize) -> u16 {
+fn http_server(count: usize) -> (u16, thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    thread::spawn(move || {
+    let completed = thread::spawn(move || {
+        let mut received = Vec::new();
         for stream in listener.incoming().take(count) {
             let Ok(mut s) = stream else { continue };
             let _ = s.set_read_timeout(Some(IO_TIMEOUT));
             let head = read_head(&mut s);
             let target = head.split(' ').nth(1).unwrap_or_default().to_owned();
             let body = format!("vpnte-ok:{target}");
+            received.push(target);
             let _ = write!(
                 s,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
         }
+        received
     });
-    port
+    (port, completed)
 }
 
 /// Reads up to the end of an HTTP head (byte by byte: nothing after it is consumed).
@@ -98,7 +101,7 @@ fn via_http_proxy(proxy: u16, srv: u16) -> String {
          Proxy-Connection: close\r\nConnection: close\r\n\r\n"
     )
     .unwrap();
-    read_until(&mut s, "/http")
+    read_until(&mut s, "vpnte-ok:/http")
 }
 
 /// `CONNECT 127.0.0.1:<srv>`, then `GET /connect` through the tunnel.
@@ -187,9 +190,19 @@ fn start(config: &Value, log: &std::path::Path, port: u16) -> Engine {
 #[test]
 fn live_proxy_capture_serves_http_and_socks5() {
     if singbox_exe().is_none() {
+        assert!(
+            std::env::var_os("VPNTE_REQUIRE_TEST_SING_BOX").is_none(),
+            "required sing-box fixture missing"
+        );
+        eprintln!("SKIPPED mixed proxy: no sing-box fixture");
         return;
     }
-    let [proxy, clash, direct, dead] = free_ports::<4>();
+    // Reserve both peers before allocating the engine's own listener ports.
+    // The upstream must not receive a single connection.
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = upstream.local_addr().unwrap().port();
+    let (srv, served) = http_server(3);
+    let [proxy, clash, direct] = free_ports::<3>();
     let mut i = inputs(Upstream::LocalProxy {
         addr: HostPort::parse(&format!("127.0.0.1:{dead}")).unwrap(),
         kind: ProxyKind::Socks5,
@@ -202,7 +215,6 @@ fn live_proxy_capture_serves_http_and_socks5() {
     let config = build(&i).unwrap();
     let dir = TempDir::new("proxy-capture");
     let log = dir.path().join("sing-box.log");
-    let srv = http_server(3);
     let engine = start(&config, &log, proxy);
     let results = [
         ("/http", via_http_proxy(proxy, srv)),
@@ -213,9 +225,26 @@ fn live_proxy_capture_serves_http_and_socks5() {
     let log = std::fs::read_to_string(&log).unwrap_or_default();
     for (path, response) in results {
         assert!(
-            response.starts_with("HTTP/1.1 200") && response.contains(path),
+            response.starts_with("HTTP/1.1 200 ")
+                && response
+                    .split_once("\r\n\r\n")
+                    .is_some_and(|(_, body)| body == format!("vpnte-ok:{path}")),
             "{path}: {response:?}\nsing-box log:\n{log}"
         );
     }
+    assert_eq!(served.join().unwrap(), ["/http", "/connect", "/socks"]);
+    upstream.set_nonblocking(true).unwrap();
+    assert_eq!(
+        upstream.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    for port in [proxy, clash, direct] {
+        let address = SocketAddr::from(([127, 0, 0, 1], port));
+        assert!(
+            TcpStream::connect_timeout(&address, Duration::from_millis(300)).is_err(),
+            "engine still listening on {address}"
+        );
+    }
+    eprintln!("mixed proxy: three local replies, no upstream connection, listeners stopped");
     assert!(log.contains(PROXY_IN), "no {PROXY_IN} in the log:\n{log}");
 }
