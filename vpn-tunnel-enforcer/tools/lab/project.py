@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Build a disposable projection of the product's portable Rust modules.
+
+Module roots and dependency lists are narrowed. No fallback implementations,
+Win32 lookalikes or post-generation edits to the client config are provided.
+This is *not* a build of the desktop executable or the Windows service.
+"""
+from pathlib import Path
+import argparse
+import re
+import shutil
+import subprocess
+import tomllib
+
+LAB = Path(__file__).resolve().parent
+ROOT = LAB.parents[1]
+
+
+def between(path, start, end):
+    text = path.read_text()
+    if text.count(start) != 1 or text.count(end) != 1:
+        raise ValueError(f"{path}: reviewed module boundary changed")
+    return text[text.index(start):text.index(end)]
+
+
+def project(root, dest):
+    """Create an independent workspace; an existing destination is never reused."""
+    dest.mkdir(parents=True, exist_ok=False)
+    for name in ("Cargo.toml", "Cargo.lock"):
+        shutil.copyfile(root / name, dest / name)
+
+    def crate(name, deps, modules):
+        source = root / "crates" / name
+        target = dest / "crates" / name
+        shutil.copytree(source / "src", target / "src")
+        if (source / "locales").is_dir():
+            shutil.copytree(source / "locales", target / "locales")
+        if modules is not None:
+            (target / "src/lib.rs").write_text(modules)
+        if deps is None:
+            shutil.copyfile(source / "Cargo.toml", target / "Cargo.toml")
+        else:
+            (target / "Cargo.toml").write_text(
+                f'[package]\nname = "vpnte-{name}"\n'
+                "version.workspace = true\nedition.workspace = true\n"
+                "rust-version.workspace = true\npublish = false\n"
+                "[lints]\nworkspace = true\n[features]\nlab = []\n[dependencies]\n" +
+                "".join(f"{d}.workspace = true\n" for d in deps.split()) +
+                "\n[dev-dependencies]\ntokio = { workspace = true, features = [\"test-util\"] }\n"
+            )
+        return target / "src"
+
+    crate("base", None, None)
+    profiles = crate("profiles", None, None)
+    # This one module reads Windows machine identity; neither importer nor emitter needs it.
+    for file, line in ((profiles / "lib.rs", "pub mod device;\n"),
+                       (profiles.parent / "Cargo.toml", "windows.workspace = true\n")):
+        text = file.read_text()
+        if text.count(line) != 1:
+            raise ValueError(f"{file}: expected one Windows-only import")
+        file.write_text(text.replace(line, ""))
+
+    core = crate("core", "vpnte-base reqwest tokio tokio-util futures-util getrandom hex "
+                 "anyhow fastrand hmac regex sha2 base64 parking_lot serde serde_json "
+                 "thiserror tracing url",
+                 "pub mod net;\npub mod redact;\npub mod socks5;\npub mod ops;\n")
+    with (core.parent / "Cargo.toml").open("a") as manifest:
+        manifest.write("tracing-subscriber.workspace = true\n")
+    (core / "net/mod.rs").write_text(
+        "mod addr;\nmod ip;\nmod route;\npub use addr::*;\npub use ip::*;\npub use route::*;\n"
+    )
+    winnet = crate("winnet", "ipnet", "pub mod adapters;\n")
+    addresses = winnet / "adapters/mod.rs"
+    # Include the four exact declarations, not the Windows adapter implementation.
+    declarations = re.findall(r"^pub const TUN_(?:V4|V6|RESOLVER_V4|PROBE_V4):[^;]+;",
+                              addresses.read_text(), re.M)
+    if len(declarations) != 4:
+        raise ValueError("TUN constant declarations changed")
+    addresses.write_text("use std::net::{Ipv4Addr, Ipv6Addr};\n"
+                         "use ipnet::{Ipv4Net, Ipv6Net};\n" + "\n".join(declarations))
+    engine = crate("engine", "vpnte-base vpnte-core vpnte-profiles vpnte-winnet "
+                   "serde serde_json sha2 thiserror getrandom hex",
+                   "pub mod ports;\npub mod slot;\npub mod tags;\n"
+                   "pub mod singbox_config;\npub mod xray_config;\n")
+    # Only the enum declarations needed by the tunnel API. No engine selection runs here.
+    (engine / "xray_config/mod.rs").write_text("use serde::Serialize;\n" + between(
+        engine / "xray_config/select.rs", "/// Why the selected engine runs the profile.",
+        "impl SelectReason {"))
+    tunnel = crate("tunnel", "vpnte-base vpnte-core vpnte-profiles vpnte-engine "
+                   "async-trait serde serde_json thiserror tokio tokio-util", None)
+    t = tunnel / "lib.rs"
+    t.write_text("#[cfg(test)]\nmod test_locales;\n" + between(t, "pub const LOCALES:", "pub mod api;")
+                 + "pub mod api;\npub mod fsm;\npub mod outcome;\n")
+    # Speed test through the same measure(), Dials and HTTP clients, without the
+    # Win32 atomic document store and its history/run wrapper.
+    probes = crate("probes", None, "pub mod discipline;\npub mod ping;\npub mod speedtest;\n")
+    ping = probes / "ping/mod.rs"
+    ping.write_text("use std::net::IpAddr;\n" + between(
+        ping, "pub fn is_loopback_host(", "/// The middle sample,"))
+    pm = probes.parent / "Cargo.toml"
+    pm.write_text("\n".join(line for line in pm.read_text().splitlines()
+                            if not line.startswith("windows = ")) + "\n")
+    (probes / "discipline/mod.rs").write_text("mod budget;\npub use budget::*;\n")
+    speed = probes / "speedtest/mod.rs"
+    src = between(speed, "mod dials;", "/// Runs a test as the `speed-test`")
+    omit = ("mod history;", "pub use history::", "use vpnte_core::store::",
+            "use vpnte_core::ops::", "use std::future::Future;")
+    src = src.replace(between(speed, "fn server_changed() -> AppError", "/// Bound of one egress"), "")
+    speed.write_text("\n".join(line for line in src.splitlines() if not line.startswith(omit)))
+    # Only the existing local review module is used. It has no history or external targets.
+    tests = probes / "speedtest/tests.rs"
+    lib = between(tests, "use std::net::IpAddr;", "/// A throw-away data root")
+    omit = ("use vpnte_core::", "mod dial;", "mod line;", "use std::path::PathBuf;",
+            "use std::net::IpAddr;", "use futures_util::", "use vpnte_base::ErrorKind;")
+    tests.write_text("\n".join(line for line in lib.splitlines() if not line.startswith(omit))
+                     + "\n" + between(tests, "fn target(", "struct FakeEgress {"))
+    shutil.copytree(LAB / "src", dest / "crates/lab/src")
+    shutil.copyfile(LAB / "Cargo.toml", dest / "crates/lab/Cargo.toml")
+    return dest
+
+
+def verify_lock(root, dest):
+    """No third-party source/version/checksum may drift from the product lockfile."""
+    def entries(path):
+        pkgs = tomllib.loads(path.read_text())["package"]
+        return {(p["name"], p["version"], p["source"], p["checksum"])
+                for p in pkgs if "source" in p}
+
+    drift = entries(dest / "Cargo.lock") - entries(root / "Cargo.lock")
+    if drift:
+        raise ValueError(f"unreviewed packages in projection: {sorted(drift)}")
+
+
+def build(root, dest, target, *, offline=True):
+    project(root, dest)
+    target = target.resolve()
+    # Resolve the smaller graph, then check its content *before* running any build scripts.
+    flags = ["--offline"] if offline else []
+    subprocess.run(["cargo", "metadata", "--format-version=1", "--filter-platform",
+                    "x86_64-unknown-linux-gnu", *flags],
+                   cwd=dest, stdout=subprocess.DEVNULL, check=True)
+    verify_lock(root, dest)
+    flags = ["--offline", "--locked", "--target-dir", str(target)]
+    subprocess.run(["cargo", "build", "-p", "vpnte-lab", *flags], cwd=dest, check=True)
+    return target / "debug/vpnte-lab"
+
+
+if __name__ == "__main__":
+    arg = argparse.ArgumentParser(description=__doc__)
+    arg.add_argument("destination", type=Path)
+    arg.add_argument("--root", type=Path, default=ROOT)
+    arg.add_argument("--target", type=Path)
+    arg.add_argument("--fetch", action="store_true", help="allow fetching the locked build dependencies")
+    args = arg.parse_args()
+    if args.target:
+        print(build(args.root, args.destination, args.target, offline=not args.fetch))
+    else:
+        print(project(args.root, args.destination))

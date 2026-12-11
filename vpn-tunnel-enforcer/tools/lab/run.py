@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Build a narrow Linux test workspace; run local tests and a networkless QEMU guest."""
+
+from pathlib import Path
+import argparse
+import datetime
+import json
+import os
+import platform
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+
+import deps
+import evidence
+import project
+import test_evidence
+import vm
+
+ROOT = project.ROOT
+LAB = project.LAB
+
+
+def command(*args):
+    return subprocess.check_output(args, cwd=ROOT, text=True).strip()
+
+
+def source_changes():
+    roots = ("base", "core", "engine", "profiles", "probes", "tunnel", "winnet")
+    return bool(command(
+        "git", "status", "--porcelain", "--untracked-files=all", "--",
+        "Cargo.lock", "Cargo.toml", "tools/lab", *(f"crates/{name}" for name in roots)
+    ))
+
+
+def timestamp():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def workspace_manifest(workspace, binary):
+    """What rustc reports as inputs for the fixture; not a claim of test coverage."""
+    paths = binary.with_suffix(".d").read_text().split(": ", 1)[1]
+    result = {}
+    for raw in shlex.split(paths):
+        path = Path(raw).resolve()
+        name = path.relative_to(workspace).as_posix()
+        if name.startswith("crates/lab/"):
+            original = LAB / path.relative_to(workspace / "crates/lab")
+        else:
+            original = ROOT / name
+        sha = deps.digest(path)
+        result[name] = {
+            "sha256": sha,
+            "unchanged": original.is_file() and deps.digest(original) == sha,
+        }
+    for required in ("engine/src/singbox_config/mod.rs", "profiles/src/uri/ss.rs",
+                     "probes/src/speedtest/latency.rs", "probes/src/speedtest/rounds.rs",
+                     "core/src/socks5/mod.rs"):
+        if not result.get("crates/" + required, {}).get("unchanged"):
+            raise ValueError(f"{required}: changed or missing")
+    return result
+
+
+def tests(workspace, target, out):
+    groups = {
+        "tunnel": ["-p", "vpnte-tunnel", "--lib"],
+        "probes": ["-p", "vpnte-probes", "--lib"],
+        "core": ["-p", "vpnte-core", "--lib", "--", "net::route::", "socks5::"],
+        "lab": ["-p", "vpnte-lab"],
+    }
+    expected = {
+        "tunnel": ("held_protection_denies_", "held_protection_invalidates_"),
+        "probes": ("oversized_latency_replies_", "bounded_latency_replies_", "oversized_upload_replies_"),
+        "core": ("socks_route_end_to_end", "http_route_sends_proxy_authorization"),
+        "lab": ("loopback_confirms_", "only_a_single_synthetic_"),
+    }
+    counts = {}
+    for name, args in groups.items():
+        # Avoid unrelated throughput tests competing with timing-sensitive probes.
+        if name == "probes":
+            args += ["--", "--test-threads=1"]
+        cmd = ["cargo", "test", "--offline", "--locked", "--target-dir", str(target), *args]
+        print("Testing:", name, flush=True)
+        result = subprocess.run(cmd, cwd=workspace, text=True, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, timeout=600)
+        # Keep test names and output, not host paths or compiler progress.
+        match = re.search(r"^running \d+ tests?$", result.stdout, re.M)
+        text = result.stdout[match.start():] if match else ""
+        if text:
+            (out / f"{name}.log").write_text(text)
+        if result.returncode:
+            print(result.stdout[-3500:], file=sys.stderr)
+            result.check_returncode()
+        match = re.search(r"^test result: ok\. (\d+) passed; 0 failed; 0 ignored;", text, re.M)
+        if not match or not all(case in text for case in expected[name]):
+            raise ValueError(f"missing expected tests: {name}")
+        counts[name] = int(match[1])
+    return counts
+
+
+def run(args):
+    if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
+        raise ValueError("requires Linux amd64")
+    if os.geteuid() == 0:
+        raise ValueError("run as a normal user, not as root")
+    os.environ.update(CARGO_INCREMENTAL="0", CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0")
+    os.environ.setdefault("CARGO_BUILD_JOBS", "2")
+    out = args.output.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    info = {
+        "start": timestamp(),
+        "commit": command("git", "rev-parse", "HEAD"),
+        "source_changes": source_changes(),
+        "rustc": command("rustc", "--version"),
+        "cargo": command("cargo", "--version"),
+        "host_kernel": platform.release(),
+        "guest_kernel": vm.KERNEL,
+        "package_pins_sha256": deps.digest(LAB / "pins.json"),
+        "sing_box_sha256": deps.ENGINE_SHA256,
+        "product_lock_sha256": deps.digest(ROOT / "Cargo.lock"),
+    }
+    if info["source_changes"]:
+        raise ValueError("commit or isolate source edits first for a reproducible run")
+    with tempfile.TemporaryDirectory(prefix="vpn-lab-", dir=out.parent) as tmp:
+        work = Path(tmp)
+        local, engine = deps.extract(args.cache.resolve(), work)
+        info["qemu"] = subprocess.check_output(
+            [local / "usr/bin/qemu-system-x86_64", "--version"],
+            env={"PATH": os.defpath, "LD_LIBRARY_PATH": str(local / "usr/lib/x86_64-linux-gnu")},
+            text=True,
+        ).splitlines()[0]
+        workspace = work / "workspace"
+        target = args.target.resolve() if args.target else work / "target"
+        binary = project.build(ROOT, workspace, target, offline=not args.fetch_cargo)
+        info["binary_sha256"] = deps.digest(binary)
+        info["projected_lock_sha256"] = deps.digest(workspace / "Cargo.lock")
+        manifest = workspace_manifest(workspace, binary)
+        (out / "sources.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+        info["tests_passed"] = tests(workspace, target, out)
+        print("Booting isolated Linux (no disk, no NIC)", flush=True)
+        image = work / "ramfs.cpio"
+        vm.guest(local, engine, binary, image)
+        info["image_sha256"] = deps.digest(image)
+        log = out / "guest.log"
+        vm.boot(local, image, log)
+        info["network"] = evidence.analyze(log, out)
+        info["negative_controls_passed"] = test_evidence.check(out)
+        if info["commit"] != command("git", "rev-parse", "HEAD") or source_changes():
+            raise ValueError("source changed during run; retry at a stable commit")
+    info["end"] = timestamp()
+    results = json.dumps(info, indent=2) + "\n"
+    (out / "result.json").write_text(results)
+    print(results)
+
+
+if __name__ == "__main__":
+    arg = argparse.ArgumentParser(description=__doc__)
+    arg.add_argument("cache", type=Path, help="directory verified by deps.py")
+    arg.add_argument("output", type=Path, help="new directory for logs, evidence and pcaps")
+    arg.add_argument("--target", type=Path, help="dedicated throwaway Cargo target cache")
+    arg.add_argument("--fetch-cargo", action="store_true", help="allow missing Cargo inputs to download")
+    run(arg.parse_args())
