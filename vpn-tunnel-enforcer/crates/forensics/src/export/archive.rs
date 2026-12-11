@@ -196,6 +196,28 @@ impl Archive {
             let Ok(mut event @ Value::Object(_)) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
+            // Msg.args uses an array of name/value pairs in current builds.
+            // Older map-shaped fields are already covered by the JSON walker.
+            for field in ["title", "body"] {
+                if let Some(pairs) = event
+                    .get_mut(field)
+                    .and_then(|v| v.get_mut("args"))
+                    .and_then(Value::as_array_mut)
+                {
+                    for pair in pairs {
+                        if let Some(pair) = pair.as_array_mut()
+                            && pair
+                                .first()
+                                .and_then(Value::as_str)
+                                .is_some_and(vpnte_core::redact::is_secret_field)
+                        {
+                            for value in pair.iter_mut().skip(1) {
+                                *value = Value::String(vpnte_core::redact::REDACTED.into());
+                            }
+                        }
+                    }
+                }
+            }
             self.redactor.json(&mut event, Policy::Log);
             let mut record = serde_json::to_vec(&event).map_err(AppError::internal)?;
             record.push(b'\n');

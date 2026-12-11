@@ -180,3 +180,33 @@ async fn cancelled_support_export_preserves_the_previous_file_and_its_neighbours
             .any(|entry| entry.file_name().to_string_lossy().ends_with(".partial"))
     );
 }
+
+#[tokio::test]
+async fn pair_shaped_settings_messages_hide_sensitive_arguments() {
+    let tmp = TempDir::new("support-pair-arguments");
+    let event = serde_json::json!({
+        "title":{"key":"fixture", "args":[["apiKey","PRIVATE-MARKER"], ["count","7"]]},
+        "body":{"key":"fixture", "args":[["token","PRIVATE-MARKER"]]}
+    });
+    std::fs::write(tmp.0.join("events.jsonl"), event.to_string()).unwrap();
+    export_fixture(&tmp.0, CancellationToken::new())
+        .await
+        .unwrap();
+    let contents = entries(&tmp.0.join("diag.zip"));
+    assert!(
+        contents
+            .iter()
+            .all(|(_, text)| !text.contains("PRIVATE-MARKER"))
+    );
+    let event: serde_json::Value = serde_json::from_str(
+        &contents
+            .iter()
+            .find(|(n, _)| n == "events.jsonl")
+            .unwrap()
+            .1,
+    )
+    .unwrap();
+    assert_eq!(event["title"]["args"][0][1], "<redacted>");
+    assert_eq!(event["body"]["args"][0][1], "<redacted>");
+    assert_eq!(event["title"]["args"][1][1], "7");
+}
