@@ -490,6 +490,41 @@ async fn panel(mode: Arc<Mutex<u16>>) -> Server {
     .await
 }
 
+#[tokio::test]
+async fn first_import_has_one_durable_snapshot_or_none() {
+    let panel = panel(Arc::new(Mutex::new(200))).await;
+    let url = panel.url("/new");
+    let e = env();
+    let mut events = e.servers.subscribe();
+    // The destination is temporarily not a regular file. A complete answer cannot
+    // leave even an in-memory group behind if its atomic rename fails.
+    let path = e._dir.0.join("profiles.json");
+    std::fs::create_dir(&path).unwrap();
+    let err = e.paste(url.as_str(), ClientDevice::Pc).await.unwrap_err();
+    assert_eq!(err.user_msg().key, "core.store.writeFailed");
+    assert!(events.try_recv().is_err());
+    e.servers.read(|doc| {
+        assert!(doc.groups.is_empty() && doc.profiles.is_empty());
+        assert!(doc.fetch_notes.is_empty() && doc.linked.is_empty());
+        assert!(doc.active_profile_id.is_none());
+    });
+    std::fs::remove_dir(&path).unwrap();
+    let group = e.import(&url).await;
+    assert_eq!(events.try_recv().unwrap(), ServersEvent::Changed);
+    assert_eq!(
+        events.try_recv().unwrap(),
+        ServersEvent::ActiveChanged(Some(e.rows()[0].id.clone()))
+    );
+    assert!(events.try_recv().is_err(), "no follow-up metadata writes");
+    Servers::open(&e._dir.0).read(|doc| {
+        let note = doc.fetch_note(&group).unwrap();
+        assert!(note.agent.is_some());
+        assert_eq!(note.route.as_deref(), Some("direct"));
+        assert_eq!(doc.profiles.len(), 2);
+        assert_eq!(doc.active_profile_id.as_ref(), Some(&doc.profiles[0].id));
+    });
+}
+
 /// AT-04-012: custom User-Agent values stay in sealed headers, never in the
 /// profile file's plain fetch notes or an import's debug representation.
 #[tokio::test]

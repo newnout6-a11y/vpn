@@ -146,6 +146,36 @@ fn subscriptions_are_keyed_by_url_and_device() {
     });
 }
 
+#[test]
+fn first_subscription_snapshot_contains_link_provenance() {
+    let (dir, s) = open();
+    let mut events = s.subscribe();
+    let first = FirstFetch {
+        agent: "custom".into(),
+        route: Some("direct".into()),
+        from_link: true,
+    };
+    let report = s
+        .add_marked(three(), sub(FEED, ClientDevice::Pc), false, Some(first))
+        .unwrap();
+    assert_eq!(events.try_recv().unwrap(), ServersEvent::Changed);
+    assert_eq!(
+        events.try_recv().unwrap(),
+        ServersEvent::ActiveChanged(report.selected)
+    );
+    assert!(events.try_recv().is_err());
+    drop(s);
+    let reopened = Servers::open(&dir.0);
+    reopened.read(|doc| {
+        assert!(doc.linked(&report.group));
+        assert_eq!(
+            doc.fetch_note(&report.group).unwrap().agent.as_deref(),
+            Some("custom")
+        );
+        assert_eq!(doc.profiles.len(), 3);
+    });
+}
+
 /// S-48 / servers spec §3.1: provider title, else web page host, else URL host; never the input.
 #[test]
 fn subscription_names() {

@@ -60,6 +60,24 @@ async fn an_import_from_outside_stays_out_of_the_lan() {
         .await
         .unwrap();
     assert!(matches!(added, AddOutcome::Added { .. }));
+    let id = subscription_id(&e.servers);
+    let err = e
+        .servers
+        .add_from_input_with(&e.ctx, &url, options(false, true), CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(err.user_msg().key, "profiles.deeplink.localTarget");
+    assert_eq!(
+        ids.lock().len(),
+        1,
+        "an existing typed group is no exemption"
+    );
+    e.refresh(&id, Owner::Manual).await.unwrap();
+    assert_eq!(
+        ids.lock().len(),
+        2,
+        "the typed group's own policy stays unchanged"
+    );
 }
 
 /// A reset gives the subscription its own valid ID (sent, and shown in the summary); undo goes
@@ -164,7 +182,12 @@ async fn a_linked_group_refreshes_out_of_the_lan() {
     let id = subscription_id(&e.servers);
     let (_, typed) = e.servers.refresh_request(&id).unwrap();
     assert!(!typed.from_link, "typed by hand");
-    e.servers.mark_linked(&id).unwrap();
+    e.servers
+        .update(|doc| {
+            doc.linked.insert(id.clone());
+            Ok(())
+        })
+        .unwrap();
     let (_, linked) = e.servers.refresh_request(&id).unwrap();
     assert!(linked.from_link);
     let sent = ids.lock().len();

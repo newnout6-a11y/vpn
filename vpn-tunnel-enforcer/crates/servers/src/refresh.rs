@@ -213,7 +213,22 @@ impl Servers {
         owner: Owner,
         cancel: CancellationToken,
     ) -> AppResult<RefreshReport> {
-        let (key, request) = self.refresh_request(id)?;
+        self.refresh_with_origin(ctx, id, owner, cancel, false)
+            .await
+    }
+
+    /// An outside link to a group the user previously typed is still an outside request.
+    /// Never relax saved provenance or change a typed subscription's future refresh policy.
+    async fn refresh_with_origin(
+        self: &Arc<Self>,
+        ctx: &RefreshCtx,
+        id: &GroupId,
+        owner: Owner,
+        cancel: CancellationToken,
+        from_link: bool,
+    ) -> AppResult<RefreshReport> {
+        let (key, mut request) = self.refresh_request(id)?;
+        request.from_link |= from_link;
         let started = Arc::new(AtomicBool::new(false));
         let source = if owner == Owner::Schedule {
             Source::Runtime

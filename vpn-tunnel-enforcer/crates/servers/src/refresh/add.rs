@@ -13,7 +13,7 @@ use vpnte_profiles::{deeplink, text};
 use super::{AddOptions, AddOutcome, Fetched, RefreshCtx, import_resource};
 use crate::model::GroupId;
 use crate::parse;
-use crate::store::{AddTarget, NewSubscription, Servers};
+use crate::store::{AddTarget, FirstFetch, NewSubscription, Servers};
 use crate::subscription::{FetchRequest, canonical_source, stored_headers};
 
 impl Servers {
@@ -82,7 +82,7 @@ impl Servers {
             && let Some(group) = self.find_subscription(&url, device)
         {
             let report = self
-                .refresh_group(ctx, &group, Owner::Manual, cancel)
+                .refresh_with_origin(ctx, &group, Owner::Manual, cancel, from_link || wrapped)
                 .await?;
             return Ok(AddOutcome::Refreshed { group, report });
         }
@@ -118,6 +118,7 @@ impl Servers {
                     fallback,
                     providers,
                     agent,
+                    route,
                     ..
                 } = fetched;
                 let ParseReport {
@@ -144,17 +145,12 @@ impl Servers {
                         fallback,
                     })),
                 };
-                let subscription = matches!(target, AddTarget::Subscription(_));
-                let added = lease.commit(|| {
-                    let added = servers.add_marked(profiles, target, hidden)?;
-                    if subscription {
-                        servers.remember_agent(&added.group, agent)?;
-                    }
-                    if subscription && request.from_link {
-                        servers.mark_linked(&added.group)?;
-                    }
-                    Ok(added)
-                })?;
+                let first = matches!(target, AddTarget::Subscription(_)).then_some(FirstFetch {
+                    agent,
+                    route,
+                    from_link: request.from_link,
+                });
+                let added = lease.commit(|| servers.add_marked(profiles, target, hidden, first))?;
                 Ok(AddOutcome::Added {
                     report: added,
                     skipped,

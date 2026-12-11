@@ -113,6 +113,13 @@ impl std::fmt::Debug for NewSubscription {
     }
 }
 
+/// Request metadata saved with the very first answer, never as follow-up writes.
+pub(crate) struct FirstFetch {
+    pub agent: String,
+    pub route: Option<String>,
+    pub from_link: bool,
+}
+
 /// What [`Servers::add`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddReport {

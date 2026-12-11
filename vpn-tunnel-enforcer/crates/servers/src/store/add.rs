@@ -6,7 +6,7 @@ use vpnte_base::{AppError, AppResult, Msg};
 use vpnte_core::secret::Secret;
 use vpnte_profiles::model::{Profile, SubscriptionMeta};
 
-use super::{AddReport, AddTarget, Servers, group_not_found};
+use super::{AddReport, AddTarget, FirstFetch, Servers, group_not_found};
 use crate::model::{
     ArchiveReason, FetchState, GroupId, Origin, RowTricks, ServerGroup, ServerRow, ServersDoc,
     clean_group_name, host_name,
@@ -18,7 +18,7 @@ impl Servers {
     /// that group restores the row; pasted [`AddTarget::Keys`] turn a provider-archived feed row
     /// into a manual one. When nothing was selected, the first new row becomes the selection.
     pub fn add(&self, profiles: Vec<Profile>, target: AddTarget) -> AppResult<AddReport> {
-        self.add_marked(profiles, target, false)
+        self.add_marked(profiles, target, false, None)
     }
 
     /// [`Servers::add`]; `hidden`: the keys come from a provider that hides its configs and go
@@ -28,6 +28,7 @@ impl Servers {
         profiles: Vec<Profile>,
         target: AddTarget,
         hidden: bool,
+        first_fetch: Option<FirstFetch>,
     ) -> AppResult<AddReport> {
         if profiles.is_empty() {
             return Err(AppError::validation(Msg::new("servers.parse.nothingFound")));
@@ -40,6 +41,16 @@ impl Servers {
         };
         self.update(|doc| {
             let (group, origin, device) = resolve_target(doc, &target, profiles.len(), now)?;
+            // A linked subscription must never become refreshable as a typed URL, even
+            // after a failed save or a restart between importing the rows and their settings.
+            if let Some(fetch) = first_fetch {
+                let note = doc.fetch_notes.entry(group.clone()).or_default();
+                note.agent = Some(fetch.agent);
+                note.route = fetch.route;
+                if fetch.from_link {
+                    doc.linked.insert(group.clone());
+                }
+            }
             let mut known: HashMap<[u8; 16], usize> = doc
                 .profiles
                 .iter()
