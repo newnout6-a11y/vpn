@@ -14,7 +14,7 @@ use vpnte_profiles::model::SubscriptionMeta;
 use vpnte_profiles::text::Controls;
 
 use crate::model::{
-    ArchiveReason, GroupId, GroupSummary, HealthRecord, Ping, ProfileId, ServerRow, ServerSummary,
+    ArchiveReason, GroupId, GroupSummary, HealthRecord, ProfileId, ServerRow, ServerSummary,
     ServersDoc, ServersView, VerdictRecord, VerifiedCountry,
 };
 
@@ -156,7 +156,7 @@ pub struct VerdictUpdate {
 pub struct Servers {
     store: Store<ServersDoc>,
     events: broadcast::Sender<ServersEvent>,
-    pings: Mutex<HashMap<ProfileId, Ping>>,
+    pings: Mutex<HashMap<ProfileId, probes::CachedPing>>,
     /// Bumped by every selection: exit-country lookups started before it are discarded.
     geo_generation: AtomicU64,
 }
@@ -265,7 +265,6 @@ impl Servers {
     /// Groups and rows without secrets, the effective selection and the live pings.
     pub fn view(&self) -> ServersView {
         let now = now_ms();
-        let pings = self.pings.lock().clone();
         let notice = self.store.notice();
         self.store.read(|doc| {
             let active = resolve_active(doc);
@@ -280,13 +279,17 @@ impl Servers {
                         ..GroupSummary::of(g, &doc.profiles, now)
                     })
                     .collect(),
-                servers: doc
-                    .profiles
-                    .iter()
-                    .map(|r| {
-                        ServerSummary::of(r, pings.get(&r.id).copied(), selected == Some(&r.id))
-                    })
-                    .collect(),
+                servers: {
+                    // Same lock order as the writer: document first, ping cache second.
+                    let pings = self.pings.lock();
+                    doc.profiles
+                        .iter()
+                        .map(|r| {
+                            let ping = pings.get(&r.id).and_then(|p| p.for_row(r));
+                            ServerSummary::of(r, ping, selected == Some(&r.id))
+                        })
+                        .collect()
+                },
                 active: selected.cloned(),
                 fallback: active.is_some_and(|(_, fallback)| fallback),
                 notice,

@@ -11,6 +11,26 @@ use crate::model::{
     ArchiveReason, CountrySource, Ping, ProfileId, ServerRow, VerdictRecord, VerifiedCountry,
 };
 
+/// Rows keep their ID across subscription endpoint changes. Ping measures the transport,
+/// not the account: compare the endpoint on read without decoding thousands of profiles.
+pub(super) struct CachedPing {
+    server: String,
+    port: u16,
+    protocol: String,
+    ping: Ping,
+}
+
+impl CachedPing {
+    pub(super) fn for_row(&self, row: &ServerRow) -> Option<Ping> {
+        (!row.is_locked()
+            && !row.archived_for(ArchiveReason::User)
+            && row.port == self.port
+            && row.protocol == self.protocol
+            && row.server.eq_ignore_ascii_case(&self.server))
+        .then_some(self.ping)
+    }
+}
+
 impl Servers {
     /// Stores key-health verdicts (and the exit country of the trace). A row that was deleted,
     /// removed by the user or whose key changed while the probe ran is skipped on its own (S-13,
@@ -115,17 +135,47 @@ impl Servers {
         })
     }
 
-    /// Remembers a ping result in memory (never persisted, S-10); unknown rows are ignored.
+    /// Immediate result for the current row. Asynchronous probes must use
+    /// [`Servers::record_ping_if_current`] with the identity they actually measured.
     pub fn record_ping(&self, id: &ProfileId, rtt_ms: Option<u32>) {
-        if !self.store.read(|doc| doc.row(id).is_some()) {
-            return;
+        if let Some(identity) = self.store.read(|doc| doc.row(id)?.identity()) {
+            self.record_ping_if_current(id, identity, rtt_ms);
         }
-        let ping = Ping {
-            rtt_ms,
-            at: now_ms(),
-        };
-        self.pings.lock().insert(id.clone(), ping);
-        self.emit(ServersEvent::Ping(id.clone()));
+    }
+
+    /// Commit only while the exact key still exists. Keep the document read lock through
+    /// insertion so a late answer cannot overwrite a newer endpoint's cache entry.
+    pub fn record_ping_if_current(
+        &self,
+        id: &ProfileId,
+        identity: [u8; 16],
+        rtt_ms: Option<u32>,
+    ) -> bool {
+        let accepted = self.store.read(|doc| {
+            let Some(row) = doc.row(id) else {
+                return false;
+            };
+            if row.archived_for(ArchiveReason::User) || row.identity() != Some(identity) {
+                return false;
+            }
+            self.pings.lock().insert(
+                id.clone(),
+                CachedPing {
+                    server: row.server.clone(),
+                    port: row.port,
+                    protocol: row.protocol.clone(),
+                    ping: Ping {
+                        rtt_ms,
+                        at: now_ms(),
+                    },
+                },
+            );
+            true
+        });
+        if accepted {
+            self.emit(ServersEvent::Ping(id.clone()));
+        }
+        accepted
     }
 }
 

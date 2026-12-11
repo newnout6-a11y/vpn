@@ -471,6 +471,39 @@ impl Env {
     }
 }
 
+#[tokio::test]
+async fn ping_cannot_follow_a_row_to_a_new_endpoint() {
+    let e = env();
+    let key = Arc::new(Mutex::new(KEY_A.to_owned()));
+    let current = key.clone();
+    let panel = Server::start(move |_| reply("200 OK", &[], current.lock().as_bytes())).await;
+    let group = e.import(&panel.url("/feed")).await;
+    let id = e.rows()[0].id.clone();
+    let rtt = || e.servers.view().servers[0].ping.map(|p| p.rtt_ms);
+    for (old, new) in [("a.example", "moved.example"), (":443", ":8443")] {
+        let before = e.servers.get(&id).unwrap().identity().unwrap();
+        assert!(e.servers.record_ping_if_current(&id, before, Some(41)));
+        assert_eq!(rtt(), Some(Some(41)));
+        let next = key.lock().replace(old, new);
+        *key.lock() = next;
+        assert_eq!(e.refresh(&group, Owner::Manual).await.unwrap().updated, 1);
+        assert_eq!(e.rows()[0].id, id);
+        assert_eq!(rtt(), None);
+        let after = e.servers.get(&id).unwrap().identity().unwrap();
+        assert!(e.servers.record_ping_if_current(&id, after, Some(17)));
+        let mut events = e.servers.subscribe();
+        assert!(!e.servers.record_ping_if_current(&id, before, None));
+        assert!(events.try_recv().is_err());
+        assert_eq!(rtt(), Some(Some(17)));
+    }
+    let now = e.servers.get(&id).unwrap().identity().unwrap();
+    e.servers.remove(&id).unwrap();
+    assert!(!e.servers.record_ping_if_current(&id, now, Some(1)));
+    assert_eq!(rtt(), None);
+    e.servers.purge(&id).unwrap();
+    assert!(!e.servers.record_ping_if_current(&id, now, Some(1)));
+}
+
 /// A panel serving `KEY_A` + `KEY_B`; `mode` picks the answer: 200 the list, 201 the list titled
 /// `ALL VPN`, 0 an empty body, anything else that status.
 async fn panel(mode: Arc<Mutex<u16>>) -> Server {

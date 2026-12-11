@@ -242,7 +242,10 @@ impl Servers {
     pub fn record_verdicts(&self, Vec<VerdictUpdate>) -> AppResult<usize>;  // same guards; an older verdict never wins
     pub fn verdicts(&self) -> HashMap<ProfileId, VerdictRecord>;         // rows that have one (page, automation)
     pub fn record_country(&self, &ProfileId, VerifiedCountry, expected_generation: u64) -> AppResult<bool>;
-    pub fn record_ping(&self, &ProfileId, rtt_ms: Option<u32>);          // memory only
+    pub fn record_entry_country(&self, &ProfileId, expected_server: &str, VerifiedCountry) -> AppResult<Option<Iso2>>;
+    pub fn record_ping(&self, &ProfileId, rtt_ms: Option<u32>);          // immediate, memory only
+    pub fn record_ping_if_current(&self, &ProfileId, identity: [u8;16], rtt_ms: Option<u32>) -> bool;
+                                     // async probes: ignore stale keys; view also checks the endpoint
     // whitelist evidence (p-net-aware)
     pub fn record_whitelist(&self, &ProfileId, network: Option<String>, at: UnixMs) -> AppResult<bool>;
                                      // >= 64 KiB at the current endpoint while `network` (a one-way tag)
