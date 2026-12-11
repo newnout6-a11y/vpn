@@ -19,6 +19,7 @@ use crate::model::{
     StopReason, Unlimited,
 };
 use crate::slot::{Slot, loopback_url};
+use crate::test_support::TempDir;
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -205,7 +206,7 @@ impl ProxyOps for Fake {
         self.outcome()?;
         Ok(status_of(InstanceStatus::stopped(slot)))
     }
-    async fn stop_all(&self, _reason: StopReason) -> ProxyStatus {
+    async fn stop_all(&self, _reason: StopReason) -> Result<ProxyStatus, ProxyError> {
         unreachable!("the control API has no stop-all endpoint")
     }
 }
@@ -831,30 +832,6 @@ fn control_port_override() {
     assert_eq!(ControlConfig::from_env(&dir).dir, dir);
 }
 
-/// A throw-away directory under %TEMP%, removed on drop.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let mut suffix = [0u8; 4];
-        getrandom::fill(&mut suffix).unwrap();
-        let name = format!(
-            "vpnte-control-{tag}-{}-{}",
-            std::process::id(),
-            hex::encode(suffix)
-        );
-        let path = std::env::temp_dir().join(name);
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// A server on an ephemeral port writing its files to `dir`.
 async fn start_server(fake: &Arc<Fake>, dir: &TempDir) -> (ControlServer, CancellationToken) {
     let cancel = CancellationToken::new();
@@ -1110,6 +1087,7 @@ async fn busy_port_fallback() {
         .unwrap();
     assert_ne!(second.port(), busy);
     assert_eq!(*fake.control_port.lock(), Some(second.port()));
+    let active_token = read_token(second.token_file()).unwrap();
     let err = ControlServer::start(fake.clone(), config(false), cancel.clone())
         .await
         .unwrap_err();
@@ -1117,6 +1095,25 @@ async fn busy_port_fallback() {
         matches!(err, ServeError::Bind { port, .. } if port == busy),
         "{err}"
     );
+    let still_active = read_token(second.token_file()).unwrap();
+    assert!(
+        active_token == still_active,
+        "failed bind overwrote the current token"
+    );
+    let url = client::discover(second.endpoint_file().unwrap()).unwrap();
+    assert_eq!(url.port(), second.port());
+    let reply = tokio::task::spawn_blocking(move || {
+        url.request(
+            "GET",
+            "/status",
+            Some(&still_active),
+            Duration::from_secs(5),
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(reply.status, 200);
     let app: vpnte_base::AppError = err.into();
     assert_eq!(app.user_msg().key, "proxies.control.bindFailed");
     cancel.cancel();
@@ -1215,7 +1212,7 @@ fn reply_parsing() {
     );
     let mut garbage = std::io::Cursor::new(b"SSH-2.0-OpenSSH\r\n\r\n".to_vec());
     assert!(client::read_reply(&mut garbage).is_err());
-    // A forged length is read to EOF, never an overflow.
+    // An impossible length is refused, never an overflow or a false success.
     let mut forged = std::io::Cursor::new(
         format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\nhi",
@@ -1223,7 +1220,85 @@ fn reply_parsing() {
         )
         .into_bytes(),
     );
-    assert_eq!(client::read_reply(&mut forged).unwrap().body, "hi");
+    assert!(client::read_reply(&mut forged).is_err());
+}
+
+#[tokio::test]
+async fn malformed_slots_do_not_call_the_default_slot() {
+    let fake = fake();
+    let shared = shared(&fake);
+    for value in [json!(false), json!(true), json!([]), json!({})] {
+        let body = json!({"slot": value, "profileId": "p-1"}).to_string();
+        for path in [
+            "/start",
+            "/connect",
+            "/trigger",
+            "/rotate",
+            "/stop",
+            "/healthcheck",
+        ] {
+            let r = call(&shared, "POST", path, &body).await;
+            assert_eq!(r.status, 400, "{path}: {body}");
+        }
+    }
+    assert!(fake.calls().is_empty());
+    for body in [r#"{}"#, r#"{"slot":null}"#, r#"{"slot":""}"#] {
+        assert_eq!(call(&shared, "POST", "/stop", body).await.status, 200);
+    }
+    assert_eq!(
+        call(&shared, "POST", "/stop?slot=2", r#"{"slot":false}"#)
+            .await
+            .status,
+        200
+    );
+    let mut expected = vec![Call::Stop(Slot::DEFAULT, StopReason::Api); 3];
+    expected.push(Call::Stop(Slot::new(2).unwrap(), StopReason::Api));
+    assert_eq!(fake.calls(), expected);
+}
+
+#[test]
+fn reply_requires_a_consistent_complete_body() {
+    for headers in [
+        "Content-Length: nope",
+        "Content-Length: +2",
+        "Content-Length: 2\r\nContent-Length: 3",
+        "Transfer-Encoding: chunked",
+    ] {
+        let text = format!("HTTP/1.1 200 OK\r\n{headers}\r\n\r\nok");
+        assert!(client::read_reply(&mut text.as_bytes()).is_err());
+    }
+    let no_content = b"HTTP/1.1 204 No Content\r\n\r\n";
+    assert_eq!(client::read_reply(&mut &no_content[..]).unwrap().body, "");
+    let too_large = format!(
+        "HTTP/1.0 200 OK\r\nX: {}\r\n\r\n",
+        "a".repeat(http::MAX_HEAD)
+    );
+    assert!(client::read_reply(&mut too_large.as_bytes()).is_err());
+}
+
+#[test]
+fn incomplete_loopback_answer_is_not_a_success() {
+    use std::io::Read as _;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = ControlUrl::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let timeout = Duration::from_secs(5);
+    let server = std::thread::spawn(move || {
+        let (mut client, _) = listener.accept().unwrap();
+        client.set_read_timeout(Some(timeout)).unwrap();
+        let mut request = Vec::new();
+        let mut buf = [0u8; 256];
+        while !request.ends_with(b"\r\n\r\n") {
+            let n = client.read(&mut buf).unwrap();
+            assert!(n > 0 && request.len() < 4096);
+            request.extend_from_slice(&buf[..n]);
+        }
+        client
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nok")
+            .unwrap();
+    });
+    let err = url.request("GET", "/status", None, timeout).unwrap_err();
+    server.join().unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
 }
 
 /// The app's wiring (API.md): the real manager behind the real control server. The bound port

@@ -120,22 +120,13 @@ pub struct ControlServer {
 }
 
 impl ControlServer {
-    /// Writes a fresh token file, binds the listener (exclusively; an ephemeral port when the
-    /// preferred one is busy and the fallback is allowed), reports the bound port to `ops`,
-    /// writes the endpoint file and starts serving.
+    /// Bind first (exclusively; an ephemeral port when the preferred one is busy and the
+    /// fallback is allowed), then publish the token and endpoint and start serving.
     pub async fn start(
         ops: Arc<dyn ProxyOps>,
         config: ControlConfig,
         cancel: CancellationToken,
     ) -> Result<Self, ServeError> {
-        let token = ControlToken::generate().map_err(ServeError::Token)?;
-        let (dir, written) = (config.dir.clone(), token.clone());
-        let token_file = blocking(move || files::write_token(&dir, &written))
-            .await
-            .map_err(|e| {
-                tracing::warn!(error = %e, "control token write failed");
-                ServeError::Token(e)
-            })?;
         let listener = bind(&config).map_err(|e| {
             tracing::warn!(port = config.port, error = %e, "control listener bind failed");
             e
@@ -147,6 +138,15 @@ impl ControlServer {
                 source,
             })?
             .port();
+        // A failed bind must not overwrite the token of the server already running.
+        let token = ControlToken::generate().map_err(ServeError::Token)?;
+        let (dir, written) = (config.dir.clone(), token.clone());
+        let token_file = blocking(move || files::write_token(&dir, &written))
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = %e, "control token write failed");
+                ServeError::Token(e)
+            })?;
         ops.set_control_port(port);
         let dir = config.dir.clone();
         let endpoint_file =

@@ -16,7 +16,16 @@ pub(crate) async fn stub_proxy(routes: Routes) -> (u16, Arc<Mutex<Vec<String>>>)
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let log = seen.clone();
+    let _task = serve_stub(listener, routes, seen.clone());
+    (port, seen)
+}
+
+/// Bind lifetime is controlled by the test engine: abort and join on confirmed stop.
+pub(crate) fn serve_stub(
+    listener: TcpListener,
+    routes: Routes,
+    log: Arc<Mutex<Vec<String>>>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
             let (routes, log) = (routes.clone(), log.clone());
@@ -42,8 +51,7 @@ pub(crate) async fn stub_proxy(routes: Routes) -> (u16, Arc<Mutex<Vec<String>>>)
                 }
             });
         }
-    });
-    (port, seen)
+    })
 }
 
 /// Plain-HTTP stand-ins for the three services, in the production order.
@@ -164,5 +172,74 @@ fn parses_service_answers() {
     assert_eq!(egress_ip_from(Answer::Json, json), ip("203.0.113.9"));
     for bad in [r#"{"ip":"not-an-ip"}"#, r#"{"ip":7}"#, "<html>", "[]", ""] {
         assert_eq!(egress_ip_from(Answer::Json, bad), None, "{bad}");
+    }
+}
+
+/// A real loopback reply, fixed-length or chunked. A valid-looking prefix must not make
+/// an oversized answer a pass, and a bad service must not spend the route's failure budget.
+async fn sized_answer(size: usize, chunked: bool, fallback: bool) -> Result<ProbeOk, ProbeError> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        for attempt in 0..=u8::from(fallback) {
+            let (mut client, address) = listener.accept().await.unwrap();
+            assert!(address.ip().is_loopback());
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                assert!(request.len() < 4096);
+                request.push(client.read_u8().await.unwrap());
+            }
+            let mut body = if attempt == 0 {
+                b"ip=198.51.100.7\n".to_vec()
+            } else {
+                br#"{"ip":"198.51.100.8"}"#.to_vec()
+            };
+            if attempt == 0 {
+                body.resize(size, b'x');
+            }
+            if chunked {
+                client.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await.unwrap();
+                for chunk in body.chunks(8192) {
+                    let head = format!("{:x}\r\n", chunk.len());
+                    client.write_all(head.as_bytes()).await.unwrap();
+                    client.write_all(chunk).await.unwrap();
+                    client.write_all(b"\r\n").await.unwrap();
+                }
+                let _ = client.write_all(b"0\r\n\r\n").await;
+            } else {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                client.write_all(head.as_bytes()).await.unwrap();
+                // The client may close as soon as the announced size exceeds the budget.
+                let _ = client.write_all(&body).await;
+            }
+        }
+    });
+    let mut config = test_config();
+    config.targets.truncate(if fallback { 2 } else { 1 });
+    let result = probe(port, &config).await;
+    tokio::time::timeout(config.budget, server)
+        .await
+        .unwrap()
+        .unwrap();
+    result
+}
+
+#[tokio::test]
+async fn service_answer_budget_includes_chunked_bodies_and_allows_fallback() {
+    for chunked in [false, true] {
+        let ok = sized_answer(MAX_ANSWER, chunked, false).await.unwrap();
+        assert_eq!(ok.egress_ip.to_string(), "198.51.100.7");
+        let err = sized_answer(MAX_ANSWER + 1, chunked, false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ProbeError::Service("trace.test: answer too large".into())
+        );
+        let ok = sized_answer(MAX_ANSWER + 1, chunked, true).await.unwrap();
+        assert_eq!(ok.egress_ip.to_string(), "198.51.100.8");
     }
 }

@@ -1,6 +1,5 @@
-//! Stopping (spec 3.16, 3.20, 3.28 with B-9, B-18): one slot, every slot, the automatic stop
-//! after the failure budget, and the app exit. A slot is released only once its engine's exit
-//! is confirmed.
+//! Stopping (spec 3.16, 3.20, 3.28 with B-9, B-18): no stop path releases a slot's
+//! engine or port until it has observed the exit of every child.
 use std::sync::Arc;
 
 use futures_util::future::join_all;
@@ -8,43 +7,44 @@ use vpnte_base::types::now_ms;
 
 use super::Inner;
 use super::launch::STOP_TIMEOUT;
-use super::registry::Live;
 use crate::health::{FAILURE_BUDGET, Route};
 use crate::model::{ProxyError, StopReason};
 use crate::slot::Slot;
 
-impl Inner {
-    /// Terminates an engine taken out of `slot`; `false` when its exit was not confirmed.
-    pub(super) async fn terminate(&self, slot: Slot, live: &Live, reason: &str) -> bool {
-        let confirmed = live.engine.terminate(STOP_TIMEOUT).await;
-        if confirmed {
-            tracing::info!(slot = %slot, pid = live.pid, reason, "instance process stopped");
-        } else {
-            tracing::error!(slot = %slot, pid = live.pid, reason, "external proxy engine did not exit");
-        }
-        confirmed
-    }
+/// What to retain after a *confirmed* stop.
+#[derive(Clone, Copy)]
+pub(super) enum Stop {
+    Explicit,
+    Disabled,
+    Failed,
+    Replace { rotating: bool },
+}
 
-    /// Stops `slot` (3.20); the caller holds the slot guard. `preserve` keeps the profile and
-    /// the health (auto-disable). The slot is released only once the engine's exit is
-    /// confirmed (B-18): an engine that does not exit keeps the slot `failed` and its port
-    /// reserved; a retry stops it again.
-    async fn stop_held(&self, slot: Slot, reason: &str, preserve: bool) -> Result<(), ProxyError> {
-        let now = now_ms();
+impl Inner {
+    /// Caller holds the slot guard. Keep the handle in the registry across the wait: even
+    /// if this future is cancelled a later stop still has the exact child to reap.
+    pub(super) async fn stop_held(
+        &self,
+        slot: Slot,
+        reason: &str,
+        mode: Stop,
+    ) -> Result<(), ProxyError> {
         let engine = {
             let mut reg = self.reg.lock();
             let Some(state) = reg.slots.get_mut(&slot) else {
                 return Ok(());
             };
-            if !preserve {
-                // Not ready from this moment: a status read while the engine stops must not
-                // offer the route.
-                state.route = Route::stopped(now);
+            match mode {
+                Stop::Explicit => state.route = Route::stopped(now_ms()),
+                Stop::Replace { rotating } => state.route.begin(rotating),
+                Stop::Disabled | Stop::Failed => {}
             }
-            state.live.as_ref().map(|live| {
+            let engine = state.live.as_ref().map(|live| {
                 live.cancel.cancel();
                 (live.engine.clone(), live.pid)
-            })
+            });
+            self.publish(&reg);
+            engine
         };
         if let Some((engine, pid)) = engine
             && !engine.terminate(STOP_TIMEOUT).await
@@ -52,21 +52,23 @@ impl Inner {
             tracing::error!(slot = %slot, pid, reason, "external proxy engine did not exit");
             let mut reg = self.reg.lock();
             if let Some(state) = reg.slots.get_mut(&slot) {
+                let now = now_ms();
                 state
                     .route
-                    .process_failed("engine did not exit".into(), now_ms());
-                state.updated_at = Some(now_ms());
+                    .process_failed("engine did not exit".into(), now);
+                state.updated_at = Some(now);
             }
             self.publish(&reg);
             return Err(ProxyError::Engine("engine did not exit".into()));
         }
-        let mut guard = self.reg.lock();
-        let reg = &mut *guard;
+        let mut reg = self.reg.lock();
         if let Some(state) = reg.slots.get_mut(&slot) {
             state.take_live();
-            state.configured = false;
-            state.port = None;
-            if !preserve {
+            if matches!(mode, Stop::Explicit | Stop::Disabled) {
+                state.configured = false;
+                state.port = None;
+            }
+            if matches!(mode, Stop::Explicit) {
                 state.profile = None;
                 state.auto_disabled = false;
                 state.country_query = None;
@@ -74,34 +76,46 @@ impl Inner {
             }
             state.updated_at = Some(now_ms());
         }
-        self.publish(reg);
+        self.publish(&reg);
         tracing::info!(slot = %slot, reason, "slot stopped");
         Ok(())
+    }
+
+    /// The listener failed or one child exited. Reap any sibling, but never a replacement.
+    pub(super) async fn reap_failed(self: Arc<Self>, slot: Slot, generation: u64) {
+        let _guard = self.lock_slot(slot).await;
+        let failed = self.reg.lock().slots.get(&slot).is_some_and(|s| {
+            s.generation == generation && s.live.as_ref().is_some_and(|l| l.cancel.is_cancelled())
+        });
+        if failed && let Err(err) = self.stop_held(slot, "failure", Stop::Failed).await {
+            tracing::warn!(slot = %slot, error = %err, "failed slot still needs cleanup");
+        }
     }
 
     /// `POST /stop`, the UI stop button.
     pub(super) async fn stop_op(&self, slot: Slot, reason: StopReason) -> Result<(), ProxyError> {
         let _guard = self.lock_slot(slot).await;
-        self.stop_held(slot, reason.as_str(), false).await
+        self.stop_held(slot, reason.as_str(), Stop::Explicit).await
     }
 
-    /// Stops every slot (B-9): UI "stop all", main VPN disconnect.
-    pub(super) async fn stop_all_op(&self, reason: StopReason) {
+    /// Bulk stops wait for in-flight starts and try every slot even if an exit times out.
+    pub(super) async fn stop_all_op(&self, reason: &str) -> Result<(), ProxyError> {
+        let _exclusive = self.starts.write().await;
         let slots: Vec<Slot> = {
             let reg = self.reg.lock();
             let listed = reg.slots.iter().filter(|(_, s)| s.is_listed());
             listed.map(|(slot, _)| *slot).collect()
         };
-        for slot in slots {
+        let stopped = join_all(slots.into_iter().map(|slot| async move {
             let _guard = self.lock_slot(slot).await;
-            if let Err(err) = self.stop_held(slot, reason.as_str(), false).await {
-                tracing::warn!(slot = %slot, error = %err, "external proxy not stopped");
-            }
+            self.stop_held(slot, reason, Stop::Explicit).await
+        }))
+        .await;
+        if let Some(err) = stopped.into_iter().find_map(Result::err) {
+            return Err(err);
         }
-        tracing::info!(
-            reason = reason.as_str(),
-            "all external proxy instances stopped"
-        );
+        tracing::info!(reason, "all external proxy instances stopped");
+        Ok(())
     }
 
     /// The failure budget of `generation` is spent (3.16): the slot is stopped and marked
@@ -133,37 +147,16 @@ impl Inner {
             self.publish(reg);
         }
         let reason = "health failure budget exhausted";
-        if let Err(err) = self.stop_held(slot, reason, true).await {
+        if let Err(err) = self.stop_held(slot, reason, Stop::Disabled).await {
             tracing::warn!(slot = %slot, error = %err, "auto-disabled slot not stopped");
         }
     }
 
-    /// App exit: no new start, every engine stopped.
+    /// App exit: disallow further starts; a second shutdown retries unconfirmed children.
     pub(super) async fn shutdown(&self) {
         self.closing.cancel();
-        let lives: Vec<(Slot, Live)> = {
-            let mut guard = self.reg.lock();
-            let reg = &mut *guard;
-            reg.closed = true;
-            let now = now_ms();
-            let lives = reg
-                .slots
-                .iter_mut()
-                .filter_map(|(slot, state)| {
-                    state.configured = false;
-                    state.port = None;
-                    state.route = Route::stopped(now);
-                    state.take_live().map(|live| (*slot, live))
-                })
-                .collect();
-            self.publish(reg);
-            lives
-        };
-        join_all(
-            lives
-                .iter()
-                .map(|(slot, live)| self.terminate(*slot, live, "shutdown")),
-        )
-        .await;
+        if let Err(err) = self.stop_all_op("shutdown").await {
+            tracing::error!(error = %err, "external proxy shutdown incomplete");
+        }
     }
 }

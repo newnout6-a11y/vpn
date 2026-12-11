@@ -8,14 +8,76 @@ use std::sync::Arc;
 use tokio::sync::oneshot;
 use vpnte_base::types::{Engine as EngineKind, now_ms};
 
-use super::launch::{self, STOP_TIMEOUT};
+use super::launch;
 use super::pick::{Want, matches_country, pick};
-use super::registry::{Assigned, Registry};
+use super::registry::{Assigned, Live, Registry, SlotState};
 use super::run::LoopCmd;
+use super::stop::Stop;
 use super::{Inner, ProxyProfile};
 use crate::health::ms;
-use crate::model::{Action, ProxyError, StartRequest};
+use crate::model::{Action, Lifecycle, ProxyError, StartRequest};
 use crate::slot::Slot;
+
+/// The old listener still owns its port while a replacement is prepared. A different target
+/// port is reserved too, but never leaked when preparation fails or the caller goes away.
+struct Reservation<'a> {
+    inner: &'a Inner,
+    slot: Slot,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        let mut reg = self.inner.reg.lock();
+        if let Some(state) = reg.slots.get_mut(&self.slot) {
+            state.pending_port = None;
+            // An aborted prepare / launch must not keep an empty slot "starting" forever.
+            // A live previous generation whose preparation failed keeps its exact state.
+            if matches!(
+                state.route.lifecycle,
+                Lifecycle::Starting | Lifecycle::Rotating
+            ) && state
+                .live
+                .as_ref()
+                .is_none_or(|live| live.cancel.is_cancelled())
+            {
+                let now = now_ms();
+                state.route.process_failed("start cancelled".into(), now);
+                state.updated_at = Some(now);
+                self.inner.publish(&reg);
+            }
+        }
+    }
+}
+
+/// Assign only after the old generation has been retired, or immediately for an empty slot.
+fn assign(
+    state: &mut SlotState,
+    picked: &ProxyProfile,
+    port: u16,
+    country: Option<String>,
+    req: &StartRequest,
+) {
+    state.configured = true;
+    state.port = Some(port);
+    state.profile = Some(Assigned {
+        id: picked.id.clone(),
+        name: picked.name.clone(),
+        country: picked.country.clone(),
+    });
+    state.country_query = country;
+    state.auto_disabled = false;
+    state.generation += 1;
+    if req.action == Action::Rotate {
+        let reason = req
+            .rotate_reason
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default();
+        let reason = if reason.is_empty() { "manual" } else { reason };
+        state.last_rotate_reason = Some(reason.to_owned());
+    }
+    state.updated_at = Some(now_ms());
+}
 
 impl Inner {
     /// Start, rotate or connect `slot` (3.21). The caller holds the slot guard. A start of a
@@ -44,11 +106,10 @@ impl Inner {
         let profiles = self.source.profiles();
         let active_vpn = self.source.active_vpn_profile_id();
         let choice = self.source.engine_choice();
-        let now = now_ms();
-        let (generation, port, picked, old) = {
+        let (port, picked, country, replacing) = {
             let mut guard = self.reg.lock();
             let reg = &mut *guard;
-            if reg.closed {
+            if self.closing.is_cancelled() {
                 return Err(ProxyError::Unavailable(
                     "external proxies are shutting down".into(),
                 ));
@@ -62,7 +123,12 @@ impl Inner {
                 return Ok(());
             }
             let port = req.port.or(own_port).unwrap_or_else(|| slot.default_port());
-            self.check_port(reg, slot, port, own_port)?;
+            self.check_port(
+                reg,
+                slot,
+                port,
+                own_port.filter(|_| state.is_some_and(|s| s.live.is_some())),
+            )?;
             // An explicit (even empty) country replaces the sticky filter.
             let country = req.country.clone().or(sticky);
             let filter = country.as_deref().unwrap_or_default();
@@ -80,42 +146,49 @@ impl Inner {
             let picked = pick(&usable, want, &used, active_vpn.as_deref())
                 .ok_or_else(|| no_profile(explicit, filter))?;
             let state = reg.slots.entry(slot).or_default();
-            state.configured = true;
-            state.port = Some(port);
-            state.profile = Some(Assigned {
-                id: picked.id.clone(),
-                name: picked.name.clone(),
-                country: picked.country.clone(),
-            });
-            state.country_query = country;
-            state.auto_disabled = false;
-            state.generation += 1;
-            state.route.begin(action == Action::Rotate);
-            if action == Action::Rotate {
-                let reason = req
-                    .rotate_reason
-                    .as_deref()
-                    .map(str::trim)
-                    .unwrap_or_default();
-                let reason = if reason.is_empty() { "manual" } else { reason };
-                state.last_rotate_reason = Some(reason.to_owned());
+            let replacing = state.live.is_some();
+            if replacing {
+                state.pending_port = Some(port);
+            } else {
+                state.route.begin(action == Action::Rotate);
+                assign(state, picked, port, country.clone(), req);
+                self.publish(reg);
             }
-            state.updated_at = Some(now);
-            let old = state.take_live();
-            let generation = state.generation;
-            self.publish(reg);
-            (generation, port, picked.clone(), old)
+            (port, picked, country, replacing)
         };
+        let _reservation = Reservation { inner: self, slot };
         let reason = match action {
             Action::Start => "start",
             Action::Rotate => "rotate",
             Action::Connect => "connect",
         };
-        let choice = choice.for_profile(&picked);
-        let prepared = launch::prepare(&picked.profile, port, choice, &self.names).await;
-        if let Some(old) = old {
-            // Replaced only now that the new config is built and its endpoint resolved.
-            self.terminate(slot, &old, "replace").await;
+        let choice = choice.for_profile(picked);
+        let prepared = tokio::select! {
+            biased;
+            () = self.closing.cancelled() => Err(ProxyError::Unavailable("external proxies are shutting down".into())),
+            plan = launch::prepare(&picked.profile, port, choice, &self.names) => plan,
+        };
+        // A refusal or DNS failure must not disturb a working route, its health tasks, or its
+        // previous identity. Likewise, an unconfirmed exit never permits a second launch.
+        if replacing {
+            prepared.as_ref().map_err(Clone::clone)?;
+            self.stop_held(
+                slot,
+                "replace",
+                Stop::Replace {
+                    rotating: action == Action::Rotate,
+                },
+            )
+            .await?;
+            let mut reg = self.reg.lock();
+            let state = reg.slots.entry(slot).or_default();
+            assign(state, picked, port, country, req);
+            self.publish(&reg);
+        }
+        if self.closing.is_cancelled() {
+            return Err(ProxyError::Unavailable(
+                "external proxies are shutting down".into(),
+            ));
         }
         let started = match prepared {
             Ok(plan) => {
@@ -129,52 +202,38 @@ impl Inner {
                 let started = self.launcher.start(plan, &self.closing).await;
                 started.map(|engine| (engine, kind, notice))
             }
-            Err(err) => Err(err),
+            Err(err) => Err(err.into()),
         };
-        let stale = {
-            let mut reg = self.reg.lock();
-            let current = !reg.closed
-                && reg
-                    .slots
-                    .get(&slot)
-                    .is_some_and(|s| s.generation == generation && s.configured);
-            match started {
-                Ok((engine, kind, notice)) if current => {
-                    let pid = engine.pid();
-                    let live = self.go_live(slot, generation, port, engine, kind, notice);
-                    let now = now_ms();
-                    let state = reg.slots.entry(slot).or_default();
-                    state.live = Some(live);
-                    state.started_at = Some(now);
-                    state.route.next_check_at = Some(now + ms(self.timing.first(slot)));
-                    state.updated_at = Some(now);
-                    self.publish(&reg);
-                    tracing::info!(slot = %slot, pid, port, profile = %picked.id, reason,
-                        "instance started");
-                    None
+        // A bulk stop (including shutdown) waits for the start gate. Even a launch racing a
+        // cancellation publishes its handle so that cleanup can confirm or retry its exit.
+        let mut reg = self.reg.lock();
+        let state = reg.slots.entry(slot).or_default();
+        let now = now_ms();
+        state.updated_at = Some(now);
+        match started {
+            Ok((engine, kind, notice)) => {
+                let pid = engine.pid();
+                state.live = Some(self.go_live(slot, state.generation, port, engine, kind, notice));
+                state.started_at = Some(now);
+                state.route.next_check_at = Some(now.saturating_add(ms(self.timing.first(slot))));
+                self.publish(&reg);
+                if self.closing.is_cancelled() {
+                    return Err(ProxyError::Unavailable(
+                        "external proxies are shutting down".into(),
+                    ));
                 }
-                Ok((engine, ..)) => Some(engine),
-                Err(err) => {
-                    if current && let Some(state) = reg.slots.get_mut(&slot) {
-                        state
-                            .route
-                            .process_failed(err.detail().to_owned(), now_ms());
-                        state.updated_at = Some(now_ms());
-                        self.publish(&reg);
-                    }
-                    tracing::warn!(slot = %slot, profile = %picked.id, reason, error = %err,
-                        "instance start failed");
-                    return Err(err);
-                }
+                tracing::info!(slot = %slot, pid, port, profile = %picked.id, reason, "instance started");
+                Ok(())
             }
-        };
-        match stale {
-            None => Ok(()),
-            Some(engine) => {
-                engine.terminate(STOP_TIMEOUT).await;
-                Err(ProxyError::Conflict(format!(
-                    "Slot {slot} was stopped while it started"
-                )))
+            Err(failure) => {
+                if let Some((engine, kind)) = failure.retained {
+                    state.live = Some(Live::retained(engine, kind));
+                }
+                let err = failure.error;
+                state.route.process_failed(err.detail().to_owned(), now);
+                self.publish(&reg);
+                tracing::warn!(slot = %slot, profile = %picked.id, reason, error = %err, "instance start failed");
+                Err(err)
             }
         }
     }
@@ -210,6 +269,11 @@ impl Inner {
     pub(super) async fn start_op(self: &Arc<Self>, req: StartRequest) -> Result<Slot, ProxyError> {
         let slot = req.slot.unwrap_or(Slot::DEFAULT);
         let _guard = self.lock_slot(slot).await;
+        if self.closing.is_cancelled() {
+            return Err(ProxyError::Unavailable(
+                "external proxies are shutting down".into(),
+            ));
+        }
         if req.action != Action::Rotate {
             self.start_held(slot, &req).await?;
             return Ok(slot);

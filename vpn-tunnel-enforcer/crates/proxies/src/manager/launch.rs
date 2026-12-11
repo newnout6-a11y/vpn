@@ -194,18 +194,46 @@ impl From<ExitInfo> for Exit {
     }
 }
 
+/// Cleanup is also needed for a partial start (e.g. Xray started but sing-box failed).
+#[async_trait::async_trait]
+pub(crate) trait OwnedEngine: Send + Sync {
+    fn pid(&self) -> u32;
+    /// Terminates every child; `false` when an exit was not confirmed within `within`.
+    async fn terminate(&self, within: Duration) -> bool;
+}
+
 /// A running slot engine: sing-box, plus the Xray child of an Xray profile. Dropping it kills
 /// every child (each runs in its own kill-on-close Job).
 #[async_trait::async_trait]
-pub(crate) trait Engine: Send + Sync {
-    /// Process id of the sing-box child.
-    fn pid(&self) -> u32;
+pub(crate) trait Engine: OwnedEngine {
     /// Resolves once any child of the slot has exited.
     async fn exited(&self) -> Exit;
     /// Raw sing-box output lines. They may hold secrets: never log one unredacted.
     fn lines(&self) -> broadcast::Receiver<Arc<str>>;
-    /// Terminates every child; `false` when an exit was not confirmed within `within`.
-    async fn terminate(&self, within: Duration) -> bool;
+}
+
+/// Unlike a rejected plan, a failed launch may have live children after its cleanup budget.
+pub(crate) struct LaunchError {
+    pub error: ProxyError,
+    pub retained: Option<(Arc<dyn OwnedEngine>, EngineKind)>,
+}
+
+impl From<ProxyError> for LaunchError {
+    fn from(error: ProxyError) -> Self {
+        Self {
+            error,
+            retained: None,
+        }
+    }
+}
+
+impl LaunchError {
+    pub(super) fn retained(engine: Arc<dyn OwnedEngine>, kind: EngineKind) -> Self {
+        Self {
+            error: ProxyError::Engine("engine did not exit".into()),
+            retained: Some((engine, kind)),
+        }
+    }
 }
 
 /// What touches the machine when a slot starts; tests replace it with a scripted one.
@@ -218,7 +246,7 @@ pub(crate) trait Launch: Send + Sync {
         &self,
         plan: Plan,
         cancel: &CancellationToken,
-    ) -> Result<Arc<dyn Engine>, ProxyError>;
+    ) -> Result<Arc<dyn Engine>, LaunchError>;
 }
 
 /// The bundled engines in the resources directory.
@@ -239,13 +267,18 @@ impl Engines {
         &self,
         plan: XrayPlan,
         cancel: &CancellationToken,
-    ) -> Result<XrayChild, ProxyError> {
+    ) -> Result<XrayChild, LaunchError> {
         let (events_tx, events) = mpsc::channel(4);
         // No log file: the per-slot child must not rotate the main tunnel's `xray-a.log`.
         let mut sup = XraySupervisor::new(self.xray.clone(), None, events_tx);
-        sup.start(XraySlot::A, plan.endpoint, plan.launch, cancel)
+        if let Err(e) = sup
+            .start(XraySlot::A, plan.endpoint, plan.launch, cancel)
             .await
-            .map_err(|e| ProxyError::Engine(format!("xray did not start: {e}")))?;
+        {
+            // start already tried to reap. A retained instance means its exit is unknown.
+            let error = ProxyError::Engine(format!("xray did not start: {e}"));
+            return Err(partial_failure(error, sup));
+        }
         Ok(XrayChild {
             sup: tokio::sync::Mutex::new(sup),
             events: tokio::sync::Mutex::new(events),
@@ -265,23 +298,69 @@ impl Launch for Engines {
         &self,
         plan: Plan,
         cancel: &CancellationToken,
-    ) -> Result<Arc<dyn Engine>, ProxyError> {
+    ) -> Result<Arc<dyn Engine>, LaunchError> {
         let xray = match plan.xray {
             Some(xray) => Some(self.start_xray(xray, cancel).await?),
             None => None,
         };
         // No log file either (it would rotate the main tunnel's `sing-box.log`); the manager
         // logs the slot's lines itself, rate-limited and redacted.
-        let singbox = SingBoxProcess::spawn(&self.singbox, &plan.singbox, None)
-            .map_err(|e| ProxyError::Engine(format!("sing-box could not be started: {e}")))?;
+        let singbox = match SingBoxProcess::spawn(&self.singbox, &plan.singbox, None) {
+            Ok(child) => child,
+            Err(e) => {
+                let error = ProxyError::Engine(format!("sing-box could not be started: {e}"));
+                if let Some(child) = xray {
+                    let mut sup = child.sup.into_inner();
+                    if sup.stop(XraySlot::A).await.is_err() {
+                        return Err(partial_failure(error, sup));
+                    }
+                }
+                return Err(error.into());
+            }
+        };
         let running = Running { singbox, xray };
         match running.ready(plan.port, cancel).await {
             Ok(()) => Ok(Arc::new(running)),
-            Err(err) => {
-                running.terminate(STOP_TIMEOUT).await;
-                Err(err)
+            Err(err) if running.terminate(STOP_TIMEOUT).await => Err(err.into()),
+            Err(_) => {
+                let kind = if running.xray.is_some() {
+                    EngineKind::Xray
+                } else {
+                    EngineKind::SingBox
+                };
+                Err(LaunchError::retained(Arc::new(running), kind))
             }
         }
+    }
+}
+
+/// Only Xray managed to spawn. Keep its supervisor if cleanup timed out.
+fn partial_failure(error: ProxyError, sup: XraySupervisor) -> LaunchError {
+    match sup.status(XraySlot::A).pid {
+        Some(pid) => LaunchError::retained(
+            Arc::new(PendingXray {
+                pid,
+                sup: tokio::sync::Mutex::new(sup),
+            }),
+            EngineKind::Xray,
+        ),
+        None => error.into(),
+    }
+}
+
+struct PendingXray {
+    pid: u32,
+    sup: tokio::sync::Mutex<XraySupervisor>,
+}
+
+#[async_trait::async_trait]
+impl OwnedEngine for PendingXray {
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    async fn terminate(&self, _within: Duration) -> bool {
+        self.sup.lock().await.stop(XraySlot::A).await.is_ok()
     }
 }
 
@@ -354,10 +433,6 @@ pub(super) fn code_text(code: Option<i32>) -> String {
 
 #[async_trait::async_trait]
 impl Engine for Running {
-    fn pid(&self) -> u32 {
-        self.singbox.pid()
-    }
-
     async fn exited(&self) -> Exit {
         let mut singbox = self.singbox.exit_watch();
         let Some(xray) = &self.xray else {
@@ -375,6 +450,13 @@ impl Engine for Running {
 
     fn lines(&self) -> broadcast::Receiver<Arc<str>> {
         self.singbox.subscribe_lines()
+    }
+}
+
+#[async_trait::async_trait]
+impl OwnedEngine for Running {
+    fn pid(&self) -> u32 {
+        self.singbox.pid()
     }
 
     async fn terminate(&self, within: Duration) -> bool {

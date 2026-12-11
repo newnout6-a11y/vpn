@@ -10,8 +10,10 @@ use super::{Aggregate, Health, InstanceStatus, Lifecycle};
 /// How long a confirmed egress IP counts as fresh (wire contract; the manager re-probes sooner).
 pub const FRESH_WINDOW_MS: UnixMs = 60_000;
 
-fn fresh(at: Option<UnixMs>, now: UnixMs) -> bool {
-    at.is_some_and(|t| now - t < FRESH_WINDOW_MS)
+/// A clock rollback makes a sample untrustworthy, not indefinitely fresh.
+pub(crate) fn fresh(at: Option<UnixMs>, now: UnixMs) -> bool {
+    at.and_then(|t| now.checked_sub(t))
+        .is_some_and(|age| (0..FRESH_WINDOW_MS).contains(&age))
 }
 
 /// A healthy route at `now`: its engine runs, it is `ready` + `healthy` and its egress IP was
@@ -114,6 +116,23 @@ mod tests {
     use crate::test_support::healthy_instance;
 
     const NOW: UnixMs = 1_762_800_000_000;
+
+    #[test]
+    fn future_samples_are_not_ready_or_counted_as_collisions() {
+        for (now, at) in [(NOW, NOW + 1), (i64::MAX, i64::MIN), (i64::MIN, i64::MAX)] {
+            let mut list = vec![
+                healthy_instance(1, "198.51.100.10", NOW),
+                healthy_instance(2, "198.51.100.10", NOW),
+            ];
+            for (route, timestamp) in list.iter_mut().zip([now, at]) {
+                route.last_success_at = Some(timestamp);
+                route.egress_checked_at = Some(timestamp);
+            }
+            derive_readiness(&mut list, now);
+            assert!(list[0].ready && !list[1].ready);
+            assert_eq!(Aggregate::of(&list, now).duplicate_egress, 0);
+        }
+    }
 
     /// Spec external-proxy §7.7: 30 distinct fresh egress IPs make 30 ready routes, and the
     /// aggregate counts all of them.

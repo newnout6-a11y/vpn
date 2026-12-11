@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -16,7 +16,7 @@ use vpnte_base::types::{ClientDevice, EnginePref};
 use vpnte_base::{AppError, AppResult, ErrorKind};
 use vpnte_profiles::model::{Kind, Profile};
 
-use super::launch::{Engine, Engines, Exit, Launch, Plan};
+use super::launch::{Engine, Engines, Exit, Launch, LaunchError, OwnedEngine, Plan};
 use super::{EngineChoice, ProfileSource, ProxyManager, ProxyProfile};
 use crate::health::Timing;
 use crate::model::{
@@ -60,6 +60,10 @@ impl ProfileSource for FakeSource {
 /// An engine that runs until told otherwise.
 pub(super) struct FakeEngine {
     pid: u32,
+    refuse_stop: AtomicBool,
+    stop_attempts: AtomicU32,
+    stop_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    service: Mutex<Option<tokio::task::JoinHandle<()>>>,
     exit: watch::Sender<Option<Exit>>,
     lines: broadcast::Sender<Arc<str>>,
 }
@@ -80,9 +84,6 @@ impl FakeEngine {
 
 #[async_trait::async_trait]
 impl Engine for FakeEngine {
-    fn pid(&self) -> u32 {
-        self.pid
-    }
     async fn exited(&self) -> Exit {
         let mut rx = self.exit.subscribe();
         let exit = rx.wait_for(Option::is_some).await;
@@ -94,7 +95,27 @@ impl Engine for FakeEngine {
     fn lines(&self) -> broadcast::Receiver<Arc<str>> {
         self.lines.subscribe()
     }
+}
+
+#[async_trait::async_trait]
+impl OwnedEngine for FakeEngine {
+    fn pid(&self) -> u32 {
+        self.pid
+    }
     async fn terminate(&self, _within: Duration) -> bool {
+        let gate = self.stop_gate.lock().take();
+        self.stop_attempts.fetch_add(1, Ordering::SeqCst);
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+        if self.refuse_stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        let service = self.service.lock().take();
+        if let Some(task) = service {
+            task.abort();
+            let _ = task.await;
+        }
         self.exit.send_if_modified(|e| {
             let first = e.is_none();
             if first {
@@ -117,6 +138,10 @@ pub(super) struct FakeLaunch {
     pub busy_ports: Mutex<HashSet<u16>>,
     pub fail_next: Mutex<Option<ProxyError>>,
     next_pid: AtomicU32,
+    retain_next: AtomicBool,
+    launch_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    listener: Mutex<Option<TcpListener>>,
+    requests: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeLaunch {
@@ -140,20 +165,42 @@ impl Launch for FakeLaunch {
         &self,
         plan: Plan,
         _cancel: &CancellationToken,
-    ) -> Result<Arc<dyn Engine>, ProxyError> {
+    ) -> Result<Arc<dyn Engine>, LaunchError> {
         if let Some(err) = self.fail_next.lock().take() {
-            return Err(err);
+            return Err(err.into());
         }
         self.configs
             .lock()
             .push(serde_json::from_slice(&plan.singbox).unwrap());
+        let gate = self.launch_gate.lock().take();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
         let pid = 4000 + self.next_pid.fetch_add(1, Ordering::SeqCst);
+        let service = self.listener.lock().take().map(|listener| {
+            assert_eq!(listener.local_addr().unwrap().port(), plan.port);
+            crate::probe::tests::serve_stub(
+                listener,
+                vec![("http://trace.test", Some((200, "ip=198.51.100.88\n")))],
+                self.requests.clone(),
+            )
+        });
         let engine = Arc::new(FakeEngine {
+            service: Mutex::new(service),
             pid,
+            refuse_stop: AtomicBool::new(false),
+            stop_attempts: AtomicU32::new(0),
+            stop_gate: Mutex::new(None),
             exit: watch::channel(None).0,
             lines: broadcast::channel(64).0,
         });
         self.engines.lock().push(engine.clone());
+        if self.retain_next.swap(false, Ordering::SeqCst) {
+            return Err(LaunchError::retained(
+                engine,
+                vpnte_base::types::Engine::SingBox,
+            ));
+        }
         Ok(engine)
     }
 }
@@ -610,7 +657,7 @@ async fn stop_all_stops_every_slot() {
     let r = rig(samples(3), slow_timing());
     let ids = (1..=3).map(|n| format!("profile-{n}")).collect();
     assert_eq!(r.manager.start_profiles(ids).await.started.len(), 3);
-    let status = r.manager.stop_all(StopReason::Ui).await;
+    let status = r.manager.stop_all(StopReason::Ui).await.unwrap();
     assert!(status.instances.is_empty() && !status.instance.running);
     assert!(r.manager.instances().await.instances.is_empty());
 }
@@ -1128,3 +1175,5 @@ async fn a_dropped_tls_spoof_stays_on_the_slot_row() {
     let stopped = r.manager.stop(slot(1), StopReason::Ui).await.unwrap();
     assert_eq!(stopped.instance.notice, None);
 }
+
+mod replacement;

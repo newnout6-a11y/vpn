@@ -40,7 +40,7 @@ match ControlServer::start(ops.clone(), ControlConfig::from_env(&dirs.root), shu
 let mut rx = manager.snapshot();               // UI state (watch), see `ProxySnapshot`
 ops.add("profile-id".into()).await?;           // UI "+": lowest free slot
 ops.rotate(slot, None).await?;                 // UI rotate button
-ops.stop_all(StopReason::VpnStop).await;      // main VPN disconnected: every slot stops
+ops.stop_all(StopReason::VpnStop).await?;      // main VPN disconnected: every slot stops
 manager.shutdown().await;                      // app exit: every slot stopped, later starts refused
 ```
 
@@ -168,7 +168,7 @@ pub trait ProxyOps: Send + Sync {
     async fn start_profiles(&self, profile_ids: Vec<String>) -> BatchStartResult; // Servers page, never the VPN's
     async fn prewarm(&self, count: u64, country: Option<String>) -> Result<PrewarmResult, ProxyError>;
     async fn stop(&self, slot: Slot, reason: StopReason) -> Result<ProxyStatus, ProxyError>;
-    async fn stop_all(&self, reason: StopReason) -> ProxyStatus;                  // every slot; slot 1's status
+    async fn stop_all(&self, reason: StopReason) -> Result<ProxyStatus, ProxyError>; // tries every slot
 }
 ```
 
@@ -180,6 +180,11 @@ A start's port must not be the control API's or another slot's and must be binda
 stop asks the engines to end (CTRL_BREAK; sing-box and the Xray child at once), kills them after 3 s and waits
 up to 3 s more; an exit that is still not confirmed fails with 500 "engine did not exit": the slot stays `failed` with its
 port reserved, a plain `start` of it is then the idempotent no-op, and `stop` or `rotate` retries (B-18).
+An incompatible replacement or a failed endpoint lookup leaves the old slot running unchanged. Once
+the plan is ready, a successful stop of **both** old children is required before switching identities.
+After that point a failed spawn cannot resurrect the previous process. Any unconfirmed children from
+a partial start remain attached to the failed slot for cleanup. `stop_all` waits for in-flight starts
+and attempts all slots before returning the first error; a second shutdown retries incomplete exits.
 
 ## `config` — sing-box config of one slot
 
@@ -215,6 +220,9 @@ answer without an address is `Service`, except a 5xx over plain HTTP, where the 
 own "bad gateway"), which is `Transport`. Through the HTTPS tunnel (all three default services) a refused CONNECT
 is already a request error, so any status there came from the service over a working route. The first valid IP
 wins; otherwise the probe is `Transport` only when no service answered at all, else `Service`.
+An answer larger than 64 KiB after decoding is a `Service` failure: try the next service without
+charging the route's failure budget. Future-dated health samples are stale after a clock rollback;
+reading `/instances` queues a fresh probe.
 
 ## `health` — per-slot health state machine (pure: no I/O, no clock)
 
@@ -337,7 +345,10 @@ Endpoints (optional prefix `/api/external-proxy`; `?format=text` or `?text=1` = 
 a JSON 404 `not-found` for GET (no token needed: nothing is served there); a malformed request is 400
 `bad-request`; a panicking operation is 500. The client gets 10 s to send its request and 10 s to take the
 answer; the operation itself has no deadline (a rotate or prewarm takes seconds). One request per connection,
-≤ 64 connections at once.
+≤ 64 connections at once. The request head is limited to 16 KiB including the terminating CRLF pair.
+For `slot`, query takes precedence over JSON; missing, null and empty keep the old slot 1 default.
+Boolean, array and object values fail with HTTP 400 before dispatch. The CLI rejects an incomplete
+declared response body rather than treating an early EOF after 2xx as success.
 
 `control::client` (blocking `std::net`, used by the CLI):
 

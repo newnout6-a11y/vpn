@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 /// Request line plus headers may not exceed this.
-const MAX_HEAD: usize = 16 * 1024;
+pub(super) const MAX_HEAD: usize = 16 * 1024;
 /// Largest accepted request body (old limit).
 pub(super) const MAX_BODY: usize = 64 * 1024;
 /// How long a closing connection is drained so unread input does not turn into a TCP reset
@@ -152,6 +152,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
     pub async fn read_head(&mut self) -> Result<Head, ReadError> {
         loop {
             if let Some(end) = find(&self.buf, b"\r\n\r\n") {
+                if end + 4 > MAX_HEAD {
+                    return Err(ReadError::Malformed);
+                }
                 let raw: Vec<u8> = self.buf.drain(..end + 4).collect();
                 return parse_head(&raw[..end]).ok_or(ReadError::Malformed);
             }
@@ -244,6 +247,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
     async fn line(&mut self) -> Result<Vec<u8>, ReadError> {
         loop {
             if let Some(end) = find(&self.buf, b"\r\n") {
+                if end + 2 > MAX_HEAD {
+                    return Err(ReadError::Malformed);
+                }
                 let mut line: Vec<u8> = self.buf.drain(..end + 2).collect();
                 line.truncate(end);
                 return Ok(line);

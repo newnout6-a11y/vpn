@@ -71,8 +71,9 @@ pub trait ProxyOps: Send + Sync {
     /// Stops one slot (`POST /stop`, UI stop button).
     async fn stop(&self, slot: Slot, reason: StopReason) -> Result<ProxyStatus, ProxyError>;
 
-    /// Stops every slot (UI "stop all", main VPN disconnect); returns slot 1's status.
-    async fn stop_all(&self, reason: StopReason) -> ProxyStatus;
+    /// Attempts every slot (UI "stop all", main VPN disconnect); unconfirmed exits fail
+    /// the operation and remain visible for retry. On success returns slot 1's status.
+    async fn stop_all(&self, reason: StopReason) -> Result<ProxyStatus, ProxyError>;
 }
 
 #[cfg(test)]

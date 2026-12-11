@@ -137,6 +137,11 @@ impl Inner {
         country: Option<String>,
     ) -> Result<PrewarmResult, ProxyError> {
         let _batch = self.batch.lock().await;
+        if self.closing.is_cancelled() {
+            return Err(ProxyError::Unavailable(
+                "external proxies are shutting down".into(),
+            ));
+        }
         let filter = country.as_deref().unwrap_or_default();
         let profiles = self.source.profiles();
         let active_vpn = self.source.active_vpn_profile_id();

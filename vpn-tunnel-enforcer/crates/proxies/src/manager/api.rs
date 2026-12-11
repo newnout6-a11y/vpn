@@ -4,10 +4,11 @@ use vpnte_base::types::now_ms;
 use super::pick::matches_country;
 use super::run::LoopCmd;
 use super::{ProxyManager, ProxyProfile};
+use crate::model::ready::fresh;
 use crate::model::{
-    Aggregate, BatchStartResult, FRESH_WINDOW_MS, GroupHealth, InstanceStatus, Instances,
-    InstancesBatch, PrewarmResult, ProfileRow, ProxyError, ProxyOps, ProxyStatus, StartRequest,
-    StopReason, Unlimited, prewarm_count,
+    Aggregate, BatchStartResult, GroupHealth, InstanceStatus, Instances, InstancesBatch,
+    PrewarmResult, ProfileRow, ProxyError, ProxyOps, ProxyStatus, StartRequest, StopReason,
+    Unlimited, prewarm_count,
 };
 use crate::slot::Slot;
 
@@ -33,10 +34,7 @@ impl ProxyOps for ProxyManager {
             // Kept from the old API: reading the list re-probes running slots not checked for
             // a minute (it is also what heals a parked slot whose exit came back).
             for state in reg.slots.values() {
-                let stale = state
-                    .route
-                    .last_checked_at
-                    .is_none_or(|at| now - at >= FRESH_WINDOW_MS);
+                let stale = !fresh(state.route.last_checked_at, now);
                 if let Some(live) = state.live.as_ref().filter(|_| stale) {
                     let _ = live.probes.send(LoopCmd::Probe(None));
                 }
@@ -104,16 +102,19 @@ impl ProxyOps for ProxyManager {
     }
 
     async fn start(&self, req: StartRequest) -> Result<ProxyStatus, ProxyError> {
+        let _start = self.inner.starts.read().await;
         let slot = self.inner.start_op(req).await?;
         Ok(self.inner.proxy_status(slot))
     }
 
     async fn add(&self, profile_id: String) -> Result<ProxyStatus, ProxyError> {
+        let _start = self.inner.starts.read().await;
         let slot = self.inner.add_op(profile_id).await?;
         Ok(self.inner.proxy_status(slot))
     }
 
     async fn start_profiles(&self, profile_ids: Vec<String>) -> BatchStartResult {
+        let _start = self.inner.starts.read().await;
         self.inner.start_profiles_op(profile_ids).await
     }
 
@@ -123,6 +124,7 @@ impl ProxyOps for ProxyManager {
         country: Option<String>,
     ) -> Result<PrewarmResult, ProxyError> {
         let count = prewarm_count(count)?;
+        let _start = self.inner.starts.read().await;
         self.inner.prewarm_op(count, country).await
     }
 
@@ -131,9 +133,9 @@ impl ProxyOps for ProxyManager {
         Ok(self.inner.proxy_status(slot))
     }
 
-    async fn stop_all(&self, reason: StopReason) -> ProxyStatus {
-        self.inner.stop_all_op(reason).await;
-        self.inner.proxy_status(Slot::DEFAULT)
+    async fn stop_all(&self, reason: StopReason) -> Result<ProxyStatus, ProxyError> {
+        self.inner.stop_all_op(reason.as_str()).await?;
+        Ok(self.inner.proxy_status(Slot::DEFAULT))
     }
 }
 

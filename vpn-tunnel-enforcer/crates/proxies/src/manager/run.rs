@@ -14,7 +14,7 @@ use vpnte_base::types::{Engine as EngineKind, UnixMs, now_ms};
 use vpnte_core::redact;
 
 use super::Inner;
-use super::launch::{Engine, Exit, STOP_TIMEOUT, code_text};
+use super::launch::{Engine, Exit, code_text};
 use super::registry::{Live, Registry};
 use crate::health::{Next, ms};
 use crate::model::Degradation;
@@ -74,10 +74,17 @@ impl Inner {
         tokio::spawn(watch_exit(
             weak.clone(),
             slot,
+            generation,
             engine.clone(),
             cancel.clone(),
         ));
-        tokio::spawn(pump_output(weak, slot, engine.lines(), cancel.clone()));
+        tokio::spawn(pump_output(
+            weak,
+            slot,
+            generation,
+            engine.lines(),
+            cancel.clone(),
+        ));
         Live {
             pid: engine.pid(),
             kind,
@@ -127,14 +134,15 @@ impl Inner {
         let state = reg.slots.get_mut(&slot)?;
         state.updated_at = Some(now);
         match next {
-            Next::In(delay) => state.route.next_check_at = Some(now + ms(delay)),
+            Next::In(delay) => state.route.next_check_at = Some(now.saturating_add(ms(delay))),
             Next::Park | Next::Disable => state.route.next_check_at = None,
             Next::Kill => {
                 // The listener refused: the engine is gone or hung while holding the port.
                 let message = state.route.last_error.clone().unwrap_or_default();
                 state.route.process_failed(message, now);
-                if let Some(live) = state.take_live() {
-                    tokio::spawn(async move { live.engine.terminate(STOP_TIMEOUT).await });
+                if let Some(live) = &state.live {
+                    live.cancel.cancel();
+                    tokio::spawn(self.clone().reap_failed(slot, generation));
                 }
             }
         }
@@ -153,26 +161,26 @@ impl Inner {
             .get_mut(&slot)
             .filter(|s| s.live_of(generation).is_some())
         {
-            state.route.next_check_at = Some(now_ms() + ms(delay));
+            state.route.next_check_at = Some(now_ms().saturating_add(ms(delay)));
             self.publish(&reg);
         }
     }
 
     /// The engine of `slot` exited on its own (no automatic restart, 3.12).
-    fn engine_exited(&self, slot: Slot, engine: &Arc<dyn Engine>, exit: &Exit) {
+    pub(super) fn engine_exited(self: &Arc<Self>, slot: Slot, generation: u64, exit: &Exit) {
         let now = now_ms();
         let mut reg = self.reg.lock();
         let Some(state) = reg.slots.get_mut(&slot) else {
             return;
         };
-        let current = state
-            .live
-            .as_ref()
-            .is_some_and(|live| Arc::ptr_eq(&live.engine, engine) && !live.cancel.is_cancelled());
-        if !current {
+        if state.live_of(generation).is_none() {
             return;
         }
-        state.take_live();
+        // An Xray-backed slot has two processes: observing either exit is not proof of both.
+        if let Some(live) = &state.live {
+            live.cancel.cancel();
+        }
+        tokio::spawn(self.clone().reap_failed(slot, state.generation));
         let code = code_text(exit.code);
         let message = format!("External proxy instance exited ({code})");
         state.route.process_failed(message, now);
@@ -182,15 +190,17 @@ impl Inner {
     }
 
     /// An engine output line of `slot`: a transport hint may pull the next probe in (3.19).
-    fn engine_line(&self, slot: Slot, line: &str) {
+    pub(super) fn engine_line(&self, slot: Slot, generation: u64, line: &str) {
         let mut reg = self.reg.lock();
         let Some(state) = reg.slots.get_mut(&slot) else {
             return;
         };
-        let Some(live) = &state.live else {
+        if state.live_of(generation).is_none() {
             return;
-        };
-        if let Some(delay) = state.route.hint(line, now_ms(), &self.timing) {
+        }
+        if let Some(delay) = state.route.hint(line, now_ms(), &self.timing)
+            && let Some(live) = &state.live
+        {
             let _ = live.probes.send(LoopCmd::Soon(delay));
         }
     }
@@ -286,6 +296,7 @@ async fn probe_with_permit(ctx: &LoopCtx) -> Option<Result<ProbeOk, ProbeError>>
 async fn watch_exit(
     inner: Weak<Inner>,
     slot: Slot,
+    generation: u64,
     engine: Arc<dyn Engine>,
     cancel: CancellationToken,
 ) {
@@ -294,7 +305,7 @@ async fn watch_exit(
         exit = engine.exited() => exit,
     };
     if let Some(inner) = inner.upgrade() {
-        inner.engine_exited(slot, &engine, &exit);
+        inner.engine_exited(slot, generation, &exit);
     }
 }
 
@@ -303,6 +314,7 @@ async fn watch_exit(
 async fn pump_output(
     inner: Weak<Inner>,
     slot: Slot,
+    generation: u64,
     mut lines: broadcast::Receiver<Arc<str>>,
     cancel: CancellationToken,
 ) {
@@ -322,7 +334,7 @@ async fn pump_output(
             Err(RecvError::Closed) => return,
         };
         match inner.upgrade() {
-            Some(inner) => inner.engine_line(slot, &line),
+            Some(inner) => inner.engine_line(slot, generation, &line),
             None => return,
         }
         if last_logged.is_some_and(|at| at.elapsed() < OUTPUT_LOG_INTERVAL) {

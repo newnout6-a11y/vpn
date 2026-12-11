@@ -182,6 +182,7 @@ impl ProxyManager {
             control_port: AtomicU16::new(0),
             guards: Mutex::new(HashMap::new()),
             batch: tokio::sync::Mutex::new(()),
+            starts: tokio::sync::RwLock::new(()),
             closing: CancellationToken::new(),
         });
         Self { inner }
@@ -216,6 +217,9 @@ struct Inner {
     guards: Mutex<HashMap<Slot, Arc<tokio::sync::Mutex<()>>>>,
     /// Serialises the allocating operations (add, batch start, prewarm) among themselves.
     batch: tokio::sync::Mutex<()>,
+    /// Starts (including batches) share this gate. A bulk stop takes it exclusively: an
+    /// already-running batch cannot create another child after the last slot was stopped.
+    starts: tokio::sync::RwLock<()>,
     /// Parent of every slot task and start: cancelled by `shutdown` and on drop.
     closing: CancellationToken,
 }

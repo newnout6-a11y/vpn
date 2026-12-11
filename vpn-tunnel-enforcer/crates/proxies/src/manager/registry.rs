@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use vpnte_base::Msg;
 use vpnte_base::types::{Engine as EngineKind, UnixMs};
 
-use super::launch::Engine;
+use super::launch::OwnedEngine;
 use super::run::LoopCmd;
 use crate::health::Route;
 use crate::model::{InstanceStatus, Lifecycle, derive_readiness};
@@ -31,7 +31,7 @@ pub(super) struct Assigned {
 
 /// The live engine of a slot and the handles of the tasks watching it.
 pub(super) struct Live {
-    pub engine: Arc<dyn Engine>,
+    pub engine: Arc<dyn OwnedEngine>,
     /// Which engine carries the server (an Xray child = Xray).
     pub kind: EngineKind,
     pub pid: u32,
@@ -42,12 +42,32 @@ pub(super) struct Live {
     pub notice: Option<Msg>,
 }
 
+impl Live {
+    /// A failed launch still owns at least one child. Never start a health loop or an
+    /// output watcher for it; the only valid operation is to retry termination.
+    pub(super) fn retained(engine: Arc<dyn OwnedEngine>, kind: EngineKind) -> Self {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        Self {
+            pid: engine.pid(),
+            engine,
+            kind,
+            cancel,
+            probes: mpsc::unbounded_channel().0,
+            notice: None,
+        }
+    }
+}
+
 /// One slot (old `stateForSlot`); created on first use, kept after a stop for its counters.
 #[derive(Default)]
 pub(super) struct SlotState {
     /// A route was asked for (a failed start stays configured until an explicit stop).
     pub configured: bool,
     pub port: Option<u16>,
+    /// A replacement may need a different port; keep the original port and identity until
+    /// the old child has demonstrably exited. Never exposed as an active listener.
+    pub pending_port: Option<u16>,
     pub profile: Option<Assigned>,
     pub started_at: Option<UnixMs>,
     /// Country filter of the last start; sticky across rotations until an explicit stop (B-17).
@@ -165,8 +185,6 @@ impl SlotState {
 #[derive(Default)]
 pub(super) struct Registry {
     pub slots: BTreeMap<Slot, SlotState>,
-    /// Set by `shutdown`: no new start.
-    pub closed: bool,
 }
 
 impl Registry {
@@ -206,7 +224,10 @@ impl Registry {
     pub fn port_owner(&self, port: u16, except: Slot) -> Option<Slot> {
         self.slots
             .iter()
-            .find(|(slot, s)| **slot != except && s.configured && s.port == Some(port))
+            .find(|(slot, s)| {
+                **slot != except
+                    && (s.pending_port == Some(port) || s.configured && s.port == Some(port))
+            })
             .map(|(slot, _)| *slot)
     }
 

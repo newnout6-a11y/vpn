@@ -278,11 +278,15 @@ impl Route {
             return None;
         }
         let spacing = ms(timing.hint_spacing);
-        if self.last_hint_at.is_some_and(|t| now - t < spacing) {
+        if self
+            .last_hint_at
+            .and_then(|t| now.checked_sub(t))
+            .is_some_and(|age| (0..spacing).contains(&age))
+        {
             return None;
         }
         self.last_hint_at = Some(now);
-        let soon = now + ms(timing.hint_delay);
+        let soon = now.saturating_add(ms(timing.hint_delay));
         self.next_check_at
             .is_none_or(|next| soon < next)
             .then_some(timing.hint_delay)

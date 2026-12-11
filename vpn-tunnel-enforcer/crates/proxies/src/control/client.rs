@@ -1,14 +1,14 @@
 //! Client side of the control API, for the `vpnte_proxy` CLI: loopback-only control URLs,
 //! endpoint discovery and one blocking HTTP/1.1 request over `std::net` (no runtime needed).
 use std::fmt;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::Path;
 use std::time::Duration;
 
 use serde_json::Value;
 
-use super::http::find;
+use super::http::{MAX_HEAD, find};
 use super::router::TOKEN_HEADER;
 use crate::slot::{CONTROL_HOST, CONTROL_PORT};
 
@@ -120,64 +120,86 @@ pub struct Reply {
     pub body: String,
 }
 
-/// Reads one answer: until the announced length is complete or the server closes.
+/// Read just the announced bytes, or to EOF for a close-delimited response.
+/// A truncated 2xx is a transport error, not a successful CLI operation.
 pub(super) fn read_reply(stream: &mut impl io::Read) -> io::Result<Reply> {
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP answer");
+    let large = || io::Error::new(io::ErrorKind::InvalidData, "answer too large");
     let mut raw = Vec::new();
     let mut chunk = [0u8; 8192];
-    loop {
-        // Saturating: `VPNTE_CONTROL_URL` may name any loopback server, which may announce
-        // any length.
-        if let Some((end, Some(length))) = head_info(&raw)
-            && raw.len() >= length.saturating_add(end + 4)
-        {
-            return parse(&raw);
+    let mut from = 0;
+    let end = loop {
+        if let Some(offset) = find(&raw[from..], b"\r\n\r\n") {
+            break from + offset;
         }
+        if raw.len() >= MAX_HEAD {
+            return Err(large());
+        }
+        from = raw.len().saturating_sub(3);
         let n = stream.read(&mut chunk)?;
         if n == 0 {
-            return parse(&raw);
-        }
-        if raw.len() + n > MAX_REPLY {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "answer too large",
-            ));
+            return Err(bad());
         }
         raw.extend_from_slice(&chunk[..n]);
+    };
+    let start = end + 4;
+    if start > MAX_HEAD {
+        return Err(large());
     }
-}
-
-/// End of the head and the announced `Content-Length`, once the head is complete.
-fn head_info(raw: &[u8]) -> Option<(usize, Option<usize>)> {
-    let end = find(raw, b"\r\n\r\n")?;
     let head = String::from_utf8_lossy(&raw[..end]);
-    let length = head.lines().skip(1).find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.trim()
-            .eq_ignore_ascii_case("content-length")
-            .then(|| value.trim().parse::<usize>().ok())?
-    });
-    Some((end, length))
-}
-
-/// Status and body of a received answer (the body cut to its announced length).
-fn parse(raw: &[u8]) -> io::Result<Reply> {
-    let bad = || io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP answer");
-    let (end, length) = head_info(raw).ok_or_else(bad)?;
-    let head = String::from_utf8_lossy(&raw[..end]);
-    let status = head
-        .split(' ')
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .filter(|_| head.starts_with("HTTP/1."))
+    let mut lines = head.lines();
+    let mut status_line = lines.next().ok_or_else(bad)?.split_ascii_whitespace();
+    if !matches!(status_line.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
+        return Err(bad());
+    }
+    let status = status_line
+        .next()
+        .and_then(|code| code.parse::<u16>().ok())
+        .filter(|status| (100..600).contains(status))
         .ok_or_else(bad)?;
-    let body = &raw[end + 4..];
+    let mut length = None;
+    for line in lines {
+        let (name, value) = line.split_once(':').ok_or_else(bad)?;
+        if name.trim().eq_ignore_ascii_case("transfer-encoding") {
+            // The one-shot control API never sends chunked answers.
+            return Err(bad());
+        }
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            let value = value.trim();
+            if !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(bad());
+            }
+            let n = value.parse::<usize>().map_err(|_| bad())?;
+            if length.replace(n).is_some_and(|old| old != n) {
+                return Err(bad());
+            }
+        }
+    }
     let keep = if status == 204 {
         0
+    } else if let Some(n) = length {
+        if n > MAX_REPLY - start {
+            return Err(large());
+        }
+        let missing = (start + n).saturating_sub(raw.len());
+        if stream.take(missing as u64).read_to_end(&mut raw)? < missing {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated HTTP answer",
+            ));
+        }
+        n
     } else {
-        length.unwrap_or(body.len()).min(body.len())
+        stream
+            .take((MAX_REPLY + 1 - raw.len()) as u64)
+            .read_to_end(&mut raw)?;
+        if raw.len() > MAX_REPLY {
+            return Err(large());
+        }
+        raw.len() - start
     };
     Ok(Reply {
         status,
-        body: String::from_utf8_lossy(&body[..keep]).into_owned(),
+        body: String::from_utf8_lossy(&raw[start..start + keep]).into_owned(),
     })
 }

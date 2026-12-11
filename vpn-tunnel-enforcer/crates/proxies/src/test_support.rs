@@ -100,3 +100,27 @@ pub(crate) fn spoofed() -> Profile {
     let report = vpnte_profiles::json::parse_json(&doc);
     report.profiles.into_iter().next().expect("one profile")
 }
+
+/// A throw-away directory under %TEMP%, removed on drop.
+pub(crate) struct TempDir(pub std::path::PathBuf);
+
+impl TempDir {
+    pub(crate) fn new(tag: &str) -> Self {
+        let mut suffix = [0u8; 4];
+        getrandom::fill(&mut suffix).unwrap();
+        let name = format!(
+            "vpnte-control-{tag}-{}-{}",
+            std::process::id(),
+            hex::encode(suffix)
+        );
+        let path = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}

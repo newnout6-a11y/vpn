@@ -15,6 +15,9 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Deadline of a whole probe: the old probe's worst case (two IP services, 10 s each).
 pub const PROBE_BUDGET: Duration = Duration::from_secs(20);
 
+/// The response carries one public address; bound decoded bytes even for chunked replies.
+const MAX_ANSWER: usize = 64 * 1024;
+
 /// How a service reports the caller's address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
@@ -143,7 +146,7 @@ enum Fail {
 
 async fn fetch(client: &reqwest::Client, target: &Target) -> Result<IpAddr, Fail> {
     let name = host(target);
-    let response = client
+    let mut response = client
         .get(&target.url)
         .send()
         .await
@@ -154,11 +157,27 @@ async fn fetch(client: &reqwest::Client, target: &Target) -> Result<IpAddr, Fail
         return Err(status_failure(&name, status, tunnelled));
     }
     // 3xx is accepted like before (redirects are not followed); its body rarely holds an IP.
-    let body = response
-        .text()
+    let oversize = || Fail::Answered(format!("{name}: answer too large"));
+    if response
+        .content_length()
+        .is_some_and(|n| n > MAX_ANSWER as u64)
+    {
+        return Err(oversize());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|err| request_failure(&name, err))?;
-    egress_ip_from(target.answer, &body)
+        .map_err(|err| request_failure(&name, err))?
+    {
+        if chunk.len() > MAX_ANSWER - body.len() {
+            return Err(oversize());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    // Preserve reqwest's UTF-8 BOM handling without accepting a partial address.
+    let text = String::from_utf8_lossy(&body);
+    egress_ip_from(target.answer, text.trim_start_matches('\u{feff}'))
         .ok_or_else(|| Fail::Answered(format!("{name}: the answer holds no IP address")))
 }
 

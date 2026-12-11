@@ -238,12 +238,17 @@ impl Params<'_> {
             .filter(|v| !v.is_empty())
     }
 
-    /// `slot`; absent or empty means slot 1 (old default).
+    /// Legacy null, empty and missing slots mean 1. Wrong JSON types are not absence:
+    /// silently defaulting those would act on the wrong slot. Explicit query wins.
     fn slot(&self) -> Result<Slot, ProxyError> {
-        match self.get("slot") {
-            Some(raw) if !raw.is_empty() => Slot::parse(&raw),
-            _ => Ok(Slot::DEFAULT),
+        if let Some((_, raw)) = self.query.iter().find(|(k, _)| k == "slot") {
+            return if raw.is_empty() {
+                Ok(Slot::DEFAULT)
+            } else {
+                Slot::parse(raw)
+            };
         }
+        self.body.get("slot").map_or(Ok(Slot::DEFAULT), slot_value)
     }
 }
 
