@@ -40,14 +40,21 @@ pub fn write(updates: &Path, pending: &Pending) -> std::io::Result<()> {
 }
 
 /// At start: reads and removes `pending.json` and says how the update went for the running
-/// version `running`. A successful update's installer is deleted; a failed one is kept.
+/// version `running`. Only a successful update's own cached installer is deleted;
+/// a failed update's file is kept.
 pub fn take(updates: &Path, running: Version) -> Option<Outcome> {
     let path = updates.join(PENDING_FILE);
     let pending: Option<Pending> = serde_json::from_slice(&std::fs::read(&path).ok()?).ok();
     let _ = std::fs::remove_file(&path);
     let pending = pending?;
     if running == pending.to {
-        let _ = std::fs::remove_file(&pending.installer);
+        // The receipt can outlive a profile move or a different packaging layout.
+        // Never sweep a path supplied by the old receipt. Derive our own file name
+        // from the running version, as xtask::dist does, and require a match.
+        let cached = updates.join(format!("VPN-Tunnel-Enforcer-Setup-{running}.exe"));
+        if pending.installer == cached {
+            let _ = std::fs::remove_file(cached);
+        }
         Some(Outcome::Updated { to: pending.to })
     } else {
         tracing::warn!(from = %pending.from, to = %pending.to, %running, "update did not install");
@@ -97,5 +104,33 @@ mod tests {
         std::fs::write(dir.path().join(PENDING_FILE), b"junk").unwrap();
         assert_eq!(take(dir.path(), Version(2, 0, 1)), None);
         assert!(!dir.path().join(PENDING_FILE).exists());
+    }
+
+    /// AT-11-005: a stale receipt is still informative, but does not confer
+    /// ownership of another cache or an unrelated file in this one.
+    #[test]
+    fn only_the_current_cached_installer_is_swept() {
+        let dir = TempDir::new("pending-relocated");
+        let old = dir.path().join("old-cache");
+        let updates = dir.path().join("new-cache");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&updates).unwrap();
+        let to = Version(2, 0, 1);
+        let name = format!("VPN-Tunnel-Enforcer-Setup-{to}.exe");
+        let current = updates.join(&name);
+        std::fs::write(&current, b"still in use").unwrap();
+        for other in [old.join(&name), updates.join("notes.txt")] {
+            std::fs::write(&other, b"preserve").unwrap();
+            let pending = Pending {
+                from: Version(2, 0, 0),
+                to,
+                at: 1,
+                installer: other.clone(),
+            };
+            write(&updates, &pending).unwrap();
+            assert_eq!(take(&updates, to), Some(Outcome::Updated { to }));
+            assert_eq!(std::fs::read(other).unwrap(), b"preserve");
+            assert_eq!(std::fs::read(&current).unwrap(), b"still in use");
+        }
     }
 }
