@@ -89,14 +89,23 @@ impl Actor {
         self.after_crash().await;
     }
 
-    /// Runs the crash policy on the current (crashed or failed-recovery) state.
-    pub(super) async fn after_crash(&mut self) {
-        let auto_restart = match self.deps.inputs.snapshot().await {
+    /// Missing settings disable auto-restart. An explicit stop instead hands
+    /// control directly to the queued cleanup, without applying a crash policy.
+    async fn auto_restart_setting(&self) -> Option<bool> {
+        let inputs = self.before_stop(self.deps.inputs.snapshot()).await?;
+        Some(match inputs {
             Ok(user) => user.auto_restart_on_crash,
             Err(e) => {
                 tracing::warn!(error = %e, "settings unreadable: no automatic restart");
                 false
             }
+        })
+    }
+
+    /// Runs the crash policy on the current (crashed or failed-recovery) state.
+    pub(super) async fn after_crash(&mut self) {
+        let Some(auto_restart) = self.auto_restart_setting().await else {
+            return;
         };
         let guard = match &self.phase {
             Phase::Crashed(c) => self.capture.guard(&c.plan),
@@ -223,17 +232,15 @@ impl Actor {
         let Some(last) = self.last.clone() else {
             return self.terminal(true).await;
         };
-        let auto_restart = asked
-            || self
-                .deps
-                .inputs
-                .snapshot()
-                .await
-                .is_ok_and(|u| u.auto_restart_on_crash);
-        if !auto_restart {
-            // Turned off during the backoff (re-read at fire time): the terminal table decides.
-            self.end_op_as(OpOutcome::Cancelled, None);
-            return self.after_crash().await;
+        if !asked {
+            let Some(auto_restart) = self.auto_restart_setting().await else {
+                return;
+            };
+            if !auto_restart {
+                // Turned off during the backoff: the terminal table decides.
+                self.end_op_as(OpOutcome::Cancelled, None);
+                return self.after_crash().await;
+            }
         }
         steps::done_open(&self.status, StepKind::Backoff);
         if let Mode::DirectVpn { profile } = &last.mode {

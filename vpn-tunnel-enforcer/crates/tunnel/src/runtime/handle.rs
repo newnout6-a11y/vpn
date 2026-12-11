@@ -73,6 +73,8 @@ pub(super) struct Shared {
     pub op: Mutex<Option<CancellationToken>>,
     /// Bumped by every stop before it is queued.
     pub stops: AtomicU64,
+    /// Wakes read-only work before there is an operation token to cancel.
+    pub stop_requested: tokio::sync::Notify,
     pub last_exit: Mutex<Option<ExitInfo>>,
     /// The core of the current (or last) run, for the fault classifier.
     pub core: Mutex<Option<Arc<dyn CoreProc>>>,
@@ -150,6 +152,7 @@ impl Runtime for TunnelHandle {
 
     async fn stop(&self, opts: StopOptions) -> StopReceipt {
         let seq = self.shared.stops.fetch_add(1, Ordering::SeqCst) + 1;
+        self.shared.stop_requested.notify_waiters();
         if let Some(op) = self.shared.op.lock().as_ref() {
             op.cancel();
         }

@@ -416,6 +416,21 @@ impl Actor {
         self.shared.stops.load(Ordering::SeqCst) > done
     }
 
+    /// Interrupt only a disposable read. Never drop a capture, process or cleanup
+    /// future here: those require explicit cancellation and compensation. Prepare
+    /// the waiter before checking the counter so neither side of the check races a stop.
+    pub(super) async fn before_stop<F: std::future::Future>(&self, read: F) -> Option<F::Output> {
+        let stop = self.shared.stop_requested.notified();
+        if self.stop_pending() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            () = stop => None,
+            result = read => Some(result),
+        }
+    }
+
     pub(super) fn clear_op(&self) {
         self.shared.op.lock().take();
     }

@@ -176,6 +176,13 @@ fn conflict(key: &'static str) -> TunError {
 }
 
 impl Actor {
+    async fn restart_inputs(&self) -> Result<super::UserInputs, TunError> {
+        let Some(now) = self.before_stop(self.deps.inputs.snapshot()).await else {
+            return Err(cancelled_restart(Vec::new()));
+        };
+        Ok(now?)
+    }
+
     /// `restart_protected` / `restart_with_last` / `restart_adaptive`.
     pub(super) async fn cmd_restart(
         &mut self,
@@ -194,7 +201,7 @@ impl Actor {
                     .last
                     .clone()
                     .ok_or_else(|| conflict("tunnel.runtime.noLastStart"))?;
-                let now = self.deps.inputs.snapshot().await?;
+                let now = self.restart_inputs().await?;
                 (
                     format!("config change: {reason}"),
                     with_current_settings(&last, &now),
@@ -210,7 +217,7 @@ impl Actor {
                     .ok_or_else(|| conflict("tunnel.runtime.noLastStart"))?;
                 // A settings change can be what asks for the new mode (stealth, public Wi-Fi):
                 // the run takes the current settings too, never the last start's stale ones.
-                let now = self.deps.inputs.snapshot().await?;
+                let now = self.restart_inputs().await?;
                 let mut req = with_current_settings(&last, &now);
                 req.adaptive = mode;
                 if let Some(profile) = profile {
@@ -236,6 +243,10 @@ impl Actor {
         }
         let op = opts.cancel.child_token();
         self.guard_op(&op);
+        if self.stop_pending() {
+            self.clear_op();
+            return Err(cancelled_restart(Vec::new()));
+        }
         let result = self.restart_inner(reason, next, &op, opts).await;
         self.clear_op();
         result

@@ -143,6 +143,11 @@ impl Actor {
         }
         let op = cancel.child_token();
         self.guard_op(&op);
+        // A stop could have passed the first check before the token was registered.
+        if self.shared.stops.load(Ordering::SeqCst) != stops || op.is_cancelled() {
+            self.clear_op();
+            return Err(AppError::cancelled().into());
+        }
         // connectlive-a7: a recovery start from outside (the app's failover to a sibling while
         // the helper service waits to restart) continues the crash's recovery operation.
         let recovery = req.origin == Origin::Recovery;
@@ -526,7 +531,13 @@ impl Actor {
         work.plan = Some(plan.clone());
         cancelled_if(op)?;
         let step = Instant::now();
-        let phys_dns = self.deps.engines.physical_dns().await;
+        // The adapter list is read-only. A pending stop need not wait for an OS
+        // read, and a late answer cannot be used to configure a new process.
+        let phys_dns = tokio::select! {
+            biased;
+            () = op.cancelled() => return Err(AppError::cancelled()),
+            dns = self.deps.engines.physical_dns() => dns,
+        };
         // S3-09 (d): its own line inside «upstream planned» (ms only, never the resolvers).
         tracing::info!(ms = ms_since(step), "physical dns read");
         let planned = self.plan_upstream(req, engine.kind, op, work).await?;

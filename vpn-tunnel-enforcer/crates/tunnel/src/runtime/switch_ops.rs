@@ -642,7 +642,18 @@ impl Actor {
         stops: u64,
     ) -> Option<SwitchReceipt> {
         let step = std::time::Instant::now();
-        let admitted = self.switch_admitted(&next).await;
+        let Some(admitted) = self
+            .before_stop(self.switch_admitted(&next))
+            .await
+            .filter(|_| self.shared.stops.load(Ordering::SeqCst) == stops)
+        else {
+            // None would invite the caller to restart the session the user stopped.
+            return Some(SwitchReceipt {
+                outcome: SwitchOutcome::Cancelled,
+                ownership_lost: true,
+                ..SwitchReceipt::default()
+            });
+        };
         tracing::info!(admitted, ms = step.elapsed().as_millis(), "switch admitted");
         if !admitted {
             return None;

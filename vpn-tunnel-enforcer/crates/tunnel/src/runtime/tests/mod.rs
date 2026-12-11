@@ -45,6 +45,7 @@ mod lane;
 mod live;
 #[cfg(feature = "lab")]
 mod mihomo;
+mod preempt;
 mod proxy;
 mod recovery;
 mod speed_a;
@@ -165,6 +166,8 @@ pub struct World {
     /// A snapshot of the inputs takes this long (ms) and then notes `inputs-done` (the helper
     /// service checks a handed-over Smart RU set inside it).
     pub inputs_ms: AtomicU32,
+    /// A synthetic delay of physical adapter DNS reads.
+    pub dns_ms: AtomicU32,
     /// The egress probe through a staged upstream gets no answer (a silent server).
     #[cfg(feature = "lab")]
     pub egress_via: Mutex<EgressVia>,
@@ -233,6 +236,7 @@ impl World {
             resolve_paths: Mutex::new(Vec::new()),
             held_ports: Mutex::new(Vec::new()),
             inputs_ms: AtomicU32::new(0),
+            dns_ms: AtomicU32::new(0),
             #[cfg(feature = "lab")]
             egress_via: Mutex::new(EgressVia::Ip),
             #[cfg(feature = "lab")]
@@ -620,6 +624,11 @@ impl Engines for FakeEngines {
         Ok(Some(PathBuf::from(r"C:\Program Files\Happ\core\xray.exe")))
     }
     async fn physical_dns(&self) -> Vec<Ipv4Addr> {
+        if self.0.dns_ms.load(Ordering::SeqCst) != 0 {
+            self.0.note("dns-pending");
+            self.0.take(&self.0.dns_ms).await;
+            self.0.note("dns-done");
+        }
         vec![Ipv4Addr::new(192, 168, 1, 1)]
     }
     async fn warm_dns(&self, _clash: &ClashEndpoint) {
@@ -778,6 +787,7 @@ impl InputsSource for FakeInputs {
     async fn snapshot(&self) -> AppResult<UserInputs> {
         let takes = self.0.inputs_ms.load(Ordering::SeqCst);
         if takes > 0 {
+            self.0.note("inputs-pending");
             tokio::time::sleep(Duration::from_millis(takes.into())).await;
             self.0.note("inputs-done");
         }
