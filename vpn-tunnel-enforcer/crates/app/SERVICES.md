@@ -156,7 +156,9 @@ every other one (all of a failed call's, all of a connect's or switch's) into a 
   once the service runs again, so a stop while the app is idle is a counted loss too (lab F8,
   p-follow3); a session that link finds kept goes to the take-over the same way.
 - Leak self-tests and re-checks (RU audit item 11, p-svc-recheck, `svc_tunnel/leaks.rs`): every TUN
-  session, in this process or in the service, gets the DNS canary after a wake or a network change;
+  session, in this process or in the service, gets the DNS canary after a wake or a network change.
+  The canary warns only on a positive AAAA reply for the same running TUN; a stop, new run,
+  Proxy capture or shutdown discards a pending check. This warning alone never changes filters;
   the 30 s self-test and the immediate filter check run where the filters are: here when this
   process holds WFP, else in the service, whose runs arrive with its status (`Remote::self_tests`)
   and go through the same forwarder (a leak -> `Lifecycle::leak_detected` + the

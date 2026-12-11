@@ -22,7 +22,7 @@ use vpnte_probes::leak::{
     LeakEvent, LeakWatch, SelfTestResult, SelfTestVerdict, SelfTester, SystemEnv, WatchConfig,
     report, verdict,
 };
-use vpnte_probes::netmode::{Canary, WireLookup, dns_canary};
+use vpnte_probes::netmode::{Canary, CanaryLookup, WireLookup, dns_canary};
 use vpnte_tunnel::api::{CaptureKind, TunStatus};
 use vpnte_tunnel::lifecycle::Lifecycle;
 use vpnte_winnet::adapters::{self, NetChange};
@@ -249,7 +249,7 @@ impl Recheck {
                 () = cancel.cancelled() => return,
                 () = tokio::time::sleep(RECHECK_DELAY) => {}
             }
-            self.canary(why).await;
+            self.canary(why, &cancel).await;
         }
     }
 
@@ -270,15 +270,10 @@ impl Recheck {
     /// The DNS canary while a TUN session runs, here or in the service; an escape is a warning
     /// to the user. Proxy mode captures no DNS, so there is nothing to verify (and nothing is
     /// claimed).
-    async fn canary(&self, why: &'static str) {
-        let tun = {
-            let s = self.status.borrow();
-            s.running && s.capture == Some(CaptureKind::Tun)
-        };
-        if !tun {
+    async fn canary(&self, why: &'static str, cancel: &CancellationToken) {
+        let Some(found) = current_canary(&self.status, &WireLookup, cancel).await else {
             return;
-        }
-        let found = dns_canary(&WireLookup).await;
+        };
         tracing::info!(why, ?found, "DNS canary");
         if found == Canary::Escaped {
             let notice =
@@ -293,6 +288,141 @@ async fn next_change(changes: &mut Option<mpsc::Receiver<NetChange>>) -> Option<
     match changes {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
+    }
+}
+
+/// A DNS result belongs to one active TUN run. Empty results never warn.
+async fn current_canary(
+    status: &watch::Receiver<TunStatus>,
+    lookup: &impl CanaryLookup,
+    cancel: &CancellationToken,
+) -> Option<Canary> {
+    // An ordinary health update does not replace the session; a stop,
+    // a switch to Proxy or a different engine run does.
+    let owner = |s: &TunStatus| {
+        if !s.running || s.capture != Some(CaptureKind::Tun) {
+            return None;
+        }
+        Some((
+            s.started_at?,
+            s.pid?,
+            s.session.as_ref().and_then(|e| e.tun_luid),
+        ))
+    };
+    let mut status = status.clone();
+    let run = owner(&status.borrow_and_update())?;
+    let read = dns_canary(lookup);
+    tokio::pin!(read);
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return None,
+            changed = status.changed() => {
+                if changed.is_err() || owner(&status.borrow_and_update()) != Some(run) {
+                    return None;
+                }
+            }
+            found = &mut read => {
+                return (!cancel.is_cancelled() && owner(&status.borrow()) == Some(run))
+                    .then_some(found);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod canary_tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    fn active() -> TunStatus {
+        TunStatus {
+            running: true,
+            pid: Some(12),
+            started_at: Some(34),
+            capture: Some(CaptureKind::Tun),
+            ..TunStatus::default()
+        }
+    }
+
+    /// The status may change in the same poll that returns an answer.
+    struct Changes(watch::Sender<TunStatus>, TunStatus);
+
+    impl CanaryLookup for Changes {
+        async fn lookup(&self, _: &str, v6: bool) -> Result<Vec<IpAddr>, String> {
+            if v6 {
+                self.0.send_replace(self.1.clone());
+                Ok(vec!["2001:db8::1".parse().unwrap()])
+            } else {
+                Ok(vec![IpAddr::from([192, 0, 2, 1])])
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_dns_answers_cannot_warn_for_a_replacement_tunnel() {
+        let stop = CancellationToken::new();
+        for next in [
+            TunStatus::default(),
+            TunStatus {
+                capture: Some(CaptureKind::Proxy),
+                ..active()
+            },
+            TunStatus {
+                started_at: Some(35),
+                ..active()
+            },
+            TunStatus {
+                pid: Some(13),
+                ..active()
+            },
+        ] {
+            let (tx, rx) = watch::channel(active());
+            assert_eq!(current_canary(&rx, &Changes(tx, next), &stop).await, None);
+        }
+        let (tx, rx) = watch::channel(active());
+        let updated = TunStatus {
+            proxy_reachable: false,
+            ..active()
+        };
+        let lookup = Changes(tx, updated);
+        assert_eq!(
+            current_canary(&rx, &lookup, &stop).await,
+            Some(Canary::Escaped)
+        );
+        stop.cancel();
+        assert_eq!(current_canary(&rx, &lookup, &stop).await, None);
+    }
+
+    struct Pending(tokio::sync::Notify);
+    impl CanaryLookup for Pending {
+        async fn lookup(&self, _: &str, _: bool) -> Result<Vec<IpAddr>, String> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn tunnel_end_or_shutdown_interrupts_an_unanswered_canary() {
+        for shutdown in [true, false] {
+            let stop = CancellationToken::new();
+            let (tx, rx) = watch::channel(active());
+            let lookup = Pending(tokio::sync::Notify::new());
+            let interrupt = async {
+                lookup.0.notified().await;
+                if shutdown {
+                    stop.cancel();
+                } else {
+                    tx.send_replace(TunStatus::default());
+                }
+            };
+            let check = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                current_canary(&rx, &lookup, &stop),
+            );
+            let (result, ()) = tokio::join!(check, interrupt);
+            assert_eq!(result.expect("the stale query is interrupted"), None);
+        }
     }
 }
 
