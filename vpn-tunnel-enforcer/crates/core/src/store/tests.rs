@@ -490,3 +490,57 @@ fn exactly_one_racing_new_document_is_published() {
     assert_eq!(Store::<Doc>::open(root).snapshot().count, winner);
     assert_eq!(files_in(&root.join("nested")), ["doc.json"]);
 }
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Capped {
+    text: String,
+}
+
+impl Document for Capped {
+    const FILE: &'static str = "small.json";
+    const VERSION: u32 = 1;
+    const MAX_BYTES: Option<u64> = Some(128);
+}
+
+#[test]
+fn checked_load_never_quarantines_or_rewrites_an_invalid_document() {
+    let tmp = TempDir::new("checked-load");
+    let load = || Store::<Capped>::open_checked(tmp.path(), |_, doc| !doc.text.is_empty());
+    assert!(load().unwrap().is_none());
+    assert!(files_in(tmp.path()).is_empty());
+    for text in [r#"{"text":"x","schemaVersion":2}"#, r#"{"text":""}"#, "{"] {
+        let path = put(tmp.path(), Capped::FILE, text);
+        assert!(load().is_err());
+        assert_eq!(files_in(tmp.path()), [Capped::FILE]);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+    }
+    put(tmp.path(), Capped::FILE, "\u{FEFF}{\"text\":\"one\"}");
+    let doc = load().unwrap().unwrap();
+    assert_eq!(doc.snapshot().text, "one");
+    doc.update(|d| d.text = "two".into()).unwrap();
+    assert_eq!(load().unwrap().unwrap().snapshot().text, "two");
+}
+
+#[test]
+fn bounded_store_is_symmetric_and_preserves_oversize_input() {
+    let tmp = TempDir::new("bounded-load");
+    let large = Capped {
+        text: "z".repeat(129),
+    };
+    assert!(Store::install_new(tmp.path(), &large).is_err());
+    let store = Store::<Capped>::open(tmp.path());
+    store.update(|d| d.text = "small".into()).unwrap();
+    let before = std::fs::read(store.path()).unwrap();
+    assert!(store.replace(large).is_err());
+    assert_eq!(store.snapshot().text, "small");
+    assert_eq!(std::fs::read(store.path()).unwrap(), before);
+    let path = put(tmp.path(), Capped::FILE, &"x".repeat(129));
+    assert!(Store::<Capped>::open_checked(tmp.path(), |_, _| true).is_err());
+    assert_eq!(
+        Store::<Capped>::open(tmp.path()).mode(),
+        Mode::ReadOnly(ReadOnlyReason::Unreadable)
+    );
+    assert_eq!(std::fs::read(path).unwrap(), vec![b'x'; 129]);
+    let exact = put(tmp.path(), Capped::FILE, &"x".repeat(128));
+    assert_eq!(read_bounded(&exact, 128).unwrap(), vec![b'x'; 128]);
+}

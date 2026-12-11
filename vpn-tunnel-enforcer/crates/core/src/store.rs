@@ -5,7 +5,7 @@
 //! newer version is opened read-only and never overwritten (storage B28); a corrupt file is moved aside
 //! (or, if it holds secrets, kept untouched and opened read-only) instead of stopping the app (B16).
 use std::fs::OpenOptions;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 #[cfg(windows)]
@@ -46,6 +46,9 @@ pub trait Document:
     /// A corrupt file that holds secrets is kept untouched and opened read-only instead of being moved
     /// aside, so the user decides what happens to the keys.
     const HOLDS_SECRETS: bool = false;
+    /// Optional per-document limit, in bytes, on reads and on publication. A larger
+    /// existing document is unreadable, never treated as missing or quarantined.
+    const MAX_BYTES: Option<u64> = None;
 }
 
 /// Whether changes to a document are persisted.
@@ -105,6 +108,40 @@ impl<T: Document> Store<T> {
         let notice = notice_of(T::FILE, mode, moved_aside.as_deref());
         let fresh = new_this_start(&path, notice.as_ref());
         let new_notice = notice.filter(|_| fresh);
+        Self::loaded(path, doc, mode, moved_aside, new_notice)
+    }
+
+    /// Open an existing document under the caller's lock, without startup cleanup,
+    /// quarantine or a notice-marker write. Only a genuinely absent path returns
+    /// None. The extra predicate sees the exact (BOM-stripped) bytes decoded into
+    /// this store, e.g. to disallow dropping an invalid record during uninstall.
+    pub fn open_checked(
+        root: &Path,
+        valid: impl FnOnce(&[u8], &T) -> bool,
+    ) -> io::Result<Option<Self>> {
+        let path = root.join(T::FILE);
+        let bytes = match with_retry(|| read_document::<T>(&path)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let Decoded::Current(doc) = decode::<T>(&bytes) else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+        if !valid(bytes, &doc) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Some(Self::loaded(path, doc, Mode::Writable, None, None)))
+    }
+
+    fn loaded(
+        path: PathBuf,
+        doc: T,
+        mode: Mode,
+        moved_aside: Option<PathBuf>,
+        new_notice: Option<Msg>,
+    ) -> Self {
         Self {
             path,
             state: RwLock::new(doc),
@@ -275,7 +312,7 @@ fn new_this_start(path: &Path, notice: Option<&Msg>) -> bool {
         }
         return false;
     };
-    let before = std::fs::read(&marker_path)
+    let before = read_bounded(&marker_path, 64 * 1024)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Marker>(&bytes).ok());
     let new = match before {
@@ -304,8 +341,31 @@ enum Decoded<T> {
     Corrupt(serde_json::Error),
 }
 
+/// Bound bytes read from the same handle that was measured. A file can grow
+/// after metadata is queried, so the stream limit is mandatory.
+fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
+}
+
+fn read_document<T: Document>(path: &Path) -> io::Result<Vec<u8>> {
+    match T::MAX_BYTES {
+        Some(limit) => read_bounded(path, limit),
+        None => std::fs::read(path),
+    }
+}
+
 fn load<T: Document>(path: &Path, missing: impl FnOnce() -> T) -> (T, Mode, Option<PathBuf>) {
-    let bytes = match with_retry(|| std::fs::read(path)) {
+    let bytes = match with_retry(|| read_document::<T>(path)) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return (missing(), Mode::Writable, None);
@@ -407,6 +467,12 @@ fn encode<T: Document>(doc: &T) -> AppResult<Vec<u8>> {
     out.extend(body.into_iter().filter(|(k, _)| k != SCHEMA_KEY));
     let mut bytes = serde_json::to_vec_pretty(&Value::Object(out)).map_err(failed)?;
     bytes.push(b'\n');
+    if T::MAX_BYTES.is_some_and(|limit| bytes.len() as u64 > limit) {
+        return Err(AppError::msg(
+            ErrorKind::Internal,
+            Msg::new("core.store.writeFailed").arg("file", T::FILE),
+        ));
+    }
     Ok(bytes)
 }
 
