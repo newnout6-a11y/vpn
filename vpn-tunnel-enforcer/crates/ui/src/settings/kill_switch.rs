@@ -264,6 +264,7 @@ fn AddException() -> Element {
     let api = use_api();
     let add_job = use_job::<()>();
     let browse_job = use_job::<()>();
+    let mut revision = use_signal(|| 0u64);
     let mut kind = use_signal(|| ExceptionKind::App);
     let mut value = use_signal(String::new);
     let mut label = use_signal(String::new);
@@ -272,7 +273,9 @@ fn AddException() -> Element {
         let api = browse_api.clone();
         browse_job.start(move |_| async move {
             if let Some(app) = api.pick_app().await? {
+                revision += 1;
                 value.set(app.path);
+                add_job.clear();
                 if label.peek().trim().is_empty() {
                     label.set(app.name);
                 }
@@ -290,10 +293,13 @@ fn AddException() -> Element {
             l => l.to_owned(),
         };
         let (api, k) = (api.clone(), *kind.peek());
+        let sent = *revision.peek();
         add_job.start(move |_| async move {
             api.add_exception(k, v, l).await?;
-            value.set(String::new());
-            label.set(String::new());
+            if *revision.peek() == sent {
+                value.set(String::new());
+                label.set(String::new());
+            }
             Ok(())
         });
     });
@@ -319,6 +325,9 @@ fn AddException() -> Element {
                         ],
                         value: kind(),
                         on_change: move |k| {
+                            revision += 1;
+                            browse_job.cancel();
+                            browse_job.clear();
                             kind.set(k);
                             add_job.clear();
                         },
@@ -329,6 +338,9 @@ fn AddException() -> Element {
                         TextInput {
                             value: value(),
                             oninput: move |v| {
+                                revision += 1;
+                                browse_job.cancel();
+                                browse_job.clear();
                                 value.set(v);
                                 add_job.clear();
                             },
@@ -347,7 +359,11 @@ fn AddException() -> Element {
                 Field { label: t!("killSwitch.exceptionLabel"),
                     TextInput {
                         value: label(),
-                        oninput: move |v| label.set(v),
+                        oninput: move |v| {
+                            revision += 1;
+                            label.set(v);
+                            add_job.clear();
+                        },
                         placeholder: t!("killSwitch.labelPlaceholder"),
                         maxlength: 200u32,
                         on_enter: move |()| submit.call(()),

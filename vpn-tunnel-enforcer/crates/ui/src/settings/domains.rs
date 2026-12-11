@@ -11,8 +11,8 @@ use super::{ActionError, use_api, use_ctx};
 use crate::lang::tr;
 use crate::t;
 use crate::widgets::{
-    Badge, Button, ButtonKind, IconButton, IconGlyph, Panel, Segmented, Select, SelectOption, Size,
-    TextInput, Tone, use_job,
+    Badge, Button, ButtonKind, IconButton, IconGlyph, JobSlot, Panel, Segmented, Select,
+    SelectOption, Size, TextInput, Tone, use_job,
 };
 
 fn action_label(action: DomainAction) -> String {
@@ -33,6 +33,7 @@ fn action_tone(action: DomainAction) -> Tone {
 
 /// The ids in the new order after moving `index` by `delta` (`None` at the edges).
 pub(super) fn moved(rules: &[DomainRuleView], index: usize, delta: isize) -> Option<Vec<String>> {
+    rules.get(index)?;
     let target = index
         .checked_add_signed(delta)
         .filter(|&t| t < rules.len())?;
@@ -48,15 +49,27 @@ pub(super) fn Domains() -> Element {
     let mut adding = use_signal(|| false);
     let mut editing = use_signal(|| None::<String>);
     let row_job = use_job::<()>();
-    let import_job = use_job::<Option<DomainImportPreview>>();
+    // The backend holds a single picked list. A new pick must never replace it
+    // under Apply or race a delayed discard. Own all three jobs in this scope.
+    let import_job = use_job::<DomainImportPreview>();
+    let apply_job = use_job::<DomainImportReport>();
+    let discard_job = use_job::<()>();
     // Each pick gets a fresh preview box: the previous box's import report must not stay over it.
     let mut picks = use_signal(|| 0u32);
     let view = ctx.domains.read().clone();
     let pick_api = api.clone();
     let pick = move |_| {
+        if apply_job.running() || discard_job.running() {
+            return;
+        }
         let api = pick_api.clone();
         import_job.start(move |_| async move {
-            let picked = api.pick_domain_list().await?;
+            // Dismissing a replacement picker leaves its previous preview in place.
+            let picked = api
+                .pick_domain_list()
+                .await?
+                .ok_or_else(vpnte_base::AppError::cancelled)?;
+            apply_job.clear();
             picks += 1;
             Ok(picked)
         });
@@ -66,7 +79,7 @@ pub(super) fn Domains() -> Element {
         _ => None,
     };
     let (preview, import_error) = match import_job.last() {
-        Some(Ok(preview)) => (preview, None),
+        Some(Ok(preview)) => (Some(preview), None),
         Some(Err(err)) => (None, Some(err)),
         None => (None, None),
     };
@@ -77,7 +90,7 @@ pub(super) fn Domains() -> Element {
             title: t!("domainRouting.title"),
             id: "set-domains",
             actions: rsx! {
-                Button { kind: ButtonKind::Link, busy: import_job.running(), onclick: pick, {t!("domainRouting.import")} }
+                Button { kind: ButtonKind::Link, busy: import_job.running(), disabled: apply_job.running() || discard_job.running(), onclick: pick, {t!("domainRouting.import")} }
                 Button {
                     kind: ButtonKind::Link,
                     onclick: move |_| {
@@ -89,8 +102,8 @@ pub(super) fn Domains() -> Element {
             },
             p { class: "set-hint", {t!("domainRouting.description")} }
             RuleOrder { smart_ru: view.smart_ru }
-            if let Some(preview) = preview {
-                ImportPreviewBox { key: "{picks}", preview, on_close: move |()| import_job.clear() }
+            for current in preview.iter() {
+                ImportPreviewBox { key: "{picks}", preview: current.clone(), import_job, job: apply_job, discard_job }
             }
             ActionError { error: import_error }
             if adding() {
@@ -128,9 +141,14 @@ pub(super) fn Domains() -> Element {
                                 },
                                 on_move: {
                                     let api = api.clone();
+                                    let id = rule.id.clone();
                                     move |delta: isize| {
-                                        let rules = ctx.domains.peek().rules.clone();
-                                        if let Some(ids) = moved(&rules, index, delta) {
+                                        // Another window can change the order between paint and click.
+                                        let snapshot = ctx.domains.peek();
+                                        let rules = &snapshot.rules;
+                                        if let Some(index) = rules.iter().position(|r| r.id == id)
+                                            && let Some(ids) = moved(rules, index, delta)
+                                        {
                                             let api = api.clone();
                                             row_job.start(move |_| async move { api.reorder_domain_rules(ids).await });
                                         }
@@ -252,6 +270,7 @@ fn RuleForm(
 ) -> Element {
     let api = use_api();
     let job = use_job::<()>();
+    let mut revision = use_signal(|| 0u64);
     let mut text = use_signal(move || pattern);
     let mut chosen = use_signal(move || action);
     let mut blank = use_signal(|| false);
@@ -262,12 +281,15 @@ fn RuleForm(
             return;
         }
         let (api, act, id) = (api.clone(), *chosen.peek(), edit_id.clone());
+        let sent = *revision.peek();
         job.start(move |_| async move {
             match id {
                 Some(id) => api.update_domain_rule(id, value, act).await?,
                 None => api.add_domain_rule(value, act).await?,
             }
-            on_done.call(());
+            if *revision.peek() == sent {
+                on_done.call(());
+            }
             Ok(())
         });
     });
@@ -286,6 +308,7 @@ fn RuleForm(
                 TextInput {
                     value: text(),
                     oninput: move |v| {
+                        revision += 1;
                         text.set(v);
                         blank.set(false);
                         job.clear();
@@ -304,7 +327,11 @@ fn RuleForm(
                     value: Some(chosen()),
                     aria_label: t!("domainRouting.action"),
                     size: Size::Sm,
-                    on_change: move |a| chosen.set(a),
+                    on_change: move |a| {
+                        revision += 1;
+                        chosen.set(a);
+                        job.clear();
+                    },
                 }
                 IconButton {
                     glyph: IconGlyph::Check,
@@ -329,18 +356,30 @@ fn RuleForm(
 /// A picked domain list: what it holds and one action for all of it (preselected «Напрямую»,
 /// the old import's only action).
 #[component]
-fn ImportPreviewBox(preview: DomainImportPreview, on_close: EventHandler<()>) -> Element {
+fn ImportPreviewBox(
+    preview: DomainImportPreview,
+    import_job: JobSlot<DomainImportPreview>,
+    job: JobSlot<DomainImportReport>,
+    discard_job: JobSlot<()>,
+) -> Element {
     let api = use_api();
-    let job = use_job::<DomainImportReport>();
     let mut action = use_signal(|| DomainAction::Direct);
     let discard_api = api.clone();
     let close = move |_| {
+        if import_job.running() || job.running() {
+            return;
+        }
         let api = discard_api.clone();
-        // The box unmounts right away: a task of its own scope would be dropped unpolled.
-        dioxus::core::spawn_forever(async move { api.discard_domain_list().await });
-        on_close.call(());
+        discard_job.start(move |_| async move {
+            api.discard_domain_list().await;
+            Ok(())
+        });
+        import_job.clear();
     };
     let import = move |_| {
+        if import_job.running() || discard_job.running() || job.last().is_some() {
+            return;
+        }
         let (api, act) = (api.clone(), *action.peek());
         job.start(move |_| async move { api.import_domain_list(act).await });
     };
@@ -367,7 +406,7 @@ fn ImportPreviewBox(preview: DomainImportPreview, on_close: EventHandler<()>) ->
                 Some(Ok(report)) => rsx! {
                     p { class: "set-result", role: "status", {t!("ui.settings.domains.imported", count = report.added)} }
                     div { class: "set-form-actions",
-                        Button { kind: ButtonKind::Ghost, small: true, onclick: move |_| on_close.call(()), {t!("common.close")} }
+                        Button { kind: ButtonKind::Ghost, small: true, disabled: import_job.running(), onclick: move |_| import_job.clear(), {t!("common.close")} }
                     }
                 },
                 other => rsx! {
@@ -376,18 +415,18 @@ fn ImportPreviewBox(preview: DomainImportPreview, on_close: EventHandler<()>) ->
                             label: t!("domainRouting.action"),
                             options,
                             value: action(),
-                            disabled: job.running(),
+                            disabled: job.running() || import_job.running(),
                             on_change: move |a| action.set(a),
                         }
                         Button {
                             kind: ButtonKind::Primary,
                             small: true,
                             busy: job.running(),
-                            disabled: preview.new_rules == 0,
+                            disabled: preview.new_rules == 0 || import_job.running() || other.is_some(),
                             onclick: import,
                             {t!("ui.settings.domains.importApply")}
                         }
-                        Button { kind: ButtonKind::Ghost, small: true, disabled: job.running(), onclick: close,
+                        Button { kind: ButtonKind::Ghost, small: true, disabled: job.running() || import_job.running(), onclick: close,
                             {t!("common.cancel")}
                         }
                     }
@@ -414,6 +453,11 @@ mod tests {
                 overrides: None,
             })
             .collect()
+    }
+
+    #[test]
+    fn old_last_row_is_not_a_valid_source_index_after_a_refresh() {
+        assert_eq!(moved(&rules(3), 3, -1), None);
     }
 
     /// Reorder sends the whole new order; the edges do nothing.

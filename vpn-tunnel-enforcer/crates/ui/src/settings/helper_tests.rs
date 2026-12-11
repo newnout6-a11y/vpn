@@ -192,3 +192,249 @@ async fn reverting_during_save_still_requires_the_next_explicit_save() {
         "the second save restores the user's choice"
     );
 }
+
+mod overlapping_edits {
+    use super::*;
+    use crate::test_support::{click, settle};
+    use dioxus::core::{AttributeValue, ElementId, Mutation, Mutations};
+    use std::time::Duration;
+
+    fn start() -> (VirtualDom, Rc<DemoSettingsApi>, Mutations) {
+        crate::test_locales::init_locales();
+        dioxus::html::set_event_converter(Box::new(dioxus::html::SerializedHtmlEventConverter));
+        let demo = DemoSettingsApi::new("fresh", ThemeMode::default());
+        let api: Rc<dyn SettingsApi> = demo.clone();
+        let helper: Rc<dyn HelperApi> = Rc::new(DemoHelper::new(HelperScene::Installed));
+        let mut dom = VirtualDom::new(Root)
+            .with_root_context(api)
+            .with_root_context(helper);
+        let mut mount = Mutations::default();
+        dom.rebuild(&mut mount);
+        (dom, demo, mount)
+    }
+
+    fn attr(dom: &VirtualDom, edits: &Mutations, name: &str, key: &str) -> ElementId {
+        let expected = text(dom, key);
+        edits
+            .edits
+            .iter()
+            .find_map(|m| match m {
+                Mutation::SetAttribute {
+                    name: n,
+                    value: AttributeValue::Text(v),
+                    id,
+                    ..
+                } if *n == name && v == &expected => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no {name} for {key}"))
+    }
+
+    fn button(dom: &VirtualDom, edits: &Mutations, key: &str) -> ElementId {
+        let label = text(dom, key);
+        let mut last = None;
+        for m in &edits.edits {
+            match m {
+                Mutation::SetAttribute {
+                    name: "class",
+                    value: AttributeValue::Text(v),
+                    id,
+                    ..
+                } if v.starts_with("w-btn ") => last = Some(*id),
+                Mutation::CreateTextNode { value, .. } if value == &label => {
+                    return last.expect("button");
+                }
+                _ => {}
+            }
+        }
+        panic!("no button for {key}")
+    }
+
+    fn input(dom: &VirtualDom, id: ElementId, value: &str) {
+        let data = dioxus::html::PlatformEventData::new(Box::new(
+            dioxus::html::SerializedFormData::new(value.to_owned(), Vec::new()),
+        ));
+        let event = dioxus::core::Event::new(Rc::new(data) as Rc<dyn std::any::Any>, true);
+        dom.runtime().handle_event("input", event, id);
+    }
+
+    async fn finish(dom: &mut VirtualDom) {
+        settle(dom, 3, 10).await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        settle(dom, 6, 10).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn new_dns_profile_survives_the_previous_save() {
+        let (mut dom, demo, mount) = start();
+        let name = attr(
+            &dom,
+            &mount,
+            "placeholder",
+            "settings.dnsProfileNamePlaceholder",
+        );
+        let address = attr(
+            &dom,
+            &mount,
+            "placeholder",
+            "settings.dnsPrimaryPlaceholder",
+        );
+        let add = button(&dom, &mount, "settings.dnsCreate");
+        input(&dom, name, "One");
+        input(&dom, address, "192.0.2.1");
+        settle(&mut dom, 3, 10).await;
+        click(&dom, add);
+        settle(&mut dom, 3, 10).await;
+        input(&dom, name, "Two");
+        input(&dom, address, "192.0.2.2");
+        finish(&mut dom).await;
+        let dns = demo.dns();
+        assert_eq!(dns.borrow().profiles.last().unwrap().name, "One");
+        click(&dom, add);
+        finish(&mut dom).await;
+        let snapshot = dns.borrow();
+        let next = snapshot.profiles.last().unwrap();
+        assert_eq!(next.name, "Two");
+        assert_eq!(next.address, "192.0.2.2");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_exception_does_not_clear_the_next_value_and_label() {
+        let (mut dom, demo, mount) = start();
+        let value = attr(
+            &dom,
+            &mount,
+            "placeholder",
+            "killSwitch.valuePlaceholderApp",
+        );
+        let label = attr(&dom, &mount, "placeholder", "killSwitch.labelPlaceholder");
+        let add = button(&dom, &mount, "common.add");
+        input(&dom, value, r"C:\Test\One.exe");
+        settle(&mut dom, 3, 10).await;
+        click(&dom, add);
+        settle(&mut dom, 3, 10).await;
+        input(&dom, value, r"C:\Test\Two.exe");
+        input(&dom, label, "Second");
+        finish(&mut dom).await;
+        let kill = demo.kill_switch();
+        assert_eq!(
+            kill.borrow().exceptions.last().unwrap().value,
+            r"C:\Test\One.exe"
+        );
+        click(&dom, add);
+        finish(&mut dom).await;
+        let snapshot = kill.borrow();
+        let next = snapshot.exceptions.last().unwrap();
+        assert_eq!(next.value, r"C:\Test\Two.exe");
+        assert_eq!(next.label, "Second");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_app_picker_does_not_overwrite_manual_entry() {
+        let (mut dom, demo, mount) = start();
+        let value = attr(
+            &dom,
+            &mount,
+            "placeholder",
+            "killSwitch.valuePlaceholderApp",
+        );
+        let browse = button(&dom, &mount, "killSwitch.browseApp");
+        let add = button(&dom, &mount, "common.add");
+        click(&dom, browse);
+        settle(&mut dom, 3, 10).await;
+        input(&dom, value, r"C:\Test\Picked.exe");
+        finish(&mut dom).await;
+        click(&dom, add);
+        finish(&mut dom).await;
+        assert_eq!(
+            demo.kill_switch().borrow().exceptions.last().unwrap().value,
+            r"C:\Test\Picked.exe"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_rule_can_be_typed_while_the_previous_rule_is_saving() {
+        let (mut dom, demo, mount) = start();
+        let add = button(&dom, &mount, "domainRouting.addRule");
+        click(&dom, add);
+        let mut form = Mutations::default();
+        dom.render_immediate(&mut form);
+        let pattern = attr(
+            &dom,
+            &form,
+            "placeholder",
+            "domainRouting.patternPlaceholder",
+        );
+        let save = attr(&dom, &form, "aria-label", "common.save");
+        input(&dom, pattern, "first.example");
+        settle(&mut dom, 3, 10).await;
+        click(&dom, save);
+        settle(&mut dom, 3, 10).await;
+        input(&dom, pattern, "second.example");
+        finish(&mut dom).await;
+        let rules = demo.domains();
+        assert_eq!(
+            rules.borrow().rules.last().unwrap().pattern,
+            "first.example"
+        );
+        click(&dom, save);
+        finish(&mut dom).await;
+        assert_eq!(
+            rules.borrow().rules.last().unwrap().pattern,
+            "second.example"
+        );
+    }
+
+    async fn preview(dom: &mut VirtualDom, pick: ElementId) -> ElementId {
+        click(dom, pick);
+        settle(dom, 3, 10).await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let mut edits = Mutations::default();
+        for _ in 0..6 {
+            tokio::select! {
+                () = dom.wait_for_work() => {}
+                () = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+            dom.render_immediate(&mut edits);
+        }
+        button(dom, &edits, "ui.settings.domains.importApply")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn import_finishes_before_another_picker_can_replace_the_preview() {
+        let (mut dom, demo, mount) = start();
+        let pick = button(&dom, &mount, "domainRouting.import");
+        let apply = preview(&mut dom, pick).await;
+        click(&dom, apply);
+        settle(&mut dom, 3, 10).await;
+        click(&dom, pick);
+        // The demo picker finishes in 400ms; import takes 500ms. Unmounting
+        // the first preview here would cancel the import job that it owned.
+        settle(&mut dom, 3, 10).await;
+        tokio::time::advance(Duration::from_millis(400)).await;
+        settle(&mut dom, 3, 10).await;
+        finish(&mut dom).await;
+        assert_eq!(demo.domains().borrow().rules.len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_replacement_cannot_apply_the_previous_preview() {
+        let (mut dom, demo, mount) = start();
+        let pick = button(&dom, &mount, "domainRouting.import");
+        let apply = preview(&mut dom, pick).await;
+        click(&dom, pick);
+        settle(&mut dom, 3, 10).await;
+        click(&dom, apply);
+        let mut edits = Mutations::default();
+        dom.render_immediate(&mut edits);
+        assert!(
+            !edits.edits.iter().any(|m| matches!(m,
+                Mutation::SetAttribute {name: "aria-busy", id, value: AttributeValue::Text(v), ..}
+                    if *id == apply && v == "true"
+            )),
+            "the old preview must not start a write while a new pick is pending"
+        );
+        finish(&mut dom).await;
+        assert!(demo.domains().borrow().rules.is_empty());
+    }
+}

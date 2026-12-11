@@ -161,6 +161,8 @@ fn CreateDns() -> Element {
     let api = use_api();
     let check_job = use_job::<DnsKind>();
     let create_job = use_job::<()>();
+    // A reply belongs to the submitted draft, not what the user typed next.
+    let mut revision = use_signal(|| 0u64);
     let mut name = use_signal(String::new);
     let mut address = use_signal(String::new);
     let check_api = api.clone();
@@ -188,11 +190,15 @@ fn CreateDns() -> Element {
             address.peek().trim().to_owned(),
         );
         let api = api.clone();
+        let sent = *revision.peek();
         create_job.start(move |_| async move {
             api.create_dns(n, a).await?;
-            name.set(String::new());
-            address.set(String::new());
-            check_job.clear();
+            if *revision.peek() == sent {
+                name.set(String::new());
+                address.set(String::new());
+                check_job.cancel();
+                check_job.clear();
+            }
             Ok(())
         });
     };
@@ -207,7 +213,11 @@ fn CreateDns() -> Element {
                 Field { label: t!("settings.dnsProfileName"),
                     TextInput {
                         value: name(),
-                        oninput: move |v| name.set(v),
+                        oninput: move |v| {
+                            revision += 1;
+                            name.set(v);
+                            create_job.clear();
+                        },
                         placeholder: t!("settings.dnsProfileNamePlaceholder"),
                         maxlength: 120u32,
                     }
@@ -220,7 +230,9 @@ fn CreateDns() -> Element {
                         TextInput {
                             value: address(),
                             oninput: move |v| {
+                                revision += 1;
                                 address.set(v);
+                                create_job.clear();
                                 // A check of the previous text must not land on the new one.
                                 check_job.cancel();
                                 check_job.clear();
