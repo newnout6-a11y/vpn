@@ -873,3 +873,25 @@ fn a_non_file_store_is_not_evidence_of_an_empty_install() {
     std::fs::create_dir(tmp.path().join("i18n.json")).unwrap();
     assert!(LegacyDir::at(tmp.path()).stores_present().is_err());
 }
+
+#[test]
+fn a_backup_directory_is_not_an_absent_or_blank_input() {
+    let tmp = TempDir::new("non-file-backup");
+    let old = LegacyDir::at(tmp.path());
+    std::fs::create_dir(tmp.path().join("live-server-checks.json.bak")).unwrap();
+    assert!(matches!(
+        old.read_backup_stamped("live-server-checks"),
+        Err(DocError::Io(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn redirected_legacy_input_is_not_followed() {
+    let tmp = TempDir::new("legacy-link");
+    let old = LegacyDir::at(tmp.path());
+    tmp.write("other.json", "{}");
+    std::os::unix::fs::symlink("other.json", tmp.path().join("i18n.json")).unwrap();
+    assert!(old.stores_present().is_err());
+    assert!(matches!(old.read("i18n"), Err(DocError::Io(_))));
+}

@@ -544,3 +544,25 @@ fn bounded_store_is_symmetric_and_preserves_oversize_input() {
     let exact = put(tmp.path(), Capped::FILE, &"x".repeat(128));
     assert_eq!(read_bounded(&exact, 128).unwrap(), vec![b'x'; 128]);
 }
+
+#[test]
+fn an_exact_retry_is_not_a_license_to_overwrite_an_edit() {
+    let dir = TempDir::new("store-exact-retry");
+    let root = dir.path();
+    let doc = Doc {
+        count: 7,
+        ..Doc::default()
+    };
+    assert!(!Store::<Doc>::contains_exact(root, &doc));
+    assert!(Store::<Doc>::install_new(root, &doc).unwrap());
+    assert!(Store::<Doc>::contains_exact(root, &doc));
+    let path = root.join(Doc::FILE);
+    let mut later = std::fs::read(&path).unwrap();
+    later.push(b' ');
+    std::fs::write(&path, &later).unwrap();
+    assert!(!Store::<Doc>::contains_exact(root, &doc));
+    assert!(!Store::<Doc>::install_new(root, &doc).unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), later);
+    assert!(Store::<Vault>::install_new(root, &Vault::default()).unwrap());
+    assert!(!Store::<Vault>::contains_exact(root, &Vault::default()));
+}

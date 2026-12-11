@@ -35,7 +35,7 @@ impl LegacyDir {
     pub fn stores_present(&self) -> std::io::Result<Vec<&'static str>> {
         let mut present = Vec::new();
         for (name, _) in STORES {
-            match std::fs::metadata(self.path.join(format!("{name}.json"))) {
+            match std::fs::symlink_metadata(self.path.join(format!("{name}.json"))) {
                 Ok(meta) if meta.is_file() => present.push(*name),
                 Ok(_) => {
                     return Err(std::io::Error::new(
@@ -108,12 +108,33 @@ impl LegacyDir {
         }
         // std opens with FILE_SHARE_READ | WRITE | DELETE, so a running old app can still replace
         // the file atomically while we read it.
-        let file = match File::open(self.path.join(file)) {
+        let path = self.path.join(file);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "legacy input is not a regular file",
+                )
+                .into());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+        let file = match File::open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        if file.metadata()?.len() > MAX_DOC_BYTES {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "legacy file changed during open",
+            )
+            .into());
+        }
+        if metadata.len() > MAX_DOC_BYTES {
             return Err(DocError::TooLarge);
         }
         // The file may grow between the size check and the read: cap the read as well.

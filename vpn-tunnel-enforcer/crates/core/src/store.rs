@@ -165,6 +165,24 @@ impl<T: Document> Store<T> {
         }
     }
 
+    /// On retry, confirm that a non-secret document already contains the
+    /// exact bytes we would publish, without interpreting a changed document,
+    /// rewriting it, or claiming to know who created it. This is intentionally
+    /// not an ownership test; never use it to authorize replacing a file.
+    pub fn contains_exact(root: &Path, doc: &T) -> bool {
+        if T::HOLDS_SECRETS {
+            return false;
+        }
+        let path = root.join(T::FILE);
+        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            return false;
+        }
+        let Ok(expected) = encode(doc) else {
+            return false;
+        };
+        read_bounded(&path, expected.len() as u64).is_ok_and(|bytes| bytes == expected)
+    }
+
     /// Full path of the backing file.
     pub fn path(&self) -> &Path {
         &self.path
