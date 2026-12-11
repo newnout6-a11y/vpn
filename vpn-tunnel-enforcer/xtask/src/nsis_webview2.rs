@@ -71,11 +71,10 @@ fn shipped_branch_uses_the_documented_keys_and_the_pinned_bootstrapper() {
             .iter()
             .any(|l| l.contains("kernel32::CreateProcessW(p 0, t R3,"))
     );
-    assert!(
-        lines
-            .iter()
-            .any(|l| l.contains("kernel32::WaitForSingleObject(p $WebView2Process, i -1)"))
-    );
+    assert!(lines.contains(&"!define WV2_PROCESS_TIMEOUT_MS 180000"));
+    assert!(lines.iter().any(|l| l.contains(
+        "kernel32::WaitForSingleObject(p $WebView2Process, i ${WV2_PROCESS_TIMEOUT_MS}) i .R0"
+    )));
     for banned in [
         "Abort",
         "Quit",
@@ -84,6 +83,7 @@ fn shipped_branch_uses_the_documented_keys_and_the_pinned_bootstrapper() {
         "ExecShell",
         "nsExec",
         "runas",
+        "TerminateProcess",
     ] {
         assert!(
             lines.iter().all(|l| !l.contains(banned)),
@@ -230,7 +230,7 @@ fn branch_decisions_run_against_a_scratch_key() {
                 base.create(sub).unwrap().set_string("pv", value).unwrap();
             }
         }
-        let (running, version, exit, note) = run_case(&makensis, &scratch, k, i, &case.run);
+        let (running, version, exit, note) = run_case(&makensis, &scratch, k, i, &case.run, 15_000);
         let (want_version, want_exit, want_note) = case.expect;
         assert_eq!(
             (version.as_str(), exit.as_str(), note.as_str()),
@@ -248,6 +248,14 @@ fn branch_decisions_run_against_a_scratch_key() {
             "case {i}: ran although found"
         );
     }
+    // A slow updater must not hang setup or get retried. Restrict its wait
+    // to 100 ms; the stand-in finishes on its own and never alters the key.
+    let _ = CURRENT_USER.remove_tree(k);
+    let stalled = r#""$SYSDIR\cmd.exe" /c ping -n 4 127.0.0.1 >nul"#;
+    let (running, version, exit, note) =
+        run_case(&makensis, &scratch, k, cases.len(), stalled, 100);
+    assert!(running && version.is_empty());
+    assert_eq!((exit.as_str(), note.as_str()), ("timeout", "not ready"));
     drop(key);
     fs::remove_dir_all(&scratch).unwrap();
 }
@@ -259,6 +267,7 @@ fn run_case(
     key: &str,
     i: usize,
     run: &str,
+    wait_ms: u32,
 ) -> (bool, String, String, String) {
     let exe = scratch.join(format!("wv2-case-{i}.exe"));
     let out = scratch.join(format!("wv2-case-{i}.txt"));
@@ -267,12 +276,12 @@ fn run_case(
         "Unicode true\nRequestExecutionLevel user\nSilentInstall silent\nOutFile \"{exe}\"\n\
          !include LogicLib.nsh\n!define WV2_MACHINE_ROOT HKCU\n!define WV2_MACHINE_KEY \"{key}\\machine\"\n\
          !define WV2_USER_KEY \"{key}\\user\"\n!define WV2_RUN '{run}'\n!define WV2_SETTLE_SECONDS 2\n\
-         !define WV2_RETRY_SECONDS 2\n!include \"{nsh}\"\nLangString WebView2Installing 1033 \"installing\"\n\
+         !define WV2_RETRY_SECONDS 2\n!define WV2_PROCESS_TIMEOUT_MS {wait_ms}\n!include \"{nsh}\"\nLangString WebView2Installing 1033 \"installing\"\n\
          LangString WebView2Later 1033 \"later\"\nLangString WebView2NotReady 1033 \"not ready\"\n\
          Function .onInit\n  SetRegView 64\nFunctionEnd\n\
          Section\n  Call StartWebView2\n  StrCpy $5 \"\"\n  ${{If}} $WebView2Process != \"\"\n\
          System::Call 'kernel32::WaitForSingleObject(p $WebView2Process, i 0) i .r5'\n  ${{EndIf}}\n\
-         Call EnsureWebView2\n  FileOpen $0 \"{out}\" w\n  FileWrite $0 \"$5|$R0|$R1|$WebView2Note\"\n\
+         Call EnsureWebView2\n  StrCmp $WebView2Process \"\" +2\n  Quit\n  FileOpen $0 \"{out}\" w\n  FileWrite $0 \"$5|$R0|$R1|$WebView2Note\"\n\
          FileClose $0\nSectionEnd\n",
         exe = win(&exe),
         nsh = win(&nsh),

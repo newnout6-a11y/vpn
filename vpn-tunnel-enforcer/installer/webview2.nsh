@@ -21,6 +21,11 @@
 !ifndef WV2_RUN
   !define WV2_RUN '"$INSTDIR\resources\MicrosoftEdgeWebview2Setup.exe" /silent /install'
 !endif
+; Bound setup even if the updater never exits. A timeout only drops our handle:
+; the Microsoft updater may finish asynchronously; never kill or start a second copy.
+!ifndef WV2_PROCESS_TIMEOUT_MS
+  !define WV2_PROCESS_TIMEOUT_MS 180000
+!endif
 ; Seconds to wait for the registration after a successful exit (see EnsureWebView2), and after its one retry.
 !ifndef WV2_SETTLE_SECONDS
   !define WV2_SETTLE_SECONDS 120
@@ -91,7 +96,7 @@ FunctionEnd
 
 ; Waits for the bootstrapper StartWebView2 started (started here when it was not) and leaves $R0 = the runtime's
 ; version ("" = still missing) and $R1 = the bootstrapper's exit code ("" = not run, "error" = could not be
-; started). Never aborts.
+; started/read, "timeout" = still running when our wait elapsed). Never aborts.
 Function EnsureWebView2
   ${If} $WebView2Started != 1
     Call StartWebView2
@@ -112,6 +117,8 @@ Function EnsureWebView2
     Call WaitWebView2
     ; It ran fine once: not ready yet, whatever the second run says (no internet advice).
     StrCpy $WebView2Note "$\r$\n$\r$\n$(WebView2NotReady)"
+  ${ElseIf} $R1 == "timeout"
+    StrCpy $WebView2Note "$\r$\n$\r$\n$(WebView2NotReady)"
   ${Else}
     StrCpy $WebView2Note "$\r$\n$\r$\n$(WebView2Later)"
   ${EndIf}
@@ -129,8 +136,17 @@ FunctionEnd
 Function WaitWebView2
   StrCpy $R1 $WebView2Exit
   ${If} $WebView2Process != ""
-    System::Call 'kernel32::WaitForSingleObject(p $WebView2Process, i -1)'
-    System::Call 'kernel32::GetExitCodeProcess(p $WebView2Process, *i .R1)'
+    System::Call 'kernel32::WaitForSingleObject(p $WebView2Process, i ${WV2_PROCESS_TIMEOUT_MS}) i .R0'
+    ${If} $R0 == 0 ; WAIT_OBJECT_0
+      System::Call 'kernel32::GetExitCodeProcess(p $WebView2Process, *i .R1) i .R0'
+      ${If} $R0 == 0
+        StrCpy $R1 "error"
+      ${EndIf}
+    ${ElseIf} $R0 == 258 ; WAIT_TIMEOUT
+      StrCpy $R1 "timeout"
+    ${Else}
+      StrCpy $R1 "error"
+    ${EndIf}
     System::Call 'kernel32::CloseHandle(p $WebView2Process)'
     StrCpy $WebView2Process ""
   ${EndIf}
