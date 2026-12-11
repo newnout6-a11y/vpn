@@ -19,6 +19,7 @@ use vpnte_base::Msg;
 use vpnte_core::store::{Document, Mode, Store};
 
 mod admission;
+mod checked;
 mod error;
 mod lock;
 mod model;
@@ -32,6 +33,7 @@ mod writer;
 
 pub(crate) use admission::admitted;
 pub use admission::{RegAdmit, no_registry};
+pub use checked::CheckedJournal;
 pub use error::TweakError;
 pub use lock::LOCK_FILE;
 pub use model::{
@@ -74,6 +76,9 @@ pub struct TweakDoc {
 impl Document for TweakDoc {
     const FILE: &'static str = "tweaks.json";
     const VERSION: u32 = 1;
+    // Keep an oversized existing journal intact and refuse to publish one
+    // maintenance cannot open. No policy change for unrelated documents.
+    const MAX_BYTES: Option<u64> = Some(8 * 1024 * 1024);
 }
 
 /// What a feature's values look like now.

@@ -32,6 +32,13 @@ pub(super) fn hold(root: &Path) -> Held {
     }
 }
 
+/// Maintenance cannot declare success after falling back to no file lock.
+pub(super) fn try_now(root: &Path) -> io::Result<Held> {
+    Ok(Held {
+        _file: Some(take(root, Duration::ZERO)?),
+    })
+}
+
 fn take(root: &Path, wait: Duration) -> io::Result<File> {
     std::fs::create_dir_all(root)?;
     let file = OpenOptions::new()
