@@ -222,6 +222,17 @@ impl Servers {
                     if doc.active_profile_id != saved.active_profile_id {
                         active = Some(doc.active_profile_id.clone());
                     }
+                    // A refresh can replace the selected key while retaining its row ID.
+                    // Supersede exit lookups under the same writer lock as record_country.
+                    if active.is_some()
+                        || (changed
+                            && doc.active_profile_id.as_ref().is_some_and(|id| {
+                                doc.row(id).map(|row| &row.profile)
+                                    != saved.row(id).map(|row| &row.profile)
+                            }))
+                    {
+                        self.geo_generation.fetch_add(1, Ordering::SeqCst);
+                    }
                 }
                 Err(_) => *doc = saved.clone(),
             });
@@ -310,10 +321,11 @@ impl Servers {
                 return Err(AppError::conflict(Msg::new("servers.locked")));
             }
             let row = row.clone();
+            // An explicit re-selection also supersedes lookups; changes are handled in update.
+            if doc.active_profile_id.as_ref() == Some(id) {
+                self.geo_generation.fetch_add(1, Ordering::SeqCst);
+            }
             doc.active_profile_id = Some(id.clone());
-            // Under the writer lock, so `record_country` sees either the old or the new generation
-            // together with the matching selection.
-            self.geo_generation.fetch_add(1, Ordering::SeqCst);
             Ok(row)
         })
     }

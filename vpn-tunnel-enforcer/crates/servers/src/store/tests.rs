@@ -648,6 +648,61 @@ fn country_needs_the_current_generation() {
     );
 }
 
+#[test]
+fn entry_country_checks_the_queried_host_and_returns_the_displayed_result() {
+    use crate::model::CountrySource;
+    let (_dir, s) = open();
+    let ids = s.add(three(), keys(ClientDevice::Pc)).unwrap().added;
+    let id = &ids[0];
+    let entry = country("SE", CountrySource::EntryIp);
+    s.select(&ids[1], SelectBy::User).unwrap();
+    assert_eq!(
+        s.record_entry_country(id, "old.example.com", entry)
+            .unwrap(),
+        None
+    );
+    assert!(s.get(id).unwrap().country.is_none());
+    assert_eq!(
+        s.record_entry_country(id, "DE.example.COM", entry).unwrap(),
+        Some(entry.iso2)
+    );
+    let exit = country("NL", CountrySource::ExitIp);
+    assert_eq!(
+        s.record_entry_country(id, "de.example.com", exit).unwrap(),
+        None
+    );
+    assert!(s.record_country(id, exit, s.geo_generation()).unwrap());
+    assert_eq!(
+        s.record_entry_country(id, "de.example.com", entry).unwrap(),
+        Some(exit.iso2)
+    );
+    assert_eq!(s.get(id).unwrap().country, Some(exit));
+    assert_eq!(
+        s.record_entry_country(&ProfileId::from("gone"), "de.example.com", entry)
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn a_replaced_active_key_supersedes_an_exit_lookup() {
+    use crate::model::CountrySource;
+    let (_dir, s) = open();
+    let ids = s.add(three(), keys(ClientDevice::Pc)).unwrap().added;
+    let before = s.geo_generation();
+    s.update(|doc| {
+        doc.row_mut(&ids[0])
+            .unwrap()
+            .set_profile(&vless("DE", "new.example", 443, UUID_A))
+    })
+    .unwrap();
+    assert!(
+        !s.record_country(&ids[0], country("SE", CountrySource::ExitIp), before)
+            .unwrap()
+    );
+    assert!(s.get(&ids[0]).unwrap().country.is_none());
+}
+
 /// Servers spec §7 #24, S-10: pings live in memory only and are announced.
 #[test]
 fn pings_are_memory_only() {

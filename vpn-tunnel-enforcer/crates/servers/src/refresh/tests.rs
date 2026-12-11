@@ -79,6 +79,8 @@ fn refresh_interval_follows_override_then_provider() {
 #[test]
 fn due_rule() {
     let mut g = sub_group("g", "https://sub.example.com/feed");
+    g.imported_at = UnixMs::MIN;
+    assert!(is_due(&g, NOW));
     g.imported_at = NOW - 30 * MIN;
     assert!(is_due(&g, NOW));
     g.fetch.last_attempt_at = Some(NOW - MIN);
@@ -374,6 +376,40 @@ fn health_follows_the_endpoint_and_locked_rows_heal() {
     assert_eq!((r.updated, r.added.len()), (1, 0));
     assert!(!locked[0].is_locked());
     assert_eq!(locked[0].profile().unwrap(), de);
+}
+
+#[test]
+fn a_host_move_drops_country_evidence_even_when_the_row_id_survives() {
+    use crate::model::{CountrySource, VerifiedCountry};
+    use vpnte_profiles::countries::Iso2;
+    let g = sub_group("g", "https://sub.example.com/feed");
+    let old = vless("DE", "old.example", 443, UUID_A);
+    let rotated = vless("DE", "old.example", 443, UUID_B);
+    let moved = vless("DE", "new.example", 443, UUID_B);
+    for source in [
+        CountrySource::EntryIp,
+        CountrySource::HealthTrace,
+        CountrySource::ExitIp,
+    ] {
+        let mut rows = vec![row(&g, &old, Origin::Feed)];
+        let id = rows[0].id.clone();
+        let country = VerifiedCountry {
+            iso2: Iso2::new("SE").unwrap(),
+            at: NOW - MIN,
+            ip: None,
+            source,
+        };
+        rows[0].country = Some(country);
+        reconcile(&g, &mut rows, vec![old.clone()], true, NOW).unwrap();
+        assert_eq!(rows[0].country, Some(country));
+        reconcile(&g, &mut rows, vec![rotated.clone()], true, NOW).unwrap();
+        assert_eq!(rows[0].country.is_some(), source == CountrySource::EntryIp);
+        rows[0].country = Some(country);
+        let report = reconcile(&g, &mut rows, vec![moved.clone()], true, NOW).unwrap();
+        assert_eq!(report.updated, 1);
+        assert_eq!(rows[0].id, id);
+        assert!(rows[0].country.is_none());
+    }
 }
 
 // --- orchestration over a loopback panel ---

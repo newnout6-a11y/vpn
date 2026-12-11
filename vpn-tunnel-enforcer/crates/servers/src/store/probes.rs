@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use vpnte_base::AppResult;
 use vpnte_base::types::now_ms;
+use vpnte_profiles::countries::Iso2;
 
 use super::{HealthUpdate, Servers, ServersEvent, VerdictUpdate};
 use crate::model::{
@@ -88,6 +89,29 @@ impl Servers {
                 return Ok(false);
             }
             Ok(doc.row_mut(id).is_some_and(|row| set_country(row, country)))
+        })
+    }
+
+    /// Commits a manual entry-IP lookup only if the row still points at the queried host.
+    /// The selection may have changed; the endpoint may not. Return the country actually
+    /// displayed, since recent exit evidence takes precedence over a server's own location.
+    pub fn record_entry_country(
+        &self,
+        id: &ProfileId,
+        expected_server: &str,
+        country: VerifiedCountry,
+    ) -> AppResult<Option<Iso2>> {
+        self.update(|doc| {
+            let Some(row) = doc.row_mut(id) else {
+                return Ok(None);
+            };
+            if country.source != CountrySource::EntryIp
+                || !row.server.eq_ignore_ascii_case(expected_server)
+            {
+                return Ok(None);
+            }
+            set_country(row, country);
+            Ok(row.display_country())
         })
     }
 

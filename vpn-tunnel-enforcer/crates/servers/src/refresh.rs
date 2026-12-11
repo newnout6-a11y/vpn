@@ -76,7 +76,7 @@ pub fn is_due(group: &ServerGroup, now: UnixMs) -> bool {
         .unwrap_or(group.imported_at);
     let interval = i64::try_from(refresh_interval(group).as_millis()).unwrap_or(i64::MAX);
     // A stamp from the future (the clock was wrong then) would stop refreshes until that date.
-    since > now || now - since >= interval
+    since > now || now.saturating_sub(since) >= interval
 }
 
 /// The URL and device a subscription group is fetched with; `None` for the manual group and for a

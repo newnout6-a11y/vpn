@@ -10,7 +10,9 @@ use vpnte_base::AppResult;
 use vpnte_base::types::UnixMs;
 use vpnte_profiles::model::{Kind, Profile, Source};
 
-use crate::model::{ArchiveReason, Archived, Origin, ProfileId, RowTricks, ServerGroup, ServerRow};
+use crate::model::{
+    ArchiveReason, Archived, CountrySource, Origin, ProfileId, RowTricks, ServerGroup, ServerRow,
+};
 
 /// How long a key may be missing from complete answers before it is archived: the shortest
 /// provider interval, so one bad answer never archives while a real removal is archived on the
@@ -254,6 +256,15 @@ pub fn reconcile(
             // Both verdicts were about the old endpoint or account.
             row.health = None;
             row.verdict = None;
+            // An entry-IP lookup still describes the same host after a password rotation.
+            // Exit evidence, however, belongs to a specific endpoint and account.
+            if old.server != new.server
+                || row
+                    .country
+                    .is_some_and(|c| c.source != CountrySource::EntryIp)
+            {
+                row.country = None;
+            }
         }
         row.last_seen_at = Some(now);
         row.missing_since = None;
