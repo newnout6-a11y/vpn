@@ -354,8 +354,16 @@ impl RuleSetService {
 /// caller sees the same failure (one notice per failure streak) without a new download.
 fn backing_off(doc: &RuleSetsDoc, now: UnixMs) -> Option<RefreshFault> {
     let fault = doc.last_error.as_ref()?;
-    let recent = doc.last_check.is_some_and(|t| now - t < INVALID_BACKOFF_MS);
+    let recent = doc
+        .last_check
+        .is_some_and(|t| recent(t, now, INVALID_BACKOFF_MS));
     (recent && matches!(fault, RefreshFault::Invalid { .. })).then(|| fault.clone())
+}
+
+/// A future timestamp after a clock correction must not indefinitely suppress retries.
+/// Saturation also handles damaged persisted timestamps without arithmetic overflow.
+fn recent(then: UnixMs, now: UnixMs, window: i64) -> bool {
+    (0..window).contains(&now.saturating_sub(then))
 }
 
 /// Refresh: download → validate → promote.
@@ -387,13 +395,19 @@ impl RuleSetService {
         F: AsyncFn(&'static str) -> Option<(Vec<u8>, RouteKind)>,
     {
         let _guard = tokio::select! {
-            guard = self.running.lock() => guard,
+            biased;
             () = cancel.cancelled() => return RefreshOutcome::Cancelled,
+            guard = self.running.lock() => guard,
         };
-        self.recheck().await;
+        self.recheck(cancel).await;
+        if cancel.is_cancelled() {
+            return RefreshOutcome::Cancelled;
+        }
         let doc = self.store.snapshot();
         let interval_ms = i64::from(interval_h) * 3_600_000;
-        let fresh = doc.last_ok.is_some_and(|t| now_ms() - t < interval_ms)
+        let fresh = doc
+            .last_ok
+            .is_some_and(|t| recent(t, now_ms(), interval_ms))
             && doc
                 .current
                 .as_ref()
@@ -411,8 +425,25 @@ impl RuleSetService {
         let started = now_ms();
         let staging = self.root.join(STAGING);
         let staged = self.stage(&staging, cancel, &fetch).await;
+        self.finish_stage(&staging, started, staged, cancel).await
+    }
+
+    /// The commit point: a cancellation observed up to here wins over either verdict.
+    /// Once the rename starts we finish publishing and report its real outcome.
+    async fn finish_stage(
+        &self,
+        staging: &Path,
+        started: UnixMs,
+        staged: Result<BTreeMap<String, FileInfo>, Option<RefreshFault>>,
+        cancel: &CancellationToken,
+    ) -> RefreshOutcome {
+        let staged = if cancel.is_cancelled() {
+            Err(None)
+        } else {
+            staged
+        };
         let fault = match staged {
-            Ok(files) => match self.promote(&staging, started, files).await {
+            Ok(files) => match self.promote(staging, started, files).await {
                 Ok(generation) => {
                     tracing::info!(%generation, "smart-RU rule sets updated");
                     return RefreshOutcome::Updated { generation };
@@ -420,12 +451,12 @@ impl RuleSetService {
                 Err(fault) => fault,
             },
             Err(None) => {
-                let _ = tokio::fs::remove_dir_all(&staging).await;
+                let _ = tokio::fs::remove_dir_all(staging).await;
                 return RefreshOutcome::Cancelled;
             }
             Err(Some(fault)) => fault,
         };
-        let _ = tokio::fs::remove_dir_all(&staging).await;
+        let _ = tokio::fs::remove_dir_all(staging).await;
         tracing::warn!(
             ?fault,
             "smart-RU rule sets not updated; the active files stay in use"
@@ -443,7 +474,7 @@ impl RuleSetService {
     /// A generation promoted under older checks is checked once under these (fixlists-a7): it
     /// stays when it passes and gives way to the bundled files when it does not. Until then
     /// `select` passes it over; an engine that cannot run leaves it unchecked.
-    async fn recheck(&self) {
+    async fn recheck(&self, cancel: &CancellationToken) {
         let (Some(generation), checks) = self.store.read(|d| (d.current.clone(), d.checks)) else {
             return;
         };
@@ -453,10 +484,16 @@ impl RuleSetService {
         let dir = self.root.join(&generation);
         let mut verdict = Some(true);
         for (tag, file, _) in RULE_SETS {
+            if cancel.is_cancelled() {
+                return;
+            }
             verdict = validate(&self.engine, &dir.join(file), tag, &self.bundled).await;
             if verdict != Some(true) {
                 break;
             }
+        }
+        if cancel.is_cancelled() {
+            return;
         }
         let saved = match verdict {
             Some(true) => self.store.update(|d| d.checks = CHECKS),
@@ -494,6 +531,9 @@ impl RuleSetService {
         tokio::fs::create_dir_all(staging).await.map_err(storage)?;
         let mut files = BTreeMap::new();
         for (tag, file, url) in RULE_SETS {
+            if cancel.is_cancelled() {
+                return Err(None);
+            }
             let fetched = fetch(url).await;
             if cancel.is_cancelled() {
                 return Err(None);
@@ -505,6 +545,9 @@ impl RuleSetService {
             };
             let path = staging.join(file);
             write_synced(&path, &bytes).await.map_err(storage)?;
+            if cancel.is_cancelled() {
+                return Err(None);
+            }
             match validate(&self.engine, &path, tag, &self.bundled).await {
                 Some(true) => {}
                 Some(false) => {

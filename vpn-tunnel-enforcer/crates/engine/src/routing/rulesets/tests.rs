@@ -636,7 +636,7 @@ async fn a_generation_from_older_checks_is_checked_once() {
         .update(|d| d.current = Some(generation.clone()))
         .unwrap();
     assert_eq!(s.select(true, false).unwrap().0, ActiveSource::Bundled);
-    s.recheck().await;
+    s.recheck(&CancellationToken::new()).await;
     assert_eq!(s.store.read(|d| d.checks), CHECKS);
     let managed = s.select(true, false).unwrap().0;
     assert!(
@@ -656,7 +656,82 @@ async fn a_generation_from_older_checks_is_checked_once() {
     )
     .unwrap();
     s.store.update(|d| d.checks = 0).unwrap();
-    s.recheck().await;
+    s.recheck(&CancellationToken::new()).await;
     assert_eq!(s.store.read(|d| d.current.clone()), None);
     assert_eq!(s.select(true, false).unwrap().0, ActiveSource::Bundled);
+}
+
+/// A completed stage is still unpublished. Cancellation of either the last file
+/// check or a successful attempt must not clobber the active generation or metadata.
+#[tokio::test]
+async fn cancelled_at_the_commit_boundary_keeps_the_last_generation() {
+    let t = TempDir::new("rulesets-commit");
+    let s = service(&t);
+    let cancel = CancellationToken::new();
+    let staging = s.root.join(STAGING);
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::write(staging.join("fixture"), b"old").unwrap();
+    let first = s
+        .finish_stage(&staging, 41, Ok(BTreeMap::new()), &cancel)
+        .await;
+    assert_eq!(
+        first,
+        RefreshOutcome::Updated {
+            generation: "gen-41".into()
+        }
+    );
+    let old = s.store.snapshot();
+    cancel.cancel();
+    for staged in [Ok(BTreeMap::new()), Err(Some(RefreshFault::Storage))] {
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("fixture"), b"new").unwrap();
+        assert_eq!(
+            s.finish_stage(&staging, 42, staged, &cancel).await,
+            RefreshOutcome::Cancelled
+        );
+        assert_eq!(s.store.snapshot(), old);
+        assert!(!staging.exists() && !s.root.join("gen-42").exists());
+        assert_eq!(
+            std::fs::read(s.root.join("gen-41/fixture")).unwrap(),
+            b"old"
+        );
+    }
+    let reopened = service(&t);
+    assert_eq!(reopened.store.snapshot(), old, "also unchanged on disk");
+}
+
+/// A cancelled request doesn't take an immediately available lock and report Fresh
+/// or overwrite failure metadata when the scheduler wakes both branches at once.
+#[tokio::test]
+async fn pre_cancel_wins_before_reading_or_fetching() {
+    let t = TempDir::new("rulesets-early-cancel");
+    let s = service(&t);
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let before = s.store.snapshot();
+    let never = async |_: &'static str| panic!("no download should start");
+    assert_eq!(
+        s.refresh_with(true, 24, &cancel, never).await,
+        RefreshOutcome::Cancelled
+    );
+    assert_eq!(before, s.store.snapshot());
+    assert!(!s.root.exists());
+}
+
+#[test]
+fn refresh_windows_expire_at_the_boundary_and_ignore_future_timestamps() {
+    assert!(recent(100, 100, 10));
+    assert!(recent(100, 109, 10));
+    for (then, now) in [(100, 110), (100, 99), (i64::MAX, 1), (i64::MIN, 1)] {
+        assert!(!recent(then, now, 10));
+    }
+    let d = RuleSetsDoc {
+        last_check: Some(200),
+        last_error: Some(RefreshFault::Invalid {
+            file: "fixture".into(),
+        }),
+        ..Default::default()
+    };
+    assert!(backing_off(&d, 201).is_some());
+    assert!(backing_off(&d, 199).is_none());
 }

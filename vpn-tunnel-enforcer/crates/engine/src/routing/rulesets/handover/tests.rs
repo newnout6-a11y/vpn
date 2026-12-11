@@ -238,3 +238,19 @@ async fn a_prune_keeps_every_users_noted_set() {
         [true, false, false, true]
     );
 }
+
+#[test]
+fn local_hand_over_enforces_the_aggregate_limit_during_read() {
+    let t = TempDir::new("handover-size");
+    for (_, file, _) in RULE_SETS {
+        std::fs::write(t.path().join(file), [1]).unwrap();
+    }
+    let last = t.path().join(RULE_SETS.last().unwrap().1);
+    let available = MAX_HANDOVER_BYTES - (RULE_SETS.len() - 1);
+    std::fs::write(&last, vec![1; available]).unwrap();
+    assert!(RuleSetFiles::read(t.path()).unwrap().well_formed());
+    std::fs::write(&last, vec![1; available + 1]).unwrap();
+    assert!(RuleSetFiles::read(t.path()).is_none());
+    std::fs::write(&last, []).unwrap();
+    assert!(RuleSetFiles::read(t.path()).is_none());
+}

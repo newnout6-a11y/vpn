@@ -6,6 +6,7 @@
 //! that folder per Windows user and kept across a restart while its bytes still hash to it: one
 //! user's lists never steer another's routing (speed3 P-1).
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
@@ -52,23 +53,33 @@ impl RuleSetFiles {
     /// Every rule-set file of `dir` (blocking); `None` when one is missing or empty, or all
     /// together are over [`MAX_HANDOVER_BYTES`].
     pub fn read(dir: &Path) -> Option<Self> {
-        let files = RULE_SETS
-            .iter()
-            .map(|(_, name, _)| {
-                let data = std::fs::read(dir.join(name)).ok()?;
-                Some(RuleSetFile {
-                    name: (*name).to_owned(),
-                    data,
-                })
-            })
-            .collect::<Option<Vec<_>>>()?;
-        let set = Self { files };
-        let total: usize = set.files.iter().map(|f| f.data.len()).sum();
-        if total > MAX_HANDOVER_BYTES {
-            // The service then keeps the lists it has: say so where the cause can be seen.
-            tracing::warn!(total, "Smart RU lists over the hand-over cap; not sent");
+        let mut files = Vec::with_capacity(RULE_SETS.len());
+        let mut remaining = MAX_HANDOVER_BYTES;
+        for (_, name, _) in RULE_SETS {
+            let file = std::fs::File::open(dir.join(name)).ok()?;
+            if !file.metadata().ok()?.is_file() {
+                return None;
+            }
+            let mut data = Vec::new();
+            // The folder may change during the read; do not allocate the entire file
+            // before finding that the combined hand-over cannot fit in a pipe frame.
+            file.take(remaining as u64 + 1)
+                .read_to_end(&mut data)
+                .ok()?;
+            if data.len() > remaining {
+                tracing::warn!(name, "Smart RU lists over the hand-over cap; not sent");
+                return None;
+            }
+            if data.is_empty() {
+                return None;
+            }
+            remaining -= data.len();
+            files.push(RuleSetFile {
+                name: name.to_owned(),
+                data,
+            });
         }
-        set.well_formed().then_some(set)
+        Some(Self { files })
     }
 
     /// SHA-256 over the names and the contents, hex: a set is checked once.
