@@ -1,0 +1,247 @@
+name: Scoped Windows NTFS data-custody checks
+on:
+  pull_request:
+    branches: [rewrite/rust]
+    types: [opened]
+permissions: {}
+concurrency:
+  group: vpnte-ntfs-custody-862ad52
+  cancel-in-progress: false
+jobs:
+  windows:
+    if: >-
+      github.repository == 'newnout6-a11y/vpn' &&
+      github.event.action == 'opened' &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.base.ref == 'rewrite/rust' &&
+      github.event.pull_request.head.ref == 'audit/ntfs-input-862ad52-20261211' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.repo.full_name == github.repository
+    runs-on: windows-2025
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: vpn-tunnel-enforcer
+        shell: pwsh
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+      CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      RUSTUP_TOOLCHAIN: '1.99.1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 3
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 2
+          lfs: false
+          submodules: false
+      - name: Verify event, source tree, QA-only child, pinned lock and temp storage
+        timeout-minutes: 2
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function GitChecked([string[]]$gitArgs) {
+            $output = & git @gitArgs
+            if ($LASTEXITCODE -ne 0) { throw 'Git provenance check failed' }
+            return $output
+          }
+          $head = (GitChecked @('rev-parse','HEAD')).Trim()
+          if ($head -cne $env:EXPECTED_HEAD -or $head -cnotmatch '^[0-9a-f]{40}$') { throw 'Unexpected checkout' }
+          $parents = (GitChecked @('show','-s','--format=%P','HEAD')).Trim()
+          if ($parents -cnotmatch '^[0-9a-f]{40}$') { throw 'Expected one source parent' }
+          $tree = (GitChecked @('rev-parse',"${parents}^{tree}")).Trim()
+          if ($tree -cne '601faf2815325c64fee2af5f6c41df6b4de0f3dc') { throw 'Wrong exact candidate tree' }
+          $diff = @(GitChecked @('diff-tree','--no-commit-id','--name-status','--no-renames','-r',$parents,$head))
+          if ($diff.Count -ne 1 -or $diff[0] -cne "A`t.github/workflows/ntfs-input-862ad52.yml") { throw 'QA child contains changes beyond the one permitted workflow' }
+          if (@(GitChecked @('status','--porcelain=v1','--untracked-files=all')).Count -ne 0) { throw 'Checkout not clean' }
+          $lockText = [IO.File]::ReadAllText((Join-Path (Get-Location).Path 'Cargo.lock')).Replace("`r`n","`n")
+          $lock = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($lockText))).ToLowerInvariant()
+          if ($lock -cne 'd53d8960abe0149cb8bf186e500f225664d873555b6a04a0e1f3aa0b7dfb2b20') { throw 'Unexpected locked source checksum' }
+          $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($env:RUNNER_TEMP))
+          if ($drive.DriveFormat -ne 'NTFS' -or $drive.AvailableFreeSpace -lt 10GB) { throw 'NTFS temp storage or build disk budget unavailable' }
+          if (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'VPN Tunnel Enforcer')) { throw 'Runner is not clean' }
+          "SOURCE tree=$tree parent=$parents qa_head=$head lock=$lock" | Write-Host
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'vpnte-ntfs-target')" | Add-Content -LiteralPath $env:GITHUB_ENV
+          "CARGO_HOME=$(Join-Path $env:RUNNER_TEMP 'vpnte-ntfs-cargo')" | Add-Content -LiteralPath $env:GITHUB_ENV
+      - name: Fetch pinned Rust and locked crates.io registry sources only
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:RUSTUP_DIST_SERVER = 'https://static.rust-lang.org'
+          $env:RUSTUP_UPDATE_ROOT = 'https://static.rust-lang.org/rustup'
+          $env:CARGO_REGISTRIES_CRATES_IO_PROTOCOL = 'sparse'
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned toolchain installation failed' }
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Main lock fetch failed' }
+      - name: Compile exact test binaries offline
+        timeout-minutes: 24
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $packages = @('vpnte-app')
+          $argsList = @('test','--lib','--no-run','--locked','--offline','--target','x86_64-pc-windows-msvc','--message-format=json-render-diagnostics')
+          foreach ($package in $packages) { $argsList += @('-p',$package) }
+          $messages = @(cargo @argsList)
+          if ($LASTEXITCODE -ne 0) {
+            foreach ($line in $messages) {
+              try { $m = $line | ConvertFrom-Json } catch { continue }
+              if ($m.reason -eq 'compiler-message' -and $m.message.rendered) { Write-Host $m.message.rendered }
+            }
+            throw 'Offline test compilation failed'
+          }
+          $artifacts = @{}
+          $targetRoot = [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR).TrimEnd('\') + '\'
+          foreach ($line in $messages) {
+            if (-not $line.StartsWith('{')) { continue }
+            $m = $line | ConvertFrom-Json
+            if ($m.reason -ne 'compiler-artifact' -or -not $m.profile.test -or $m.target.kind -notcontains 'lib' -or -not $m.executable) { continue }
+            $package = $m.target.name.Replace('_','-')
+            if ($packages -notcontains $package) { continue }
+            $exe = [IO.Path]::GetFullPath($m.executable)
+            if ($artifacts.ContainsKey($package) -or -not $exe.StartsWith($targetRoot,[StringComparison]::OrdinalIgnoreCase) -or
+                -not $exe.EndsWith('.exe',[StringComparison]::OrdinalIgnoreCase) -or -not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+              throw "Unexpected test executable for $package"
+            }
+            $artifacts[$package] = @{ path=$exe; sha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash }
+          }
+          foreach ($package in $packages) {
+            if (-not $artifacts.ContainsKey($package)) { throw "Missing compiled harness for $package" }
+          }
+          $artifacts | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'vpnte-win-lab-artifacts.json')
+      - name: Execute only exact no-network tests
+        timeout-minutes: 4
+        env:
+          CARGO_NET_OFFLINE: 'true'
+          RUST_TEST_THREADS: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $allow = @(
+            @{ p='vpnte-app'; n='import::tests::composed_preferences_wait_for_their_missing_reads_and_keep_existing_files' }
+            @{ p='vpnte-app'; n='api_maintenance::legacy::migration_receipt::tests::only_a_current_complete_receipt_can_describe_remaining_values' }
+            @{ p='vpnte-app'; n='setup::system::tests::ambiguous_rollback_custody_is_not_cleared_on_a_retry' }
+          )
+          if ($allow.Count -ne 3) { throw 'Unexpected exact-test allowlist size' }
+          $artifacts = Get-Content -Raw -LiteralPath (Join-Path $env:RUNNER_TEMP 'vpnte-win-lab-artifacts.json') | ConvertFrom-Json -AsHashtable
+          $testTemp = Join-Path $env:RUNNER_TEMP 'vpnte-ntfs-test-fixtures'
+          New-Item -ItemType Directory -Path $testTemp | Out-Null
+          $env:TMP = $testTemp
+          $env:TEMP = $testTemp
+          Remove-Item Env:GH_TOKEN,Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
+          function Invoke-LabProcess([string] $exe, [string[]] $argv, [int] $timeout) {
+            $psi = [Diagnostics.ProcessStartInfo]::new($exe)
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.WorkingDirectory = $testTemp
+            foreach ($arg in $argv) { $psi.ArgumentList.Add($arg) }
+            $proc = [Diagnostics.Process]::Start($psi)
+            try {
+              $stdout = $proc.StandardOutput.ReadToEndAsync()
+              $stderr = $proc.StandardError.ReadToEndAsync()
+              if (-not $proc.WaitForExit($timeout)) { $proc.Kill($true); throw "Test exceeded $timeout ms" }
+              if (-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]] @($stdout,$stderr),3000)) { throw 'Test process pipes stayed open' }
+              $out = $stdout.Result
+              $err = $stderr.Result
+              if (($out.Length + $err.Length) -gt 100000) { throw 'Unexpectedly large fixture output' }
+              if ($err) { Write-Host $err }
+              if ($proc.ExitCode -ne 0) { Write-Host $out; throw "Test process exit $($proc.ExitCode)" }
+              if ("$out $err" -match '(?im)\bskip(?:ped|ping)?\s*:') { throw 'Test emitted an explicit skip' }
+              return $out
+            } finally { $proc.Dispose() }
+          }
+          $count = 0
+          $failedCases = [System.Collections.Generic.List[string]]::new()
+          try {
+            foreach ($test in $allow) {
+              $a = $artifacts[$test.p]
+              if (-not $a -or -not (Test-Path -LiteralPath $a.path -PathType Leaf) -or
+                  (Get-FileHash -LiteralPath $a.path -Algorithm SHA256).Hash -cne $a.sha256) { throw "Missing or modified executable: $($test.p)" }
+              try {
+                $filters = @('--exact',$test.n)
+                $listed = Invoke-LabProcess $a.path ($filters + @('--list','--format','terse')) 5000
+                if ($listed.Trim() -cne "$($test.n): test") { throw "Expected exactly one listed test: $($test.n)" }
+                $out = Invoke-LabProcess $a.path ($filters + @('--nocapture','--test-threads=1')) 25000
+                Write-Host $out
+                if ($out -notmatch '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured;') { throw "Expected one executed pass, not a skip: $($test.n)" }
+                $count++
+              } catch {
+                $failedCases.Add([string]$test.n)
+                Write-Host ("CASE FAILED: {0} ({1})" -f $test.n, $_.Exception.Message)
+              }
+            }
+            if ($failedCases.Count -gt 0) { throw ('At least one exact case failed: ' + ($failedCases -join ', ')) }
+            if ($count -ne $allow.Count) { throw 'Incomplete allowlist' }
+            "Native Windows: $count exact tests passed (three NTFS temporary-file admission/lock/retention cases). No network runtime, registry changes, uninstall, WFP/TUN or UI under test." | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          } finally {
+            Remove-Item -LiteralPath $testTemp -Recurse -Force -ErrorAction SilentlyContinue
+          }
+  cleanup:
+    name: Close this disposable PR and delete only its unchanged head
+    needs: [windows]
+    if: ${{ always() && github.event_name == 'pull_request' && github.event.action == 'opened' && github.repository == 'newnout6-a11y/vpn' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'audit/ntfs-input-862ad52-20261211' && github.event.pull_request.base.ref == 'rewrite/rust' && github.event.pull_request.base.repo.full_name == github.repository && github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Verify exact PR and unchanged ref; close and remove
+        shell: python
+        env:
+          QA_CLEANUP_TOKEN: ${{ github.token }}
+        run: |
+          # Deliberately no checkout, caches, artifacts, reusable code or third-party actions.
+          import base64, json, os, re, subprocess, tempfile, urllib.request, urllib.error
+          from pathlib import Path
+          repo, branch, base = "newnout6-a11y/vpn", "audit/ntfs-input-862ad52-20261211", "rewrite/rust"
+          ev=json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+          pr=int(ev["number"]); sha=ev["pull_request"]["head"]["sha"]
+          assert pr > 140 and re.fullmatch(r"[0-9a-f]{40}",sha) and ev["repository"]["full_name"]==repo
+          def api(path, method="GET", data=None, missing=False):
+              req=urllib.request.Request("https://api.github.com/repos/"+repo+"/"+path,method=method,
+                  data=None if data is None else json.dumps(data).encode(),
+                  headers={"Accept":"application/vnd.github+json","Authorization":"Bearer "+os.environ["QA_CLEANUP_TOKEN"],"X-GitHub-Api-Version":"2022-11-28","Content-Type":"application/json"})
+              try:
+                  with urllib.request.urlopen(req,timeout=15) as reply:
+                      body=reply.read()
+                      return json.loads(body) if body else {}
+              except urllib.error.HTTPError as err:
+                  if err.code==404 and missing:return None
+                  raise RuntimeError(method+" "+path+" failed: HTTP "+str(err.code)) from None
+          path="pulls/"+str(pr); read_ref="git/ref/heads/"+branch
+          def check_pr(p):
+              assert p["number"]==pr and p["head"]["repo"]["full_name"]==repo and p["base"]["repo"]["full_name"]==repo
+              assert p["head"]["ref"]==branch and p["head"]["sha"]==sha and p["base"]["ref"]==base
+              assert p["merged"] is False and (p["state"]=="closed" or p["draft"] is True) and p["state"] in ("open","closed")
+          def check_ref(r):assert r["ref"]=="refs/heads/"+branch and r["object"]["sha"]==sha
+          p=api(path);check_pr(p);r=api(read_ref,missing=True)
+          if r is not None:check_ref(r)
+          if p["state"]=="open":api(path,"PATCH",{"state":"closed"})
+          p=api(path);check_pr(p);assert p["state"]=="closed"
+          r=api(read_ref,missing=True)
+          if r is not None:
+              check_ref(r)
+              # The expected-old SHA travels in Git's ref transaction. A changed ref is never deleted.
+              with tempfile.TemporaryDirectory() as empty:
+                  env={k:v for k,v in os.environ.items() if not k.startswith(("GIT_", "QA_CLEANUP"))}
+                  env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
+                      GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.https://github.com/.extraheader",
+                      GIT_CONFIG_VALUE_0="Authorization: Basic "+base64.b64encode(("x-access-token:"+os.environ["QA_CLEANUP_TOKEN"]).encode()).decode())
+                  subprocess.run(["git","init","--quiet","--bare",empty],env=env,check=True)
+                  done=subprocess.run(["git","-C",empty,"push","--porcelain",
+                      "--force-with-lease=refs/heads/"+branch+":"+sha,"https://github.com/"+repo+".git",
+                      ":refs/heads/"+branch],env=env,capture_output=True,timeout=30)
+                  if done.returncode:raise RuntimeError("Ref deletion rejected or changed; retained, not forced")
+          assert api(read_ref,missing=True) is None
+          print("Verified disposable PR closed without merging; exact temporary head absent.")
+
