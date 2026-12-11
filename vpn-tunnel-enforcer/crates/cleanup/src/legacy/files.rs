@@ -46,14 +46,12 @@ pub(crate) fn manifest_action(name: &str, finished: &[&str]) -> FileAction {
 
 /// A directory that is not a reparse point (a junction planted in the path would redirect an
 /// elevated delete elsewhere).
-fn real_dir(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .is_ok_and(|m| m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0)
+pub(super) fn plain_directory(m: &std::fs::Metadata) -> bool {
+    m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
 }
 
-fn real_file(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .is_ok_and(|m| m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0)
+fn real_file(m: &std::fs::Metadata) -> bool {
+    m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
 }
 
 #[derive(Default)]
@@ -64,6 +62,41 @@ struct Tally {
 }
 
 impl Tally {
+    /// Missing is expected. Other failures mean a later run may still have
+    /// something to do; keep the rest of the walk independent.
+    fn inspect(&mut self, path: &Path) -> Option<std::fs::Metadata> {
+        match std::fs::symlink_metadata(path) {
+            Ok(m) => Some(m),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                self.errors.push(format!("{}: {e}", path.display()));
+                None
+            }
+        }
+    }
+
+    fn real_dir(&mut self, path: &Path) -> bool {
+        self.inspect(path).as_ref().is_some_and(plain_directory)
+    }
+
+    fn entries(&mut self, dir: &Path) -> Vec<PathBuf> {
+        let it = match std::fs::read_dir(dir) {
+            Ok(it) => it,
+            Err(e) => {
+                self.errors.push(format!("{}: {e}", dir.display()));
+                return Vec::new();
+            }
+        };
+        let mut paths = Vec::new();
+        for entry in it {
+            match entry {
+                Ok(row) => paths.push(row.path()),
+                Err(e) => self.errors.push(format!("{}: {e}", dir.display())),
+            }
+        }
+        paths
+    }
+
     fn remove(&mut self, path: &Path, dir: bool) {
         let result = match dir {
             true => std::fs::remove_dir_all(path),
@@ -83,39 +116,51 @@ impl Tally {
 /// with credentials on disk is the worse outcome; only fixed names are ever deleted there.
 pub(crate) fn clean(root: &Path, finished: &[&str], trust: Trust) -> StepRecord {
     let step = StepId::Files;
-    if !root.exists() {
-        return StepRecord::new(step, Outcome::Done, "no old ProgramData folder");
-    }
-    if !real_dir(root) {
+    let mut t = Tally::default();
+    let Some(metadata) = t.inspect(root) else {
+        return match t.errors.pop() {
+            Some(e) => StepRecord::new(step, Outcome::Failed, e),
+            None => StepRecord::new(step, Outcome::Done, "no old ProgramData folder"),
+        };
+    };
+    if !plain_directory(&metadata) {
         let detail = format!("{} is not a plain folder: files kept", root.display());
         return StepRecord::new(step, Outcome::Skipped, detail);
     }
-    let mut t = Tally::default();
     let manifests = root.join("manifests");
     let mut untrusted = None;
-    if real_dir(&manifests) {
+    if t.real_dir(&manifests) {
         match trust(root, true).and_then(|()| trust(&manifests, true)) {
             Ok(()) => {
-                for path in entries(&manifests) {
+                for path in t.entries(&manifests) {
                     let name = path
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or_default();
                     match manifest_action(name, finished) {
-                        FileAction::Delete if real_file(&path) => t.remove(&path, false),
+                        FileAction::Delete if t.inspect(&path).as_ref().is_some_and(real_file) => {
+                            t.remove(&path, false)
+                        }
                         FileAction::KeepBackup => t.kept.push(path.display().to_string()),
                         _ => {}
                     }
                 }
             }
+            Err(problem) if problem.retryable() => {
+                t.errors
+                    .push(format!("manifests kept: {}", problem.reason()));
+            }
             Err(problem) => untrusted = Some(problem),
         }
     }
     let runtime = root.join("runtime");
-    if real_dir(&runtime) {
-        for instance in entries(&runtime).into_iter().filter(|p| real_dir(p)) {
+    if t.real_dir(&runtime) {
+        for instance in t.entries(&runtime) {
+            if !t.real_dir(&instance) {
+                continue;
+            }
             for staged in STAGED.map(|s| instance.join(s)) {
-                if real_dir(&staged) {
+                if t.real_dir(&staged) {
                     t.remove(&staged, true);
                 }
             }
@@ -124,7 +169,7 @@ pub(crate) fn clean(root: &Path, finished: &[&str], trust: Trust) -> StepRecord 
     }
     // Only empty folders go; a folder that still holds something stays silently.
     for dir in [&runtime, &manifests, &root.to_path_buf()] {
-        if real_dir(dir) {
+        if t.real_dir(dir) {
             let _ = std::fs::remove_dir(dir);
         }
     }
@@ -147,12 +192,6 @@ pub(crate) fn clean(root: &Path, finished: &[&str], trust: Trust) -> StepRecord 
         (true, true) => Outcome::Done,
     };
     StepRecord::new(step, outcome, detail).changed(t.deleted > 0)
-}
-
-fn entries(dir: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(dir)
-        .map(|it| it.filter_map(|e| e.ok().map(|e| e.path())).collect())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -200,6 +239,32 @@ mod tests {
     fn touch(path: &Path) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, b"x").unwrap();
+    }
+
+    #[test]
+    fn unavailable_manifest_check_is_retried_without_erasing_the_journal() {
+        let dir = TempDir::new("defer");
+        let file = dir.path().join("manifests").join(FIREWALL);
+        touch(&file);
+        let staging = dir.path().join("runtime/one/tun-runtime/config.json");
+        touch(&staging);
+        let unavailable = |_: &Path, _: bool| Err(Untrusted::Unreadable);
+        let record = clean(dir.path(), &[FIREWALL], &unavailable);
+        assert_eq!(record.outcome, Outcome::Failed);
+        assert!(record.changed && !staging.exists() && file.is_file());
+        let next = clean(dir.path(), &[FIREWALL], &|_, _| Ok(()));
+        assert_eq!(next.outcome, Outcome::Done);
+        assert!(next.changed && !file.exists());
+    }
+
+    #[test]
+    fn unreadable_listing_is_not_an_empty_directory() {
+        let dir = TempDir::new("listing");
+        let file = dir.write("file", b"unrelated");
+        let mut tally = Tally::default();
+        assert!(tally.entries(&file).is_empty());
+        assert_eq!(tally.errors.len(), 1);
+        assert_eq!(std::fs::read(file).unwrap(), b"unrelated");
     }
 
     /// §7.10: `traffic-forensics` stays while `tun-runtime` and `external-proxy-runtime` go;

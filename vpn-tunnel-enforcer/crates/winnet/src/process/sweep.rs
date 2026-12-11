@@ -225,6 +225,19 @@ fn check_candidates(pids: &[u32]) -> Result<(), SweepError> {
     Ok(())
 }
 
+/// Read-only preflight for legacy cleanup. A partially read snapshot does
+/// not prove absence; unlike `find_under`, this includes the caller's PID.
+pub fn pids_named(name: &str) -> Result<Vec<u32>, SweepError> {
+    let name: Vec<_> = name.encode_utf16().collect();
+    let matches: Vec<_> = snapshot()?
+        .into_iter()
+        .filter(|e| win::eq_ignore_case(&e.name, &name))
+        .map(|e| e.pid)
+        .collect();
+    check_candidates(&matches)?;
+    Ok(matches)
+}
+
 fn scan(prefixes: &[PathBuf], names: &[&str], terminate: bool) -> Result<Scan, SweepError> {
     let dirs = prefixes
         .iter()

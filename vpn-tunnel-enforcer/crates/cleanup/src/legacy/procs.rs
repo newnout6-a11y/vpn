@@ -3,13 +3,8 @@
 //! and left running are stopped.
 use std::path::Path;
 
-use vpnte_winnet::process::{self, ImageError, SweepReport, UnknownReason};
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-};
-use windows::core::Owned;
-
 use super::report::{Outcome, StepId, StepRecord};
+use vpnte_winnet::process::{self, ImageError, SweepReport, UnknownReason};
 
 /// Image name of the old Electron app.
 pub(crate) const OLD_APP_EXE: &str = "VPN Tunnel Enforcer.exe";
@@ -22,16 +17,22 @@ pub(crate) const RUNTIME_NAMES: [&str; 4] = [
     "vpnte-external-proxy.exe",
 ];
 
-/// An Electron install: `resources\app.asar` next to the exe.
-pub(crate) fn is_electron_install(exe: &Path) -> bool {
-    exe.parent()
-        .is_some_and(|dir| dir.join("resources").join("app.asar").is_file())
+/// An Electron install: `resources\app.asar` next to the executable.
+/// A temporary lookup error cannot rule out a running Electron instance.
+fn is_electron_install(exe: &Path) -> bool {
+    let Some(dir) = exe.parent() else {
+        return true;
+    };
+    match std::fs::metadata(dir.join("resources").join("app.asar")) {
+        Ok(m) => m.is_file(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 /// An old Electron instance other than us is running (or the process list is unreadable, or
 /// a candidate's image cannot be read: then the cleanup waits for a later start).
 pub(crate) fn old_app_running() -> bool {
-    let Some(pids) = pids_named(OLD_APP_EXE) else {
+    let Ok(pids) = process::pids_named(OLD_APP_EXE) else {
         return true;
     };
     pids.into_iter()
@@ -43,39 +44,28 @@ pub(crate) fn old_app_running() -> bool {
         })
 }
 
-/// PIDs whose image name is `name` (case-insensitive); `None` when the snapshot fails.
-fn pids_named(name: &str) -> Option<Vec<u32>> {
-    // SAFETY: plain snapshot call; the handle is owned (closed on drop) right below.
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
-    // SAFETY: a valid handle we own.
-    let snapshot = unsafe { Owned::new(snapshot) };
-    let mut entry = PROCESSENTRY32W {
-        dwSize: size_of::<PROCESSENTRY32W>() as u32,
-        ..Default::default()
-    };
-    let mut out = Vec::new();
-    // SAFETY: valid snapshot handle and a sized entry.
-    let mut more = unsafe { Process32FirstW(*snapshot, &mut entry) }.is_ok();
-    while more {
-        let len = entry
-            .szExeFile
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(entry.szExeFile.len());
-        if String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case(name) {
-            out.push(entry.th32ProcessID);
-        }
-        // SAFETY: as above.
-        more = unsafe { Process32NextW(*snapshot, &mut entry) }.is_ok();
-    }
-    Some(out)
-}
-
 /// Step 1: stops old engines running from `runtime` (terminating an elevated orphan needs
 /// elevation; one that survives is a failure, retried on a later start).
 pub(crate) fn stop_orphans(runtime: &Path) -> StepRecord {
-    if !runtime.is_dir() {
-        return StepRecord::new(StepId::Processes, Outcome::Done, "no old runtime folder");
+    match std::fs::symlink_metadata(runtime) {
+        Ok(m) if super::files::plain_directory(&m) => {}
+        Ok(_) => {
+            return StepRecord::new(
+                StepId::Processes,
+                Outcome::Skipped,
+                "runtime is not a plain folder",
+            );
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return StepRecord::new(StepId::Processes, Outcome::Done, "no old runtime folder");
+        }
+        Err(e) => {
+            return StepRecord::new(
+                StepId::Processes,
+                Outcome::Failed,
+                format!("cannot inspect old runtime: {e}"),
+            );
+        }
     }
     match process::sweep_orphans(&[runtime.to_path_buf()], &RUNTIME_NAMES) {
         Ok(sweep) => sweep_record(&sweep),
@@ -118,9 +108,13 @@ mod tests {
         let me = std::env::current_exe().unwrap();
         assert!(!is_electron_install(&me));
         let name = me.file_name().unwrap().to_str().unwrap();
-        let pids = pids_named(name).expect("process snapshot");
+        let pids = process::pids_named(name).expect("process snapshot");
         assert!(pids.contains(&std::process::id()));
-        assert!(pids_named("no-such-image-vpnte.exe").unwrap().is_empty());
+        assert!(
+            process::pids_named("no-such-image-vpnte.exe")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -131,6 +125,16 @@ mod tests {
         assert!(!is_electron_install(&exe));
         dir.write(r"resources\app.asar", b"x");
         assert!(is_electron_install(&exe));
+    }
+
+    #[test]
+    fn unexpected_runtime_file_does_not_trigger_a_process_sweep() {
+        let dir = TempDir::new("not-runtime");
+        let file = dir.write("runtime", b"unrelated");
+        let record = stop_orphans(&file);
+        assert_eq!(record.outcome, Outcome::Skipped);
+        assert!(!record.changed);
+        assert_eq!(std::fs::read(file).unwrap(), b"unrelated");
     }
 
     /// Without the old runtime folder nothing is scanned.

@@ -19,5 +19,5 @@ pub use job::{Job, app_job, spawn_hidden};
 pub use sockets::{ListenerOwner, SocketRow, TcpState, Transport, listener_owner, socket_table};
 pub use sweep::{
     OwnedProc, ProcessScan, SweepError, SweepReport, UnknownProc, UnknownReason, find_under,
-    sweep_orphans,
+    pids_named, sweep_orphans,
 };
