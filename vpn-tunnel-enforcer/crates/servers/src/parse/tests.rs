@@ -625,6 +625,41 @@ fn json_array_with_a_document_and_a_link() {
     assert_eq!(names(&parse(&docs.to_string())), ["Norway", "Simple"]);
 }
 
+/// Each array sibling belongs to one importer. A direct outbound must not swallow a
+/// string, wrapper, nested array or whole Xray provider graph next to it.
+#[test]
+fn mixed_json_arrays_preserve_every_independent_entry_in_order() {
+    let node: Value =
+        serde_json::from_str(&vless_outbound("Direct Node", "direct.example")).unwrap();
+    let xray = serde_json::json!({
+        "protocol": "trojan", "tag":"Xray Node",
+        "settings": { "servers": [{ "address":"xr.example", "port":443, "password":"p" }] }
+    });
+    let docs = serde_json::json!([
+        VLESS, node, {"data": [TUIC]}, provider_doc("Norway", "no.example"), xray
+    ]);
+    for data in [docs.clone(), serde_json::json!({"config": docs})] {
+        let report = parse(&data.to_string());
+        assert_eq!(
+            names(&report),
+            ["VLESS", "Direct Node", "TUIC", "Norway", "Xray Node"]
+        );
+        assert!(report.profiles[3].native_xray.is_some());
+        assert!(report.skipped.is_empty());
+        assert!(crate::subscription::is_complete(&report));
+    }
+
+    let mixed = serde_json::json!([
+        node, "vless://broken", node, {"inbounds":[xray]},
+        {"type":"direct","tag": VLESS},
+        {"protocol":"freedom","settings":{}, "tag": TUIC}
+    ]);
+    let report = parse(&mixed.to_string());
+    assert_eq!(names(&report), ["Direct Node"]);
+    assert_eq!(report.skipped.len(), 2);
+    assert!(!crate::subscription::is_complete(&report));
+}
+
 /// One Clash proxy in JSON syntax, as Sub-Store writes them (`produceProxyListOutput`).
 fn clash_json_entry(i: usize) -> String {
     format!(

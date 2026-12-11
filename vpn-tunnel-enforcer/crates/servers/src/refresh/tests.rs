@@ -518,6 +518,40 @@ async fn clipped_json_preserves_an_overdue_feed_row_until_a_complete_answer() {
 }
 
 #[tokio::test]
+async fn mixed_json_refresh_keeps_the_link_beside_a_direct_outbound() {
+    let e = env();
+    let direct = serde_json::json!({
+        "type":"trojan", "server":"other.example", "server_port":443, "password":"p"
+    });
+    let body = Arc::new(Mutex::new(format!("{KEY_A}\n{direct}")));
+    let answer = body.clone();
+    let panel = Server::start(move |_| reply("200 OK", &[], answer.lock().as_bytes())).await;
+    let group = e.import(&panel.url("/feed")).await;
+    let ids_before: Vec<_> = e.rows().into_iter().map(|r| r.id).collect();
+    *body.lock() = serde_json::json!([direct, KEY_A]).to_string();
+    let report = e.refresh(&group, Owner::Manual).await.unwrap();
+    assert_eq!(
+        (report.updated, report.pending_absent, report.partial),
+        (2, 0, false)
+    );
+    let rows = e.rows();
+    assert!(
+        rows.iter()
+            .all(|row| row.missing_since.is_none() && row.archived.is_none())
+    );
+    assert_eq!(
+        ids_before,
+        rows.into_iter().map(|r| r.id).collect::<Vec<_>>()
+    );
+    *body.lock() = serde_json::json!([direct, "vless://broken"]).to_string();
+    let broken = e.refresh(&group, Owner::Manual).await.unwrap();
+    assert_eq!(
+        (broken.updated, broken.pending_absent, broken.partial),
+        (1, 0, true)
+    );
+}
+
+#[tokio::test]
 async fn ping_cannot_follow_a_row_to_a_new_endpoint() {
     let e = env();
     let key = Arc::new(Mutex::new(KEY_A.to_owned()));

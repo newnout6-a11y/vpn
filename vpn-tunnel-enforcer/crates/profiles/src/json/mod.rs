@@ -140,12 +140,7 @@ fn walk(v: &Value, depth: usize, remarks: Option<&str>, out: &mut Out) -> bool {
             strings::import(s, depth, out);
         }
         Value::Array(items) => {
-            let all: Vec<&Value> = items.iter().collect();
-            if !candidates(&all, remarks, None, out) {
-                for item in items {
-                    walk(item, depth + 1, remarks, out);
-                }
-            }
+            candidates(items.iter(), remarks, None, Some(depth + 1), out);
         }
         Value::Object(o) => {
             object(o, v, depth, remarks, out);
@@ -163,15 +158,14 @@ fn object(
     out: &mut Out,
 ) -> bool {
     let remarks = text(o, &["remarks", "ps", "name"]).or(inherited);
-    let lists: Vec<&Value> = ["outbounds", "endpoints"]
-        .iter()
-        .filter_map(|k| o.get(*k)?.as_array())
-        .flatten()
-        .collect();
-    if !lists.is_empty() && candidates(&lists, remarks, Some(v), out) {
+    let lists = ["outbounds", "endpoints"]
+        .into_iter()
+        .filter_map(|k| o.get(k)?.as_array())
+        .flatten();
+    if lists.clone().next().is_some() && candidates(lists, remarks, Some(v), Some(depth + 2), out) {
         return true;
     }
-    if candidates(&[v], remarks, None, out) {
+    if candidates(std::iter::once(v), remarks, None, None, out) {
         return true;
     }
     for key in PREFERRED {

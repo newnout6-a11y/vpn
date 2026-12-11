@@ -1,5 +1,7 @@
-//! A list of outbound-like objects -> profiles: a provider Xray document (one profile), else the
-//! sing-box outbounds, else the Xray outbounds.
+//! A provider Xray document stays one profile. Otherwise claim each direct outbound once,
+//! preserving the order of its siblings (including strings and wrapped documents).
+use std::collections::{HashMap, HashSet};
+
 use serde_json::{Map, Value};
 
 use super::scan::Origin;
@@ -20,11 +22,13 @@ const GENERIC_TAGS: &[&str] = &[
     "sing-box",
 ];
 
-/// Imports `cands`; `ctx` is the document they came from (for Xray provider graphs).
-pub(super) fn candidates(
-    cands: &[&Value],
+/// `ctx` is the original document for graph resolution. Only lists get an `item_depth`:
+/// a single unclaimed object must return to the ordinary wrapper search, not recurse.
+pub(super) fn candidates<'a>(
+    cands: impl Iterator<Item = &'a Value> + Clone,
     remarks: Option<&str>,
     ctx: Option<&Value>,
+    item_depth: Option<usize>,
     out: &mut Out,
 ) -> bool {
     let before = out.len();
@@ -33,41 +37,87 @@ pub(super) fn candidates(
     {
         return true;
     }
-    let typed: Vec<(&Map<String, Value>, &'static str)> = cands
-        .iter()
-        .filter_map(|c| c.as_object())
-        .filter_map(|o| singbox_type(o).map(|t| (o, t)))
-        .collect();
-    if !typed.is_empty() {
-        singbox_list(&typed, remarks, out);
-        if out.len() > before {
-            return true;
+    // Index sibling layers once. Preserve the previous first-match tie break, and defer
+    // orphan reports until all inner profiles (including earlier ones) have had a turn.
+    let mut layers = HashMap::new();
+    let mut pending = Vec::new();
+    for o in cands.clone().filter_map(Value::as_object) {
+        if singbox_type(o) == Some("shadowtls") {
+            if let Some(tag) = text(o, &["tag"]) {
+                layers.entry(tag).or_insert(o);
+            }
+            pending.push(o);
         }
     }
-    for o in cands.iter().filter_map(|c| c.as_object()) {
-        if !o.get("settings").is_some_and(Value::is_object) {
-            continue;
-        }
-        if xray::protocol(o).is_none() {
-            // A proxy protocol this app does not import gets a reason instead of vanishing.
-            if let Some(name) = xray::unknown_proxy(o) {
-                out.push(Err(SkipReason::UnknownScheme(name)), || excerpt(o));
+    let mut used = HashSet::new();
+    for item in cands {
+        if let Some(o) = item.as_object() {
+            if let Some(kind) = singbox_type(o) {
+                if kind != "shadowtls" {
+                    let layer = text(o, &["detour"]).and_then(|tag| {
+                        let layer = layers.get(tag)?;
+                        used.insert(tag);
+                        Some(*layer)
+                    });
+                    singbox_item(o, kind, layer, remarks, out);
+                }
+                continue;
             }
-            continue;
+            if xray_item(o, remarks, ctx, out) {
+                continue;
+            }
+            // Routing helpers, listeners and incomplete typed entries are not wrappers.
+            // Never mine their tags, annotations or client lists for link-shaped text.
+            if o.contains_key("listen")
+                || o.get("users").is_some_and(Value::is_array)
+                || ((o.contains_key("type") || o.contains_key("protocol"))
+                    && !super::PREFERRED
+                        .iter()
+                        .any(|key| *key != "server" && o.contains_key(*key)))
+            {
+                continue;
+            }
         }
-        let name = xray_name(o, remarks);
-        for result in xray::profiles(
-            o,
-            &name,
-            Doc {
-                value: ctx,
-                entry: None,
-            },
-        ) {
-            out.push(result, || excerpt(o));
+        if let Some(depth) = item_depth {
+            super::walk(item, depth, remarks, out);
+        }
+    }
+    for o in pending {
+        if !text(o, &["tag"]).is_some_and(|tag| used.contains(tag)) {
+            out.push(Err(SkipReason::ShadowTlsNeedsInner), || excerpt(o));
         }
     }
     out.len() > before
+}
+
+fn xray_item(
+    o: &Map<String, Value>,
+    remarks: Option<&str>,
+    ctx: Option<&Value>,
+    out: &mut Out,
+) -> bool {
+    if !o.get("settings").is_some_and(Value::is_object) {
+        return false;
+    }
+    if xray::protocol(o).is_none() {
+        if let Some(name) = xray::unknown_proxy(o) {
+            out.push(Err(SkipReason::UnknownScheme(name)), || excerpt(o));
+            return true;
+        }
+        return false;
+    }
+    let name = xray_name(o, remarks);
+    for result in xray::profiles(
+        o,
+        &name,
+        Doc {
+            value: ctx,
+            entry: None,
+        },
+    ) {
+        out.push(result, || excerpt(o));
+    }
+    true
 }
 
 /// The supported sing-box type of `o`, if it looks like a client outbound (inbounds carry
@@ -81,47 +131,29 @@ fn singbox_type(o: &Map<String, Value>) -> Option<&'static str> {
     (!inbound && (addressed || chained_ss)).then_some(kind)
 }
 
-/// sing-box outbounds of one list; a Shadowsocks outbound whose `detour` names a ShadowTLS
-/// outbound of the same list becomes one chained profile.
-fn singbox_list(
-    typed: &[(&Map<String, Value>, &'static str)],
+fn singbox_item(
+    o: &Map<String, Value>,
+    kind: &'static str,
+    layer: Option<&Map<String, Value>>,
     remarks: Option<&str>,
     out: &mut Out,
 ) {
-    let layers: Vec<(&str, &Map<String, Value>)> = typed
-        .iter()
-        .filter(|(_, t)| *t == "shadowtls")
-        .filter_map(|(o, _)| Some((text(o, &["tag"])?, *o)))
-        .collect();
-    let mut used = Vec::new();
-    for (o, kind) in typed.iter().filter(|(_, t)| *t != "shadowtls") {
-        let layer = text(o, &["detour"]).and_then(|d| layers.iter().find(|(tag, _)| *tag == d));
-        if let Some((tag, _)) = layer {
-            used.push(*tag);
-            if *kind != "shadowsocks" {
-                let reason = SkipReason::Invalid {
-                    scheme: (*kind).to_owned(),
-                    detail: "only Shadowsocks can run over ShadowTLS".into(),
-                };
-                out.push(Err(reason), || excerpt(o));
-                continue;
-            }
-        }
-        let name = outbound_name(o, kind, remarks, layer.map(|(_, l)| *l));
-        let input = Input {
-            obj: o,
-            kind,
-            name,
-            origin: Origin::Json,
-            shadowtls: layer.map(|(_, l)| *l),
+    if layer.is_some() && kind != "shadowsocks" {
+        let reason = SkipReason::Invalid {
+            scheme: kind.to_owned(),
+            detail: "only Shadowsocks can run over ShadowTLS".into(),
         };
-        out.push(singbox::import(input), || excerpt(o));
+        out.push(Err(reason), || excerpt(o));
+        return;
     }
-    for (o, _) in typed.iter().filter(|(_, t)| *t == "shadowtls") {
-        if !text(o, &["tag"]).is_some_and(|tag| used.contains(&tag)) {
-            out.push(Err(SkipReason::ShadowTlsNeedsInner), || excerpt(o));
-        }
-    }
+    let input = Input {
+        obj: o,
+        kind,
+        name: outbound_name(o, kind, remarks, layer),
+        origin: Origin::Json,
+        shadowtls: layer,
+    };
+    out.push(singbox::import(input), || excerpt(o));
 }
 
 /// `remarks|ps|name`, else the tag unless it is generic, else the document remarks, else the
