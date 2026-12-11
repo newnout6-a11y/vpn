@@ -116,6 +116,9 @@ pub enum Request {
     /// app before it refuses the field at protocol 5 too, and an older service answers
     /// `badRequest` (the app then shows no steps).
     Steps,
+    /// Opt in to the proof of the active domain rules, independently of Steps.
+    /// No identifiers, rule text or observations are sent by the client.
+    RuleProof,
 }
 
 /// The engine logs a client may ask for: the service's own names, never a path.

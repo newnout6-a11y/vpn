@@ -257,7 +257,7 @@ impl Host {
             Request::ServiceLog => self.service_log(client).await,
             Request::EngineLog(log) => self.engine_log(client, log).await,
             // The connection's status relay takes note of it (`conn`); nothing else changes.
-            Request::Steps => Ok(Reply::Done { removing: false }),
+            Request::Steps | Request::RuleProof => Ok(Reply::Done { removing: false }),
         }
     }
 

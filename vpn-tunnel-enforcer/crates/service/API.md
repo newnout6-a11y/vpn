@@ -132,6 +132,7 @@ pub enum Request { Hello(Hello), Start(Box<TunnelStart>), Stop(StopTunnel), Rest
                   negotiated connection from the app; an older service answers badRequest) */,
     EngineLog(EngineLog) /* p-owner-logs O-4: one engine log of the caller's own session, like
                   ServiceLog (first frame or after Hello; an older service answers badRequest) */,
+    RuleProof /* optional, after Hello: report the active ordered user-rule identity only to its owner */,
     Steps /* p-connect-live: after Hello, this connection's status carries the operation steps
                   from now on (answered Done; the current steps pushed at once); no PROTOCOL bump:
                   an older service answers badRequest and the app shows no steps */ }
@@ -173,6 +174,12 @@ impl WireError { pub fn version(protocol: u32) -> Self;      // the Hello refusa
     // none). The app marks the service outdated only when it names a lower protocol or none; a
     // higher one means the app is the old side (the message says «Обновите приложение»).
 ```
+A connection opts into the active rule identity independently with `Request::RuleProof`.
+The optional `domainRules` field is absent from protocol 4, every unauthorised or idle view,
+and clients that did not opt in. An older service refuses this one request: skip associating
+hits, never change routing. The proof covers ordered ids, actions and patterns, and is omitted
+from serialised local runtime snapshots and Debug.
+
 Wire mirrors convert from the runtime's types and back where the app needs them
 (`TunnelEvent`, `TunStatusKind`, `StopReceipt`, `ExitInfo`, `ProxyEndpoint`; `proto::back`:
 `TunStatus` with its `SessionEndpoints`, `StartReceipt`, `SwitchReceipt`, `EngineRun` (a reason of

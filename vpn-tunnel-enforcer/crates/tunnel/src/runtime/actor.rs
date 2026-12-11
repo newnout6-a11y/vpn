@@ -70,6 +70,8 @@ pub(super) struct Session {
     pub carried: Carried,
     /// Only the listed apps use this run (its inputs' scope; live2-a3).
     pub listed_only: bool,
+    /// Identity of the rules this engine actually started with.
+    pub domain_rules: Option<crate::api::RuleSetProof>,
     /// The address the exit proof saw (L10-7); a committed switch replaces it.
     pub exit: Option<std::net::IpAddr>,
 }

@@ -71,6 +71,7 @@ impl From<StatusWire> for TunStatus {
             engine: w.engine.map(Into::into),
             session: w.session.map(Into::into),
             listed_only: w.listed_only,
+            domain_rules: w.domain_rules,
             proven_exit: w.proven_exit,
             // The service's starts take no handshake gate: nothing waits for a slot there.
             proof_waits_until: None,

@@ -632,6 +632,8 @@ impl Actor {
             let user = user?;
             tracing::info!(ms = ms_since(step), "routing inputs ready");
             let listed_only = user.only_listed.is_some();
+            let domain_rules = vpnte_engine::routing::hits::rule_set_digest(&user.domain_rules)
+                .map(crate::api::RuleSetProof);
             let (routing, warnings) =
                 config::routing(&user, &engine_paths, local, &phys_dns, hostname);
             work.warnings.extend(warnings);
@@ -676,9 +678,9 @@ impl Actor {
                 let (engines, clash) = (self.deps.engines.clone(), ready.1.clone());
                 tokio::spawn(async move { engines.warm_dns(&clash).await });
             }
-            AppResult::Ok((ready, proof, listed_only))
+            AppResult::Ok((ready, proof, listed_only, domain_rules))
         };
-        let ((core, clash, listeners, compat), proof, listed_only) = match proving {
+        let ((core, clash, listeners, compat), proof, listed_only, domain_rules) = match proving {
             Some(proving) => {
                 let (exit, up) = tokio::join!(proving, up);
                 // The proof's failure is the cause; the core it started meanwhile is compensated.
@@ -726,6 +728,7 @@ impl Actor {
             competing: None,
             carried: Arc::default(),
             listed_only,
+            domain_rules,
             exit,
         }))
     }
@@ -1399,7 +1402,7 @@ mod proof_tests {
     }
 
     /// The fake inputs with «Только выбранные приложения» on.
-    struct Listed(Arc<World>);
+    struct Listed(Arc<World>, vpnte_engine::routing::domain::DomainRule);
 
     #[async_trait]
     impl super::super::InputsSource for Listed {
@@ -1409,6 +1412,7 @@ mod proof_tests {
                 .await?;
             Ok(UserInputs {
                 only_listed: Some(Vec::new()),
+                domain_rules: vec![self.1.clone()],
                 ..inputs
             })
         }
@@ -1432,7 +1436,14 @@ mod proof_tests {
         }
         let w = World::new();
         let mut d = deps(&w);
-        d.inputs = Arc::new(Listed(w.clone()));
+        use vpnte_engine::routing::domain::{DomainAction, DomainPattern, DomainRule};
+        let rule = DomainRule::new(
+            DomainPattern::parse("test.example").unwrap(),
+            DomainAction::Vpn,
+        );
+        let expected =
+            vpnte_engine::routing::hits::rule_set_digest(std::slice::from_ref(&rule)).unwrap();
+        d.inputs = Arc::new(Listed(w.clone(), rule));
         d.engines = Arc::new(Probed {
             inner: FakeEngines(w.clone()),
             answer: Some(EchoFailure::NoAddress),
@@ -1447,6 +1458,10 @@ mod proof_tests {
         .expect("start");
         let status = h.status().borrow().clone();
         assert_eq!((status.listed_only, status.proven_exit), (Some(true), None));
+        assert_eq!(
+            status.domain_rules,
+            Some(crate::api::RuleSetProof(expected))
+        );
     }
 }
 

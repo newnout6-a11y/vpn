@@ -22,7 +22,9 @@ mod status;
 mod steps;
 mod switch;
 
-pub use status::{ProxyEndpoint, SessionEndpoints, TunStatus, TunStatusKind, TunWarning};
+pub use status::{
+    ProxyEndpoint, RuleSetProof, SessionEndpoints, TunStatus, TunStatusKind, TunWarning,
+};
 pub use steps::{OpEnd, OpKind, OpOutcome, OpSteps, Step, StepKind, StepNote, StepState};
 pub use switch::{OwnerCheck, Slot, SwitchFailure, SwitchOutcome, SwitchPhase, SwitchReceipt};
 

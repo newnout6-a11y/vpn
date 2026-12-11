@@ -324,6 +324,7 @@ struct Status {
     /// The client asked for the operation steps (`Request::Steps`): an app before them refuses
     /// the field.
     steps: bool,
+    rule_proof: bool,
 }
 
 impl Status {
@@ -347,6 +348,7 @@ impl Status {
         self.host.steps_for(&self.user, &mut wire.steps);
         wire.rule_sets = self.host.deps.inputs.rule_sets();
         wire.restrict_to_owner(own);
+        wire.restrict_rule_proof(self.rule_proof);
         let wire = wire.speak(self.protocol);
         if self.steps {
             wire
@@ -366,6 +368,9 @@ impl Status {
             status.last_exit = None;
             status.recent_fault = None;
             status.kept = None;
+        }
+        if let Reply::Status(status) = &mut reply {
+            status.tunnel.restrict_rule_proof(self.rule_proof);
         }
         let reply = reply.speak(self.protocol);
         if self.steps {
@@ -403,6 +408,7 @@ async fn serve<W: AsyncWrite + Unpin>(
         user: client.user.clone(),
         protocol,
         steps: false,
+        rule_proof: false,
     };
     // A fresh result is pushed with the status (marked seen first: the first push carries it).
     let mut self_tests = host.self_tests.get().cloned();
@@ -428,6 +434,10 @@ async fn serve<W: AsyncWrite + Unpin>(
                     if matches!(f.request, Request::Stop(_)) {
                         starts.cancel();
                         starts = cancel.child_token();
+                    }
+                    if matches!(f.request, Request::RuleProof) && !status.rule_proof {
+                        status.rule_proof = true;
+                        status.rx.mark_changed();
                     }
                     if matches!(f.request, Request::Steps) && !status.steps {
                         // From now on its status carries the steps; the current ones at once.

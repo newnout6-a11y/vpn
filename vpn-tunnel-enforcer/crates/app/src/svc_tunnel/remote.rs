@@ -426,7 +426,16 @@ impl Remote {
         // p-connect-live: the status carries the operation steps from now on (before the first
         // view, so it has them). An older service answers `badRequest`: the start page then
         // shows its caption and ruler as before.
-        if let Err(err) = self.send(&requests, Request::Steps).await {
+        // Independent, id-matched calls. An older service can refuse either
+        // capability; that never blocks the connection or changes routing.
+        let (steps, rules) = tokio::join!(
+            self.send(&requests, Request::Steps),
+            self.send(&requests, Request::RuleProof),
+        );
+        if let Err(err) = rules {
+            tracing::debug!(error = ?err, "the service sends no rule snapshot proof");
+        }
+        if let Err(err) = steps {
             tracing::debug!(error = ?err, "the service sends no operation steps");
         }
         let view = self.send(&requests, Request::Status).await;

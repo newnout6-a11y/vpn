@@ -8,6 +8,18 @@ use vpnte_base::types::{ProxyKind, UnixMs};
 
 use super::{CaptureKind, EngineRun, ModeKind, OpSteps, names_leftover};
 
+/// Equality check for the exact ordered user rules of a start. Not an engine
+/// credential; do not make a stable identifier part of logs or support exports.
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct RuleSetProof(pub [u8; 32]);
+
+impl fmt::Debug for RuleSetProof {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RuleSetProof(..)")
+    }
+}
+
 /// Runtime status as published on the status watch.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,6 +52,10 @@ pub struct TunStatus {
     /// it. `None`: nothing runs, or a helper service before protocol 5 runs it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listed_only: Option<bool>,
+    /// The actual snapshot, not mutable settings or the input to a future restart.
+    /// No rules or an older service: never attribute observations by guesswork.
+    #[serde(skip)]
+    pub domain_rules: Option<RuleSetProof>,
     /// The address the run's exit proof saw (lab L10-7): the start's proof, then each committed
     /// switch's. `None`: no address was proven (a local proxy upstream, a proof by the server's
     /// own traffic, a helper service before protocol 5).
@@ -76,6 +92,7 @@ impl Default for TunStatus {
             engine: None,
             session: None,
             listed_only: None,
+            domain_rules: None,
             proven_exit: None,
             proof_waits_until: None,
             steps: None,

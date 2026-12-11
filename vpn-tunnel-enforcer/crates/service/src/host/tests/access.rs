@@ -162,6 +162,7 @@ async fn status_stream_and_request_follow_the_same_owner() {
             logs: Vec::new(),
         });
         s.proven_exit = Some("192.0.2.7".parse().expect("documentation address"));
+        s.domain_rules = Some(vpnte_tunnel::api::RuleSetProof([7; 32]));
     });
     let mut c = Raw::open(&h).await;
     for (id, own) in [(2, false), (3, true), (4, false)] {
@@ -189,6 +190,34 @@ async fn status_stream_and_request_follow_the_same_owner() {
         assert_eq!(reply.tunnel.session, status.session);
         assert_eq!(reply.tunnel.proven_exit, status.proven_exit);
         assert_eq!(reply.recent_fault, status.recent_fault);
+        // No proof in the initial push, for an owner without opt-in or after
+        // ownership ended (even though the same pipe still has that opt-in).
+        assert_eq!(status.domain_rules, None);
+        assert_eq!(reply.tunnel.domain_rules, None);
+        if own {
+            c.send(20, Request::RuleProof).await;
+            let mut proof = None;
+            loop {
+                match c.next().await {
+                    ServerFrame::Event { event } => {
+                        if let Event::Status(status) = *event {
+                            proof = status.domain_rules;
+                        }
+                    }
+                    ServerFrame::Reply { id: 20, .. } => break,
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            assert_eq!(proof, Some(vpnte_tunnel::api::RuleSetProof([7; 32])));
+            c.send(21, Request::Status).await;
+            let ServerFrame::Reply { reply, .. } = c.answer(21).await else {
+                panic!("status")
+            };
+            let Reply::Status(after) = *reply else {
+                panic!("status")
+            };
+            assert_eq!(after.tunnel.domain_rules, proof);
+        }
     }
 }
 

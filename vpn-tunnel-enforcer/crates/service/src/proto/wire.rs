@@ -60,6 +60,10 @@ pub struct StatusWire {
     /// the app labels the run by it, not by its saved setting.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listed_only: Option<bool>,
+    /// Only after this connection asked for the ordered rules proof, and only to
+    /// the owner. Older services never return it; callers then skip attribution.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub domain_rules: Option<vpnte_tunnel::api::RuleSetProof>,
     /// Protocol 5 (lab L10-7): the address the run's exit proof saw (`TunStatus::proven_exit`),
     /// to the session's own user only.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -82,6 +86,7 @@ impl StatusWire {
     pub(crate) fn restrict_to_owner(&mut self, own: bool) {
         if !own {
             self.session = None;
+            self.domain_rules = None;
             self.proxy_addr = None;
             self.profile_name = None;
             self.last_exit = None;
@@ -92,6 +97,14 @@ impl StatusWire {
         }
     }
 
+    /// An existing client may understand steps but not rule proofs. Keep
+    /// these capabilities independent without changing negotiated versions.
+    pub(crate) fn restrict_rule_proof(&mut self, requested: bool) {
+        if !requested || !self.running || self.session.is_none() {
+            self.domain_rules = None;
+        }
+    }
+
     /// The status as a client of `protocol` reads it (structs refuse unknown fields).
     pub fn speak(mut self, protocol: u32) -> Self {
         if protocol < RULE_SETS_PROTOCOL {
@@ -99,6 +112,7 @@ impl StatusWire {
         }
         if protocol < RUN_FACTS_PROTOCOL {
             self.listed_only = None;
+            self.domain_rules = None;
             self.proven_exit = None;
         }
         self
@@ -210,6 +224,7 @@ impl From<&TunStatus> for StatusWire {
             self_test: None,
             rule_sets: None,
             listed_only: s.listed_only,
+            domain_rules: s.domain_rules,
             proven_exit: s.proven_exit,
             steps: s.steps.clone(),
         }
@@ -821,6 +836,49 @@ mod tests {
         let old: StatusWire =
             serde_json::from_str(r#"{"running":true,"startedAt":1000}"#).expect("a v4 status");
         assert_eq!((old.listed_only, old.proven_exit), (None, None));
+    }
+
+    #[test]
+    fn rule_proof_is_private_opt_in_and_bound_to_a_live_owner() {
+        let proof = vpnte_tunnel::api::RuleSetProof([42; 32]);
+        let mut status = endpoint_fixture();
+        status.domain_rules = Some(proof);
+        let mut old = status.clone();
+        old.restrict_rule_proof(false);
+        assert!(
+            serde_json::to_value(&old)
+                .unwrap()
+                .get("domainRules")
+                .is_none()
+        );
+        assert_eq!(
+            status.clone().speak(RUN_FACTS_PROTOCOL - 1).domain_rules,
+            None
+        );
+        status.restrict_rule_proof(true);
+        assert_eq!(status.domain_rules, Some(proof));
+        let text = serde_json::to_string(&status).unwrap();
+        let back: StatusWire = serde_json::from_str(&text).unwrap();
+        let local = TunStatus::from(back);
+        assert_eq!(local.domain_rules, Some(proof));
+        assert!(
+            serde_json::to_value(&local)
+                .unwrap()
+                .get("domainRules")
+                .is_none()
+        );
+        assert!(!format!("{local:?}").contains("42, 42, 42"));
+        let mut idle = status.clone();
+        idle.running = false;
+        idle.restrict_rule_proof(true);
+        assert_eq!(idle.domain_rules, None);
+        let mut disconnected = status.clone();
+        disconnected.session = None;
+        disconnected.restrict_rule_proof(true);
+        assert_eq!(disconnected.domain_rules, None);
+        status.restrict_to_owner(false);
+        status.restrict_rule_proof(true);
+        assert_eq!(status.domain_rules, None);
     }
 
     #[test]
