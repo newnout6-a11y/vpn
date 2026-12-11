@@ -192,6 +192,10 @@ impl Fsm { new, snapshot, can_start, can_rotate,
 Proofs: Hard = our engine with a real PID and the TUN capture; Soft (NOADMIN.md §2) = our engine
 with the proxy capture AND the applied tweaks (`soft_applied`); the mode follows `proxy_capture`.
 A connect while connected is refused in both modes (the old Soft refresh is gone).
+A full disconnect requires both a receipt that `confirms_cleanup()` and current evidence:
+no running engine or PID, no Soft tweaks applied, nothing of ours still held. Process exit
+alone is insufficient; an intentional preserved stop is not a full disconnect.
+`adapter_gone` is a separate observation, not an additional receipt requirement.
 A failed connect ends `Disconnected` (nothing to clean, «Подключить») only for Network /
 Internal / Conflict with clean evidence, nothing `held`, no fault, and a start that did not begin
 in `Error` (review speed2-a1/b1); otherwise `Error` with its cleanup («Снять защиту»).
@@ -287,12 +291,15 @@ app reads (`list` / `filter` / `stats` / exports, `subscribe` for changes), clea
 Row names are data (never localized): the server's name; over a local proxy `Proxy <addr>` in
 both modes (ids `local-proxy` / `local-proxy-soft-<kind>`); `Direct VPN` when no server was
 known. The row's `mode` carries the mode name («Туннель» / «Прокси»).
+Statistics include starts in the closed interval from `now - period.window_ms()` (saturating)
+through `now`, excluding `StartFailed` and `TunSetupFailed`. JSON export renders message fields,
+including `proxyEngineReason`, in the requested language; the stored messages remain unchanged.
 
 ## `lifecycle` — the lane: who may change the tunnel
 ```rust
 pub const DEFAULT_TIMEOUT: Duration;                                 // 120 s per lane operation
 pub use crate::api::TUN_SETUP_KEY_PREFIX;
-pub enum ConnectTarget { LocalProxy { addr: String, kind: ProxyKind },   // Hard (TUN): elevated host only
+pub enum ConnectTarget { LocalProxy { addr: String, kind: ProxyKind },   // Hard (TUN): service or elevated host
     DirectVpn { profile_id: Option<String> /* None = active server */ },
     Soft { addr: String, kind: ProxyKind },                          // Soft: engine + proxy capture + tweaks
     SoftVpn { profile_id: Option<String> } }
@@ -374,7 +381,7 @@ pub trait Notifier: Send + Sync { fn notify(&self, notice: Notice, kind: NoticeK
     pub soft: Arc<dyn SoftProxy>, pub monitor: Arc<dyn Monitor>, pub forensics: Arc<dyn Forensics>,
     pub proxies: Arc<dyn ExternalProxies>, pub notifier: Arc<dyn Notifier>, pub history: History,
     pub settings: Arc<Store<Settings>>,
-    pub always_available: Arc<AtomicBool> /* "Always" kept safe (helper service); false today */,
+    pub always_available: Arc<AtomicBool> /* helper can keep "Always" safe */,
     pub foreign_vpn: Arc<dyn ForeignVpn> }
 impl LifecycleDeps { pub fn kill_switch(&self) -> KillSwitchLevel }   // stored level, effective
 pub trait ForeignVpn: Send + Sync { fn full_tunnel(&self) -> Option<String>; }  // blocking adapter walk
@@ -570,7 +577,7 @@ pub struct ProxyCapture;  impl ProxyCapture { pub fn new() -> Self;   // + Defau
     fn wait_now(&self, server: &Profile) -> Duration; }  // how long `admit` would wait now (zero: at once)
 #[derive(Debug, Clone, PartialEq, Eq)] pub struct EngineExes { pub singbox: PathBuf, pub xray: PathBuf }  // canonical paths
 pub struct RealEngines;
-impl RealEngines { pub fn new(singbox: PathBuf, xray: PathBuf, logs: Option<PathBuf>) -> Self   // fixed (helper service)
+impl RealEngines { pub fn new(singbox: PathBuf, xray: PathBuf, logs: Option<PathBuf>) -> Self   // fixed executables
     pub fn following(exes: watch::Receiver<EngineExes>, logs: Option<PathBuf>) -> Self  // read at every engine
         // start: an engine the update channel switched runs from the next start on (p-follow)
     pub fn with_gate(self, gate: Arc<dyn HandshakeGate>) -> Self     // every slot echo request waits for a slot
@@ -587,11 +594,13 @@ impl EngineFeed { pub fn subscribe_lines(&self) -> broadcast::Receiver<Arc<str>>
 ```
 Behaviour the caller can rely on: one task serialises every operation (a start waits for the one in
 flight); `stop()` cancels a start / switch / restart in flight and waits for its compensation;
-concurrent stops share one receipt.
+concurrent stops share one receipt. A stop interrupts pending routing-input and adapter reads
+during start, switch admission and recovery; it does not skip rollback of changes already made.
 Exit proof (p-live2, lab F-3 / F-4): no Direct VPN start is published before traffic went through
 its server. An Xray slot echoes through its own SOCKS before any route points into it (as before);
 a native start echoes through the core's `live-check-in` after the capture is up (answers without
-an address count as traffic there). While the proof runs, `TunStatus::engine` is set and `running`
+an address count as traffic there). An oversized IP echo body (over 4 KiB) is an answer
+without an address, not a parsed address or a silent server. While the proof runs, `TunStatus::engine` is set and `running`
 is not (the start page's «Проверяем выход…»). A proof that got nothing back fails the start with
 `tunnel.runtime.exitSilent` (mode-neutral); a local upstream proxy is proven by its listener only.
 Crash policy: auto-restart (origin `Recovery`, `Restarting{n,3}` first, backoff 0 / 5 / 10 s (S3-01: the first restart at once; a TUN waits ≤ 300 ms for the dead adapter, its block armed throughout; Xray slot restarts 0 / 2 / 5 s), budget
@@ -623,15 +632,15 @@ held back (its handshakes are another client's). p-speed: traffic within 30 s be
 (`Session.carried`: the egress watchdog saw downloads grow or its idle probe answered, or a
 `Confirmations` within 30 s) rules the freeze out (restart at the backoff); a recovery start whose
 exit proof got nothing back (`EchoFailure::NoReply`) with a failover available marks that server
-quiet, so the sibling comes next (lab live-8 L8-2). Watchdogs never stop the
-tunnel (`ProxyDown` / `Running`); the direct-VPN watchdog with neither traffic nor outside evidence
+quiet, so the sibling comes next (lab live-8 L8-2). Reachability reports
+(`ProxyDown` / `Running`) do not stop the tunnel. A separate capture check can end the core as
+a crash on `CaptureCheck::Lost`; a competing tunnel alone only changes status.
+The direct-VPN watchdog with neither traffic nor outside evidence
 sends one echo through the session (5 s per request) before it counts a failure and lets an answer
 stand 120 s; a silent session is asked at most once a minute (lab live-7 F3: an idle session is not a
-dead one). Under the proxy capture the echo goes through the session's mixed inbound
-(`Engines::egress`), under the TUN through the core's probe inbound `live-check-in`
-(`Engines::egress_core`, its credentials, no settle; p-fix-review6, as a switch's confirm since lab
-L11-3: no lookup on the core's DoH connection a select or a network change may have cut, none of
-the user's rules).
+dead one). In both captures this echo goes through the core's dedicated `live-check-in`
+(`Engines::egress_core`, its credentials, no settle), not the user-facing mixed inbound.
+The user's rules do not apply to this probe.
 Speed (p-speed): every start step logs its time at info (`capture prepared`, `upstream planned`,
 `capture began`, `slot A accepts`, `slot A exit proven` / `native exit proof`, `sing-box ready`,
 `capture ready`, each `echo request`). A provider graph whose entry is a balancer proves its exit
@@ -649,14 +658,14 @@ server's own traffic through slot A of the new core (bytes back, Clash API) as i
 handshake budget has no slot at once the echo waits for one only after 3 s without traffic (lab
 L10-2); so does a user's start whose capture is held from before (`prior`: a preserved stop, a failed
 start that kept protection; its programs reach the new core), lab live-13 L13-2. A fresh start keeps the
-gated echo (nobody is routed into its server before it returns). The egress watchdog's idle probe goes
-through the core's `live-check-in` in both captures (the user's rules never apply to it).
+gated echo (nobody is routed into its server before it returns).
 Step lines: `slot A exit proof begins start=…`, `handshake slot ms=… request=first|next`,
 `slot A proven by its traffic ms=…`, `physical dns read ms=…`, `xray ready by=line|poll`,
 `dns warm-up answered ms=… answered=…`. An in-place switch whose
 server name has no handshake budget left (`Engines::handshake_wait` not zero) selects the candidate without
-a proof of its own and takes the traffic it carries within 3 s as the proof; an idle session then
-gets the skipped probe, behind the budget as before (lab live-7 F4). Proxy capture: the plan guard is the request's kill switch (`off` /
+a proof of its own and takes the traffic it carries within 3 s as the proof. The 3 s window
+includes stalled counter reads and polling delays; a stop can interrupt both. Absent traffic
+proof, the candidate gets the skipped probe, behind the budget as before (lab live-7 F4). Proxy capture: the plan guard is the request's kill switch (`off` /
 `standard`; `strict` -> `Validation`, `tunnel.runtime.proxy.strictUnavailable`), nothing to engage or
 release; the mixed port is kept from the first start until a full stop / failed start (crash
 restarts, preserved stops and protected restarts reuse it; an unverified release takes a fresh
@@ -719,7 +728,8 @@ hedge, never longer): the candidate's own downloads, else one echo through the c
 A fresh candidate whose balancer has not judged its members yet is probed first instead (speed3-b2:
 a frozen candidate holds the user's traffic for 2 s at most). Failure restores the previous slot as
 before. Every other switch probes first; a spent handshake budget proves by traffic. A slot without a
-recorded exit (proven by traffic) is re-proven by any answer.
+recorded exit (proven by traffic) is re-proven by any answer. When an exact address match
+is required, IPv4 and its IPv4-mapped IPv6 spelling compare equal; a different exit still fails.
 Every proof after the select (candidate and the retained previous slot) echoes through the core's
 probe inbound `live-check-in` in both captures (`Engines::egress_core`, its credentials; always to the
 selector, ahead of every rule of the user's): never the capture's own way in (speed3-b1: the proxy
@@ -743,11 +753,12 @@ candidate's echo got nothing back` (probe first; select first keeps `switch: the
 
 ## Main flows
 ```rust
-// wiring (app, or the helper service for the runtime half): `protection` = winnet's
-// `Arc<wfp::Protection>` after `startup()`; `app` = the app's implementations of the traits.
+// Illustrative in-process wiring without the service. In the app, remote::Split routes
+// Tunnel mode to the installed helper. local_protection is Some only when this process
+// owns WFP and has started it; app supplies the implementations of the traits.
 let runtime = TunnelHandle::spawn(RuntimeDeps {
     engines: Arc::new(RealEngines::new(singbox_exe, xray_exe, Some(logs_dir))),
-    tun: elevated.then(|| Arc::new(TunCapture::new(protection.clone())) as Arc<dyn Capture>),
+    tun: local_protection.map(|p| Arc::new(TunCapture::new(p)) as Arc<dyn Capture>),
     proxy: Arc::new(ProxyCapture::new()),                  // Soft: always available
     inputs: app.clone(),                                   // impl InputsSource over the stores
     failover: Some(app.clone()), confirmations: Some(app.clone()),
@@ -757,6 +768,8 @@ let lifecycle = Lifecycle::spawn(LifecycleDeps {
     runtime: Arc::new(runtime), profiles: app.clone(), soft: app.clone(), monitor: app.clone(),
     forensics: app.clone(), proxies: app.clone(), notifier: app.clone(),
     history: History::open(&data_dir), settings: settings_store.clone(),
+    always_available: Arc::new(AtomicBool::new(false)), // no helper in this example
+    foreign_vpn: Arc::new(SystemForeignVpn),
 });
 lifecycle.fault(FaultState::Unknown);                      // only when start-up recovery found leftovers
 
@@ -824,14 +837,20 @@ cleaning up in the background. `Done::warnings` / `ConnError::warnings` are extr
 | `tunnel.outcome.verbatim`, `tunnel.outcome.headline.*` | `SessionOutcome::headline` (plurals on `count`) | `text`, `code`, `count`, … |
 | `tunnel.history.{invalidEntry,legacyDropped}` | `History::add`, `LegacyImport::warning` | `count` |
 
-## Elevation and privilege model (NOADMIN.md: current phase, no helper service)
+## Elevation and privilege model
+Tunnel mode runs in the installed helper service `vpnte-service`, or in an elevated app
+without the service. The helper owns WFP while installed, even for an elevated app.
+Proxy mode stays in the user process. See [the service API](../service/API.md) for the
+named-pipe protocol, installation and trusted-engine checks.
+
 Needs nothing: `api`, `fsm`, `outcome`, `history`, `lifecycle`, `switch`; of the runtime the actor,
 `RealEngines` (spawning sing-box / Xray, Clash API, IP echo, listener owner lookup), the whole
 `ProxyCapture` (Soft mode: loopback mixed inbound; proven unelevated by
 `runtime/tests/live.rs`) and `TunCapture::prepare` / `check` (adapter and registry reads). Needs
-elevation: the TUN capture. The host passes `RuntimeDeps::tun = None` when the process is not
-elevated, so a Hard start answers `Permission` (`tunnel.runtime.tunUnavailable`) up front; the
-paragraph below is what happens if a `TunCapture` is supplied to an unelevated process anyway.
+elevation: the TUN capture. Without local protection the app passes `RuntimeDeps::tun = None`
+to its local runtime. A Hard start on that runtime answers `Permission`
+(`tunnel.runtime.tunUnavailable`) up front. The paragraph below describes a hypothetical
+`TunCapture` supplied to an unelevated process anyway.
 sing-box creates the Wintun adapter (administrators only) and `TunCapture::begin` / `ready` /
 `lost` / `release` change winnet's WFP `Protection`. Nothing checks elevation up front (libraries
 never self-elevate, CONTRACT §1), so an unelevated start ends like this:
@@ -841,12 +860,11 @@ never self-elevate, CONTRACT §1), so an unelevated start ends like this:
   it fails when sing-box cannot create its adapter: sing-box's exit (`engine.process.singboxExited`,
   kind `Internal`), not `Permission`. Hence the app must not supply `tun` unelevated.
 
-Per CONTRACT §1 the privileged half (`TunnelHandle` + `TunCapture` + `RealEngines`) is meant to run
-in the helper service `vpnte-service` or in an elevated process. Inputs come through `RuntimeDeps`
-(trait objects the host builds) and `StartRequest`; outputs are plain values (status watch, events,
-receipts). Only `UserInputs` is serde today, and `TunStatus` serializes without `session` (the
-secrets), so the wire types of that split are still to be written. The split itself (`noadmin-*`)
-is not done here.
+The runtime receives `RuntimeDeps` (trait objects the host builds) and `StartRequest`.
+Its status watch, events and receipts are in-process types. `TunStatus` omits `session`
+from its own serialization. For communication with the helper use `vpnte_service::proto`:
+versioned requests, replies and events with explicit wire mirrors and length-prefixed JSON,
+not direct serialization of runtime types.
 
 ## Not implemented / not run
 - Operation steps (p-connect-live) were run with the fake engines only (virtual time): the real
@@ -864,8 +882,9 @@ is not done here.
   CTRL_BREAK stop needs a console-less caller, as the GUI app is; it skips when its output is a
   terminal), asserts that sing-box ended by itself (`last_exit().graceful`, `!forced`) and, when
   the interface outlives the 15 s wait, prints its row (alias, oper status, addresses) before
-  failing. Known leftover: sing-tun's `mixed` stack adds a Windows Firewall rule
-  `sing-tun (<engine path>)` nobody removes (cleanup crate's job).
+  failing. The runtime alone does not remove the Windows Firewall rule
+  `sing-tun (<engine path>)` added by sing-tun's `mixed` stack. Service uninstall handles
+  rules for engines in the service folder (see [the service API](../service/API.md)).
 - Soft mode against the real per-user system proxy: not run (the `SoftProxy` is the app's tweak
   journal; every test uses a fake). The real unelevated proxy capture IS run
   (`runtime/tests/live.rs`: sing-box + `RealEngines` + `ProxyCapture`, loopback only).
