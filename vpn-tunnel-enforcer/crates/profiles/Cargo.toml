@@ -28,6 +28,8 @@ tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
 vpnte-base.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 # Winsock host name and user name for the legacy subscription HWID.
 windows.workspace = true
 

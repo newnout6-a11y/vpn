@@ -59,6 +59,7 @@ pub struct Hwids([String; 4]);
 impl Hwids {
     /// This machine: `VPNTE_SUBSCRIPTION_HWID` when set, else the Electron app's hash, so
     /// HWID-limited panels do not count the new client as another device.
+    #[cfg(windows)]
     pub fn current() -> Self {
         Self::of(&MachineIdentity::current(), device::hwid_override())
     }

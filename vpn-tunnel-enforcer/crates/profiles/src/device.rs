@@ -151,6 +151,7 @@ pub fn hwid_override() -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+#[cfg(windows)]
 impl MachineIdentity {
     /// This machine's identity, read the way Node read it. Node fell back to `%USERNAME%` only when
     /// the user lookup failed; a host name it could not read made the old fetch fail, so the
@@ -167,6 +168,7 @@ impl MachineIdentity {
     }
 }
 
+#[cfg(windows)]
 /// `GetHostNameW` after `WSAStartup`, as libuv's `uv_os_gethostname` does.
 fn winsock_host_name() -> Option<String> {
     use windows::Win32::Networking::WinSock::{GetHostNameW, WSACleanup, WSADATA, WSAStartup};
@@ -186,6 +188,7 @@ fn winsock_host_name() -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
+#[cfg(windows)]
 /// `GetUserNameW`, as libuv's `uv_os_get_passwd` does.
 fn user_name() -> Option<String> {
     use windows::Win32::System::WindowsProgramming::GetUserNameW;
@@ -198,6 +201,7 @@ fn user_name() -> Option<String> {
     Some(utf16_until_nul(&buf))
 }
 
+#[cfg(windows)]
 fn utf16_until_nul(buf: &[u16]) -> String {
     let end = buf.iter().position(|&u| u == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end])
@@ -370,6 +374,7 @@ mod tests {
         assert_eq!(fps, ["chrome", "android", "ios", "safari"]);
     }
 
+    #[cfg(windows)]
     /// Reads the real machine: values exist and give four distinct, stable HWIDs.
     #[test]
     fn current_machine_identity() {
