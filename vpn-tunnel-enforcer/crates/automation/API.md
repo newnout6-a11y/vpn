@@ -261,7 +261,9 @@ impl<C: Coordinator, P: RotationProfiles> Rotation<C, P> {
   session "rotate now" only calls `RotationProfiles::select` (after an offline `reachable` probe;
   an "online" status younger than 2 min skips the probe).
 - A real config change restarts the countdown and cancels a rotation in flight; an unchanged patch is
-  a no-op; enabling with an empty list seeds it with every usable profile.
+  a no-op; enabling with an empty list seeds it with every usable profile. Reorders and duplicate
+  removal keep the cursor on the same profile when present. A disabled timer cannot rotate, and
+  an idle selection is discarded if a session takes over during an offline check.
 - Notices: success `ProfileRotation` Info, title `automation.rotation.title`, body `.switched`
   {name}; failures `ConnectionError`: `.failedRestored` (Warn), `.failedUnprotected` (Error),
   `.failedNotStarted` (Warn). "Busy" (`NotStarted { reason: .busy }`) is quiet.
@@ -455,8 +457,12 @@ impl<C: Coordinator, E: AutoPilotEnv> AutoPilot<C, E> {
 - Decision order: a second concurrent run → "busy"; an existing session or a busy coordinator →
   "already active"; adapter list unreadable → Warn, no start; a foreign tunnel → `External`
   (observe only); endpoint = `proxy_override` (with `proxy_type`) → `detect()` → ranked
-  listeners, each verified by a SOCKS5 / HTTP CONNECT handshake; then
+  listeners, each verified by a SOCKS5 / HTTP CONNECT handshake (complete bounded header); then
   `connect(Owner::Autopilot, LocalProxyHard { endpoint: Some(..) })`.
+- At app launch only, listener fallback ignores zero-score entries; explicit configuration,
+  client detection and manual requests keep their precedence. A pending restore or held stop is
+  left alone. During discovery, a changed launch setting, lifecycle event or active schedule
+  invalidates that plan; a foreign tunnel check is repeated before admission.
 - The app shows `title` / `message` once (toast + log) and logs each step as
   `AutoPilot: <label> → <after>`; every text is an `automation.autopilot.*` key.
 

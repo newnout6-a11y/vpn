@@ -67,8 +67,7 @@ pub(super) async fn socks5_ok(addr: &HostPort, creds: Option<&Creds>, limit: Dur
 
 /// HTTP `CONNECT` to the target answered with any 2xx (parity with the old axios tunnel, P7).
 pub(super) async fn http_ok(addr: &HostPort, creds: Option<&Creds>, limit: Duration) -> bool {
-    static STATUS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^HTTP/1\.[01] 2\d\d\b").expect("valid regex"));
+    const MAX_HEADER: usize = 16 * 1024;
     let attempt = async {
         let mut stream = connect(addr, limit).await?;
         let mut request = format!(
@@ -81,16 +80,32 @@ pub(super) async fn http_ok(addr: &HostPort, creds: Option<&Creds>, limit: Durat
         }
         request.push_str("\r\n");
         stream.write_all(request.as_bytes()).await.ok()?;
-        let mut head = Vec::with_capacity(64);
-        let mut buf = [0u8; 256];
-        while !head.contains(&b'\n') && head.len() < 1024 {
-            let n = stream.read(&mut buf).await.ok()?;
+        let mut head = Vec::with_capacity(256);
+        let mut buf = [0u8; 512];
+        while head.len() < MAX_HEADER {
+            let room = buf.len().min(MAX_HEADER - head.len());
+            let n = stream.read(&mut buf[..room]).await.ok()?;
             if n == 0 {
-                break;
+                return None;
             }
+            // Scan new bytes plus the possible split terminator. A CONNECT
+            // tunnel starts after the blank line, not at a bare "HTTP/1.1 200".
+            let start = head.len().saturating_sub(3);
             head.extend_from_slice(&buf[..n]);
+            let tail = &head[start..];
+            if tail.windows(4).any(|w| w == b"\r\n\r\n") || tail.windows(2).any(|w| w == b"\n\n") {
+                let first = head.split(|&b| b == b'\n').next()?;
+                let line = first.strip_suffix(b"\r").unwrap_or(first);
+                let code = line
+                    .strip_prefix(b"HTTP/1.1 ")
+                    .or_else(|| line.strip_prefix(b"HTTP/1.0 "))?;
+                return Some(matches!(
+                    code,
+                    [b'2', b'0'..=b'9', b'0'..=b'9'] | [b'2', b'0'..=b'9', b'0'..=b'9', b' ', ..]
+                ));
+            }
         }
-        Some(STATUS.is_match(&String::from_utf8_lossy(&head)))
+        None
     };
     tokio::time::timeout(limit, attempt).await.ok().flatten() == Some(true)
 }

@@ -241,6 +241,8 @@ struct Env {
     /// `detect` waits for this gate (a run kept in flight).
     gate: Option<Arc<tokio::sync::Notify>>,
     detect_calls: Mutex<usize>,
+    /// A foreign tunnel appeared while discovery was in progress.
+    late_tunnel: bool,
 }
 
 impl AutoPilotEnv for Env {
@@ -255,6 +257,9 @@ impl AutoPilotEnv for Env {
         self.detected.clone()
     }
     async fn foreign_tunnels(&self) -> AppResult<Vec<String>> {
+        if self.late_tunnel && *self.detect_calls.lock() > 0 {
+            return Ok(vec!["foreign".into()]);
+        }
         self.tunnels
             .clone()
             .ok_or_else(|| vpnte_base::AppError::internal(std::io::Error::other("no adapter list")))
@@ -632,4 +637,165 @@ async fn failed_connect_reports_the_reason() {
     );
     assert_eq!(r.message.key, "automation.coordinator.conflict");
     assert!(!r.changed);
+}
+
+/// A pure loopback HTTP responder, no CONNECT target is ever resolved or forwarded.
+async fn scripted_connect(parts: &'static [&'static [u8]]) -> bool {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        let (mut stream, source) = listener.accept().await.unwrap();
+        assert!(source.ip().is_loopback());
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            assert!(head.len() < 2048);
+            head.push(stream.read_u8().await.unwrap());
+        }
+        assert!(head.starts_with(b"CONNECT "));
+        for part in parts {
+            if stream.write_all(part).await.is_err() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    let outcome = probe::http_ok(&hp("127.0.0.1", port), None, Duration::from_secs(2)).await;
+    task.await.unwrap();
+    outcome
+}
+
+#[tokio::test]
+async fn http_probe_requires_complete_bounded_headers() {
+    assert!(!scripted_connect(&[b"HTTP/1.1 200"]).await);
+    assert!(!scripted_connect(&[b"HTTP/1.1 200 OK\r\nX-Test: 1\r\n"]).await);
+    assert!(!scripted_connect(&[b"HTTP/1.1 200-NotAStatus\r\n\r\n"]).await);
+    assert!(
+        !scripted_connect(&[b"HTTP/1.1 200 OK\r\nX-Long: ", &[b'a'; 17_000], b"\r\n\r\n"]).await
+    );
+    assert!(scripted_connect(&[b"HTTP/1.", b"0 204 Ready\r\nX-1: ok\r", b"\n\r", b"\n"]).await);
+}
+
+/// Do not convert an old launch decision into a new connection after a later
+/// action. All endpoints are local test listeners, never forwarding proxies.
+#[tokio::test]
+async fn held_launch_yields_to_disable_schedule_manual_stop_or_takeover() {
+    for change in 0..4 {
+        let setup = Setup::new();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let (port, server) = socks_server(0, Duration::ZERO).await;
+        let env = Env {
+            detected: Some(ProxyEndpoint {
+                addr: hp("127.0.0.1", port),
+                kind: ProxyKind::Socks5,
+                creds: None,
+            }),
+            tunnels: Some(vec![]),
+            gate: Some(gate.clone()),
+            ..Default::default()
+        };
+        let (tx, rx) = watch::channel(SchedulerStatus {
+            ready: true,
+            ..Default::default()
+        });
+        let pilot = Arc::new(setup.pilot(env, Some(rx)));
+        let launch = tokio::spawn({
+            let pilot = pilot.clone();
+            async move { pilot.run(AutoPilotTrigger::AppLaunch).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while *pilot.env.detect_calls.lock() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        match change {
+            0 => setup.settings.update(|s| s.autopilot = false).unwrap(),
+            1 => {
+                tx.send_modify(|s| s.run = Some((1, 2)));
+            }
+            2 => {
+                setup
+                    .coord
+                    .set_session(SessionKind::Direct, Owner::Manual, Some("user"));
+                setup
+                    .coord
+                    .stop(crate::coordinator::StopCause::Requested(Owner::Manual));
+            }
+            _ => setup
+                .coord
+                .set_session(SessionKind::Direct, Owner::Manual, Some("user")),
+        }
+        gate.notify_one();
+        let result = launch.await.unwrap();
+        server.abort();
+        let _ = server.await;
+        assert_eq!(setup.coord.connects(), 0, "change {change}: {result:?}");
+        if change == 3 {
+            assert_eq!(
+                setup.coord.session().unwrap().profile_id.as_deref(),
+                Some("user")
+            );
+        }
+    }
+}
+
+#[test]
+fn automatic_fallback_ignores_unrelated_listeners_only() {
+    let listeners = [
+        listener("127.0.0.1", 9001, "editor.exe"),
+        listener("127.0.0.1", 1080, "custom.exe"),
+        listener("127.0.0.1", 9002, "happ.exe"),
+    ];
+    let ports = |trigger| {
+        fallback(&listeners, trigger)
+            .into_iter()
+            .map(|(addr, _)| addr.port())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ports(AutoPilotTrigger::AppLaunch), [1080, 9002]);
+    assert_eq!(ports(AutoPilotTrigger::UserRequest), [1080, 9002, 9001]);
+}
+
+#[tokio::test]
+async fn held_user_or_schedule_cleanup_is_not_an_invitation_to_launch() {
+    for owner in [Owner::Manual, Owner::Schedule] {
+        let setup = Setup::new();
+        *setup.coord.left_by.lock() = Some(owner);
+        let pilot = setup.pilot(
+            Env {
+                tunnels: Some(vec![]),
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(pilot.run(AutoPilotTrigger::AppLaunch).await, None);
+        assert_eq!(*pilot.env.detect_calls.lock(), 0);
+        assert_eq!(setup.coord.left_by(), Some(owner));
+        assert!(setup.coord.calls().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_foreign_tunnel_seen_after_discovery_remains_observe_only() {
+    let setup = Setup::new();
+    let (port, server) = socks_server(0, Duration::ZERO).await;
+    let pilot = setup.pilot(
+        Env {
+            detected: Some(ProxyEndpoint {
+                addr: hp("127.0.0.1", port),
+                kind: ProxyKind::Socks5,
+                creds: None,
+            }),
+            tunnels: Some(vec![]),
+            late_tunnel: true,
+            ..Default::default()
+        },
+        None,
+    );
+    let result = pilot.run(AutoPilotTrigger::AppLaunch).await.unwrap();
+    assert!(server.await.unwrap());
+    assert_eq!(result.mode, AutoPilotMode::External);
+    assert!(!result.changed);
+    assert!(setup.coord.calls().is_empty());
 }

@@ -10,6 +10,7 @@ mod probe;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -141,17 +142,33 @@ pub fn score(port: u16, process: &str) -> i32 {
 /// Listeners best-first (stable: ties keep table order), one per normalised `host:port`.
 pub fn rank_listeners(listeners: &[Listener]) -> Vec<(HostPort, &Listener)> {
     let mut ranked: Vec<&Listener> = listeners.iter().collect();
-    ranked.sort_by_key(|l| std::cmp::Reverse(score(l.port, &l.process)));
+    ranked.sort_by_cached_key(|l| std::cmp::Reverse(score(l.port, &l.process)));
+    let mut seen = HashSet::with_capacity(ranked.len());
     let mut out: Vec<(HostPort, &Listener)> = Vec::new();
     for listener in ranked {
         let Ok(addr) = HostPort::new(normalize_host(&listener.host), listener.port) else {
             continue;
         };
-        if !out.iter().any(|(seen, _)| *seen == addr) {
+        if seen.insert(addr.clone()) {
             out.push((addr, listener));
         }
     }
     out
+}
+
+/// Only proxy-like listeners belong in an automatic fallback. The explicit
+/// configured endpoint and client detection are handled before this step.
+fn fallback(listeners: &[Listener], trigger: AutoPilotTrigger) -> Vec<(HostPort, &Listener)> {
+    let mut ranked = rank_listeners(listeners);
+    if trigger == AutoPilotTrigger::AppLaunch {
+        ranked.retain(|(_, l)| score(l.port, &l.process) > 0);
+    }
+    ranked
+}
+
+enum Plan {
+    Idle(AutoPilotResult),
+    Connect(ProxyEndpoint),
 }
 
 /// The planner. One run at a time; [`AutoPilot::run`] is called by the app.
@@ -229,39 +246,85 @@ impl<C: Coordinator, E: AutoPilotEnv> AutoPilot<C, E> {
             let steps = vec![step("busy", StepStatus::Warn)];
             return Some(result(StepStatus::Warn, self.session_mode(), "busy", steps));
         };
+        let mut edits = self.settings.subscribe();
+        let mut events = self.coord.events();
         let settings = self.settings.snapshot();
         let local_hard = settings.routing_mode == vpnte_core::settings::RoutingMode::Hard
             && settings.connection_mode == vpnte_core::settings::ConnectionMode::LocalProxy;
         // Lab F-7: the defaults are local-proxy Hard, so a fresh install ran a launch pass while
         // its wizard was still open. The first setup chooses the mode; nothing starts before.
         let launch_off = !settings.autopilot || !settings.first_run_complete;
-        if !local_hard || (trigger == AutoPilotTrigger::AppLaunch && launch_off) {
+        if !local_hard
+            || (trigger == AutoPilotTrigger::AppLaunch
+                && (launch_off || self.coord.left_by().is_some()))
+        {
             return None;
         }
-        if trigger == AutoPilotTrigger::AppLaunch && self.schedule_owns_launch().await {
-            tracing::info!("autopilot: skipped, a schedule run owns the connection");
+        let current = || {
+            self.settings.read(|s| {
+                s.connection_mode == settings.connection_mode
+                    && s.routing_mode == settings.routing_mode
+                    && s.proxy_override == settings.proxy_override
+                    && s.proxy_type == settings.proxy_type
+                    && (trigger != AutoPilotTrigger::AppLaunch
+                        || (s.autopilot && s.first_run_complete))
+            })
+        };
+        // Only cancel preflight. Once a start is admitted, the coordinator
+        // owns the operation and its terminal status, including its own events.
+        let plan = tokio::select! {
+            biased;
+            _ = events.recv() => return None,
+            _ = edits.wait_for(|_| !current()) => return None,
+            () = self.schedule_takes_over(trigger) => return None,
+            plan = self.plan(&settings, trigger) => plan?,
+        };
+        let endpoint = match plan {
+            Plan::Idle(result) => return Some(result),
+            Plan::Connect(endpoint) => endpoint,
+        };
+        // Both discovery and a manual action may finish in the same poll.
+        if !current()
+            || self.coord.session().is_some()
+            || self.coord.busy()
+            || (trigger == AutoPilotTrigger::AppLaunch && self.coord.left_by().is_some())
+            || !matches!(
+                events.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            )
+            || (trigger == AutoPilotTrigger::AppLaunch
+                && self.schedule.as_ref().is_some_and(|rx| {
+                    let s = rx.borrow();
+                    !s.ready || s.run.is_some() || s.connecting
+                }))
+        {
             return None;
         }
-        Some(self.plan(&settings).await)
+        Some(self.connect(endpoint).await)
     }
 
-    async fn plan(&self, settings: &Settings) -> AutoPilotResult {
-        // Fix P1/P2: a running session or operation belongs to someone else; never touch it.
-        if self.coord.session().is_some() || self.coord.busy() {
-            let steps = vec![step("active", StepStatus::Info)];
-            return result(StepStatus::Ok, self.session_mode(), "active", steps);
+    async fn schedule_takes_over(&self, trigger: AutoPilotTrigger) {
+        if trigger == AutoPilotTrigger::AppLaunch
+            && let Some(mut status) = self.schedule.clone()
+        {
+            let _ = status.wait_for(|s| s.connecting || s.run.is_some()).await;
+            return;
         }
+        std::future::pending().await
+    }
+
+    async fn observe_tunnels(&self) -> Option<AutoPilotResult> {
         match self.env.foreign_tunnels().await {
             // Fix P6: an unknown adapter list is not "no foreign tunnel".
             Err(err) => {
                 tracing::warn!("autopilot: adapter enumeration failed: {err}");
                 let steps = vec![step("tunnelsUnknown", StepStatus::Warn)];
-                return result(
+                Some(result(
                     StepStatus::Warn,
                     AutoPilotMode::Off,
                     "tunnelsUnknown",
                     steps,
-                );
+                ))
             }
             Ok(found) if !found.is_empty() => {
                 tracing::info!(
@@ -269,11 +332,34 @@ impl<C: Coordinator, E: AutoPilotEnv> AutoPilot<C, E> {
                     "autopilot: foreign tunnel present, observing"
                 );
                 let steps = vec![step("external", StepStatus::Info)];
-                return result(StepStatus::Ok, AutoPilotMode::External, "external", steps);
+                Some(result(
+                    StepStatus::Ok,
+                    AutoPilotMode::External,
+                    "external",
+                    steps,
+                ))
             }
-            Ok(_) => {}
+            Ok(_) => None,
         }
-        let Some(endpoint) = self.find_endpoint(settings).await else {
+    }
+
+    async fn plan(&self, settings: &Settings, trigger: AutoPilotTrigger) -> Option<Plan> {
+        if trigger == AutoPilotTrigger::AppLaunch && self.schedule_owns_launch().await {
+            return None;
+        }
+        if self.coord.session().is_some() || self.coord.busy() {
+            let steps = vec![step("active", StepStatus::Info)];
+            return Some(Plan::Idle(result(
+                StepStatus::Ok,
+                self.session_mode(),
+                "active",
+                steps,
+            )));
+        }
+        if let Some(result) = self.observe_tunnels().await {
+            return Some(Plan::Idle(result));
+        }
+        let Some(endpoint) = self.find_endpoint(settings, trigger).await else {
             // No local proxy running is an ordinary state (the client is closed), not a failure:
             // an Info result the app only logs (no paranoia, owner 12.11.2026).
             let none = AutoPilotStep {
@@ -281,8 +367,22 @@ impl<C: Coordinator, E: AutoPilotEnv> AutoPilot<C, E> {
                 after: Msg::new("automation.autopilot.step.proxy.noneAfter"),
                 ..step("proxy", StepStatus::Info)
             };
-            return result(StepStatus::Info, AutoPilotMode::Off, "noProxy", vec![none]);
+            return Some(Plan::Idle(result(
+                StepStatus::Info,
+                AutoPilotMode::Off,
+                "noProxy",
+                vec![none],
+            )));
         };
+        // Discovery can take seconds. A foreign tunnel could have started
+        // while we waited; keep the same observe-only rule at admission.
+        Some(match self.observe_tunnels().await {
+            Some(result) => Plan::Idle(result),
+            None => Plan::Connect(endpoint),
+        })
+    }
+
+    async fn connect(&self, endpoint: ProxyEndpoint) -> AutoPilotResult {
         let kind = match endpoint.kind {
             ProxyKind::Socks5 => "socks5",
             ProxyKind::Http => "http",
@@ -348,7 +448,11 @@ impl<C: Coordinator, E: AutoPilotEnv> AutoPilot<C, E> {
 
     /// The first endpoint that answers: the user's proxy override (its own protocol), then the
     /// VPN client detection, then listeners by rank.
-    async fn find_endpoint(&self, settings: &Settings) -> Option<ProxyEndpoint> {
+    async fn find_endpoint(
+        &self,
+        settings: &Settings,
+        trigger: AutoPilotTrigger,
+    ) -> Option<ProxyEndpoint> {
         if let Some(over) = &settings.proxy_override {
             let ep = ProxyEndpoint {
                 addr: over.addr.clone(),
@@ -365,7 +469,7 @@ impl<C: Coordinator, E: AutoPilotEnv> AutoPilot<C, E> {
             return Some(ep);
         }
         let listeners = self.env.listeners();
-        for (addr, listener) in rank_listeners(&listeners) {
+        for (addr, listener) in fallback(&listeners, trigger) {
             if let Some(ep) = probe::verify_listener(&addr, &listener.process, self.timing).await {
                 return Some(ep);
             }
