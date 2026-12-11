@@ -994,9 +994,14 @@ fn mux_policy_decides_udp443() {
 /// `{:?}` of a compiled graph never shows credentials.
 #[test]
 fn compiled_debug_hides_credentials() {
-    let shown = format!("{:?}", compiled(&import(&document()).unwrap()));
+    let mut graph = compiled(&import(&document()).unwrap());
+    graph.entry = json!({"balancerTag":"https://example.test/?key=PRIVATE"});
+    let shown = format!("{graph:?}");
     assert!(
-        !shown.contains(UUID) && !shown.contains(PUBLIC_KEY) && !shown.contains("SYNTHETIC_AUTH"),
+        !shown.contains(UUID)
+            && !shown.contains(PUBLIC_KEY)
+            && !shown.contains("SYNTHETIC_AUTH")
+            && !shown.contains("PRIVATE"),
         "{shown}"
     );
 }

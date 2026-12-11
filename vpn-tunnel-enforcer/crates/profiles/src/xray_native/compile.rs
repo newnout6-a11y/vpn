@@ -33,7 +33,7 @@ impl std::fmt::Debug for CompiledGraph {
             .field("outbounds", &self.outbounds.len())
             .field("rules", &self.rules.len())
             .field("balancers", &self.balancers.len())
-            .field("entry", &self.entry)
+            .field("balancer_entry", &self.entry.get("balancerTag").is_some())
             .finish_non_exhaustive()
     }
 }

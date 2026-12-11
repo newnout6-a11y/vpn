@@ -17,6 +17,8 @@ mod dial;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
+use std::fmt;
 use std::net::IpAddr;
 
 use serde_json::Value;
@@ -58,7 +60,7 @@ impl Default for EmitPolicy {
 }
 
 /// Engine JSON for one profile, ready to be placed into a sing-box config.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum SingBoxFragment {
     /// One entry of `outbounds`.
     Outbound(Value),
@@ -67,6 +69,17 @@ pub enum SingBoxFragment {
     /// Shadowsocks over ShadowTLS: the Shadowsocks outbound tagged with the requested tag
     /// (`detour` points at the second one), then the ShadowTLS dialer.
     Chain(Vec<Value>),
+}
+
+/// Engine input contains plaintext credentials, headers and private keys.
+/// Only structural details belong in diagnostics.
+impl fmt::Debug for SingBoxFragment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SingBoxFragment")
+            .field("outbounds", &self.outbounds().len())
+            .field("endpoints", &self.endpoints().len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl SingBoxFragment {
@@ -95,13 +108,11 @@ impl SingBoxFragment {
 
     /// IP literals the engine dials (excluded from the TUN routes).
     pub fn endpoint_ips(&self) -> Vec<IpAddr> {
-        let mut ips: Vec<IpAddr> = Vec::new();
-        for ip in self.dialed_hosts().filter_map(|h| h.parse().ok()) {
-            if !ips.contains(&ip) {
-                ips.push(ip);
-            }
-        }
-        ips
+        let mut seen = HashSet::new();
+        self.dialed_hosts()
+            .filter_map(|host| host.parse().ok())
+            .filter(|&ip| seen.insert(ip))
+            .collect()
     }
 
     /// Server addresses of the entries that dial themselves (a `detour` outbound does not).

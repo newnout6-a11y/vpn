@@ -1037,6 +1037,60 @@ fn endpoint(p: &Profile, policy: &EmitPolicy) -> Value {
     }
 }
 
+#[test]
+fn emitted_credentials_are_not_in_debug_or_plugin_diagnostics() {
+    let policy = EmitPolicy::default();
+    let known = [
+        (trojan("portal.example"), "SYNTHETIC"),
+        (chained(), "st-pass"),
+        (wireguard(vec![peer("node.example", &[])]), "PRIV"),
+    ];
+    for (profile, credential) in known {
+        let fragment = emit(&profile, &policy);
+        assert!(
+            fragment
+                .outbounds()
+                .iter()
+                .chain(fragment.endpoints())
+                .any(|v| v.to_string().contains(credential))
+        );
+        let debug = format!("{fragment:#?}");
+        assert!(!debug.contains(credential) && !debug.contains(".example"));
+    }
+    let mut broken = ss("aes-128-gcm", "SYNTHETIC");
+    if let Kind::Shadowsocks { plugin, .. } = &mut broken.kind {
+        *plugin = Some(SsPlugin {
+            name: "https://site.example/?key=PRIVATE".into(),
+            opts: String::new(),
+        });
+    }
+    let err = emit_singbox(&broken, "x", &policy).unwrap_err();
+    assert!(!format!("{err:?} {err}").contains("PRIVATE"));
+}
+
+#[test]
+fn endpoint_addresses_are_distinct_in_first_dial_order() {
+    let peers = [
+        "2001:db8::1",
+        "a.example",
+        "192.0.2.1",
+        "2001:db8:0::1",
+        "192.0.2.1",
+    ]
+    .into_iter()
+    .map(|host| peer(host, &["10.1.0.0/16"]))
+    .collect();
+    let f = emit(&wireguard(peers), &EmitPolicy::default());
+    assert!(f.needs_bootstrap_dns());
+    assert_eq!(
+        f.endpoint_ips(),
+        [
+            "2001:db8::1".parse::<IpAddr>().unwrap(),
+            "192.0.2.1".parse().unwrap()
+        ]
+    );
+}
+
 /// tunnel-core §7.12 (AT-04-002 / F-047): WireGuard becomes an endpoint with the K21 defaults.
 #[test]
 fn wireguard_endpoint_shape() {

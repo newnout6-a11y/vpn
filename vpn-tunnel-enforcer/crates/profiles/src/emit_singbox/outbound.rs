@@ -3,7 +3,7 @@ use serde_json::{Map, Value, json};
 
 use super::tls::{self, Family};
 use super::{EmitError, EmitPolicy, extra, udp};
-use crate::common::fields::HY2_OBFS_TYPES;
+use crate::common::fields::{HY2_OBFS_TYPES, diagnostic_label};
 use crate::model::{DialPrefs, Host, Kind, Profile, ShadowTlsLayer, SsPlugin, Transport};
 
 type Obj = Map<String, Value>;
@@ -184,7 +184,7 @@ fn protocol(o: &mut Obj, kind: &Kind) -> Result<(), EmitError> {
             if let Some(obfs) = obfs {
                 let kind = obfs.kind.trim().to_ascii_lowercase();
                 if !HY2_OBFS_TYPES.contains(&kind.as_str()) || obfs.password.is_empty() {
-                    return Err(EmitError::Hy2Obfs(obfs.kind.clone()));
+                    return Err(EmitError::Hy2Obfs(diagnostic_label(&obfs.kind).into()));
                 }
                 o.insert(
                     "obfs".into(),
@@ -262,7 +262,7 @@ fn ss_plugin(o: &mut Obj, plugin: &SsPlugin) -> Result<(), EmitError> {
     let name = match plugin.name.trim() {
         "obfs-local" | "obfs" | "simple-obfs" => "obfs-local",
         "v2ray-plugin" => "v2ray-plugin",
-        other => return Err(EmitError::SsPlugin(other.to_owned())),
+        other => return Err(EmitError::SsPlugin(diagnostic_label(other).to_owned())),
     };
     put(o, "plugin", name);
     put_opt(o, "plugin_opts", Some(plugin.opts.as_str()));
