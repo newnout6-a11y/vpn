@@ -7,7 +7,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use reqwest::header::{HeaderMap, LOCATION};
+use reqwest::header::{CONTENT_RANGE, CONTENT_TYPE, HeaderMap, LOCATION};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use vpnte_core::net::is_public_ip;
@@ -35,7 +35,7 @@ pub(super) enum Answer {
         /// address (a 302 / 307 after it is temporary and does not count).
         moved: Option<Url>,
     },
-    /// HTTP status >= 400, with its headers and (403 only) the start of its body: the panel may
+    /// An error or partial/delta status, with its headers and (403 only) a prefix: the panel may
     /// say there why it refused this device (see `hwid::refusal`).
     Status {
         code: u16,
@@ -115,7 +115,9 @@ pub(super) async fn get(
             .map_err(|e| Abort::Transport(classify(&e, proxied)))?;
         let status = response.status().as_u16();
         if !(300..400).contains(&status) {
-            if status >= 400 {
+            // We issue only full GETs, with no range reassembly or delta negotiation.
+            // Even a perfectly parseable slice is not evidence that other keys are gone.
+            if status >= 400 || matches!(status, 206 | 226) {
                 let headers = header_pairs(response.headers());
                 // Only a 403 may carry the reason in its body; a short prefix is enough.
                 let body = match status {
@@ -127,6 +129,9 @@ pub(super) async fn get(
                     headers,
                     body,
                 });
+            }
+            if is_fragment(response.headers()) {
+                return Ok(Answer::Unusable("partial subscription representation"));
             }
             let headers = header_pairs(response.headers());
             return Ok(match read_body(response, cancel, proxied).await? {
@@ -202,6 +207,9 @@ pub(super) async fn get(
                 moved: None,
             });
         }
+        if is_fragment(response.headers()) {
+            return Ok(Answer::Unusable("partial subscription representation"));
+        }
         return Ok(match read_body(response, cancel, proxied).await? {
             Some(body) if !body.iter().all(u8::is_ascii_whitespace) => Answer::Body {
                 headers: headers_seen,
@@ -224,6 +232,18 @@ pub(super) async fn vet_relocation(base: &Url, target: &Url, local_dns: bool) ->
     let public = is_public_origin(base, local_dns).await;
     let addrs = target_addrs(target, local_dns && public).await;
     policy::refuse_hop(base, target, public, &addrs).is_none()
+}
+
+/// A proxy may have changed a partial response's status without changing its headers.
+fn is_fragment(headers: &HeaderMap) -> bool {
+    headers.contains_key(CONTENT_RANGE)
+        || headers.get_all(CONTENT_TYPE).iter().any(|value| {
+            value.to_str().ok().is_some_and(|mime| {
+                mime.split(';')
+                    .next()
+                    .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("multipart/byteranges"))
+            })
+        })
 }
 
 /// Response headers as (lower-case name, value) pairs; raw UTF-8 values (titles) are kept.

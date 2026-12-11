@@ -454,6 +454,63 @@ async fn panel(mode: Arc<Mutex<u16>>) -> Server {
     .await
 }
 
+/// AT-04-007: a range containing a perfectly valid key cannot start or finish the
+/// missing-key grace period. The server sees real requests, not a prebuilt ParseReport.
+#[tokio::test]
+async fn partial_http_answers_never_replace_a_complete_subscription() {
+    let mode = Arc::new(AtomicUsize::new(0));
+    let current = mode.clone();
+    let server = Server::start(move |_| {
+        let body = format!("{KEY_A}\n{KEY_B}\n");
+        let range = format!("bytes 0-{}/{}", KEY_A.len() - 1, body.len());
+        match current.load(AtomicOrdering::SeqCst) {
+            0 => reply("200 OK", &[], body.as_bytes()),
+            1 => reply(
+                "206 Partial Content",
+                &[("content-range", &range)],
+                KEY_A.as_bytes(),
+            ),
+            2 => reply("206 Partial Content", &[], KEY_A.as_bytes()),
+            3 => reply("200 OK", &[("content-range", &range)], KEY_A.as_bytes()),
+            4 => reply(
+                "200 OK",
+                &[("content-type", "Multipart/ByteRanges; boundary=x")],
+                KEY_A.as_bytes(),
+            ),
+            _ => reply("226 IM Used", &[], KEY_A.as_bytes()),
+        }
+    })
+    .await;
+    let e = env();
+    let id = e.import(&server.url("/feed")).await;
+    let before = e.rows();
+    assert_eq!(before.len(), 2);
+    for status in 1..=5 {
+        mode.store(status, AtomicOrdering::SeqCst);
+        assert!(e.refresh(&id, Owner::Manual).await.is_err());
+        assert_eq!(e.rows(), before, "failed representation {status}");
+    }
+    // Pre-existing evidence is not advanced to an archive, even past the grace period.
+    e.servers
+        .update(|doc| {
+            doc.profiles[1].missing_since = Some(now_ms() - MISSING_GRACE_MS - 1);
+            Ok(())
+        })
+        .unwrap();
+    let pending = e.rows();
+    mode.store(1, AtomicOrdering::SeqCst);
+    assert!(e.refresh(&id, Owner::Manual).await.is_err());
+    assert_eq!(
+        e.group(&id).fetch.last_outcome,
+        Some(FetchOutcome::Http(206))
+    );
+    assert_eq!(e.rows(), pending);
+    mode.store(0, AtomicOrdering::SeqCst);
+    let recovered = e.refresh(&id, Owner::Manual).await.unwrap();
+    assert_eq!((recovered.updated, recovered.archived), (2, 0));
+    assert!(e.rows().iter().all(|r| r.missing_since.is_none()));
+}
+
 /// Servers §3.1, §7 #14 / #15 (S-05, S-20, S-45): a URL creates a subscription group with the
 /// provider's title; the same subscription pasted again (any form) refreshes it; another device
 /// gets its own group; pasted keys go to the manual group.
