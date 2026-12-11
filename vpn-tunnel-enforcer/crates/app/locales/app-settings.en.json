@@ -6,6 +6,7 @@
         "kept": "In Tunnel mode the earlier lists run for now: the helper service did not take the new ones.",
         "nextConnect": "In Tunnel mode these lists apply from the next connection."
       },
+      "rollbackFailed": "Some changes could not be undone. Check protection and proxy settings.",
       "hardNeedsAdmin": "Tunnel mode needs the helper service. Proxy mode works without it.",
       "captureUnavailable": "Deep packet capture is not available in this version of the app.",
       "automationUnavailable": "This feature is not available right now: the automation of the app did not start.",

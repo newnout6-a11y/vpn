@@ -147,3 +147,56 @@ async fn restart_is_reported_only_when_observed() {
         Some("test.restartFailed".to_owned())
     );
 }
+
+#[tokio::test]
+async fn failed_last_store_restores_only_the_changed_proxy_targets_and_protection() {
+    let (shared, fake, _, _dir) = setup("save-final-write", true, FakeAutostart::default());
+    let b = &shared.backend;
+    *fake.protection_store.lock() = Some(b.protection.clone());
+    b.soft.update(|d| d.dev_targets.gradle = true).unwrap();
+    let prior = b.soft.snapshot();
+    let guard = b.protection.snapshot();
+    let settings = b.settings.snapshot();
+    let path = b.settings.path();
+    if path.is_file() {
+        std::fs::rename(path, path.with_extension("before")).unwrap();
+    }
+    // A late rename error, after opening the document writable.
+    std::fs::create_dir(path).unwrap();
+    let err = SettingsService(shared.clone())
+        .save(SettingsPatch {
+            soft_git: Some(true),
+            soft_studio: Some(true),
+            minimize_to_tray: Some(false),
+            leak_protection: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.user_msg().key, "core.store.writeFailed");
+    assert!(b.settings.snapshot() == settings);
+    assert!(b.soft.snapshot() == prior);
+    assert!(b.protection.snapshot() == guard);
+    assert!(fake.applied.lock().is_empty());
+}
+
+#[tokio::test]
+async fn a_restart_error_after_the_switch_also_restores_leak_protection() {
+    let (shared, fake, _, _dir) = setup("save-restart-error", true, FakeAutostart::default());
+    let b = &shared.backend;
+    *fake.protection_store.lock() = Some(b.protection.clone());
+    fake.fail_after_toggle
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = SettingsService(shared.clone())
+        .save(SettingsPatch {
+            leak_protection: Some(false),
+            soft_git: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Network);
+    assert!(b.protection.read(|d| d.settings.leak_protection));
+    assert!(!b.soft.read(|d| d.dev_targets.git));
+    assert!(fake.applied.lock().is_empty());
+}

@@ -45,21 +45,94 @@ pub async fn save(shared: Arc<Shared>, mut patch: ui::SettingsPatch) -> AppResul
     check(&patch, tunnel.tun_available())?;
     let core = core_patch(&patch)?;
 
-    if let Some(on) = patch.leak_protection {
-        let mut toggles = backend.protection.read(|d| d.settings.toggles());
-        toggles.leak_protection = on;
-        tunnel.set_protection_toggles(toggles).await?;
+    let soft =
+        patch.soft_git.is_some() || patch.soft_gradle.is_some() || patch.soft_studio.is_some();
+    let core_changed = core != SettingsPatch::default();
+    if core_changed {
+        backend.settings.require_writable()?;
     }
-    if patch.soft_git.is_some() || patch.soft_gradle.is_some() || patch.soft_studio.is_some() {
-        backend.soft.update(|d| {
-            let t = &mut d.dev_targets;
-            t.git = patch.soft_git.unwrap_or(t.git);
-            t.gradle = patch.soft_gradle.unwrap_or(t.gradle);
-            t.android_studio = patch.soft_studio.unwrap_or(t.android_studio);
-        })?;
+    if soft {
+        backend.soft.require_writable()?;
     }
-    let old = backend.settings.snapshot();
-    backend.settings.update(|s| s.apply(core))?;
+    if patch.leak_protection.is_some() {
+        backend.protection.require_writable()?;
+    }
+
+    let before = backend.protection.read(|d| d.settings.toggles());
+    let mut previous_targets = None;
+    let result = async {
+        if let Some(on) = patch.leak_protection {
+            let mut toggles = before;
+            toggles.leak_protection = on;
+            tunnel.set_protection_toggles(toggles).await?;
+        }
+        if soft {
+            previous_targets = Some(backend.soft.update(|d| {
+                let t = &mut d.dev_targets;
+                let saved = *t;
+                t.git = patch.soft_git.unwrap_or(t.git);
+                t.gradle = patch.soft_gradle.unwrap_or(t.gradle);
+                t.android_studio = patch.soft_studio.unwrap_or(t.android_studio);
+                saved
+            })?);
+        }
+        if core_changed {
+            backend.settings.update(|s| {
+                let old = s.clone();
+                s.apply(core);
+                old
+            })
+        } else {
+            Ok(backend.settings.snapshot())
+        }
+    }
+    .await;
+    let old = match result {
+        Ok(old) => old,
+        Err(err) => {
+            let mut failed = false;
+            if let Some(old) = previous_targets
+                && let Err(e) = backend.soft.update(|d| {
+                    let t = &mut d.dev_targets;
+                    // Restore only fields still matching this operation. Concurrent
+                    // unrelated preferences and target edits belong to their owners.
+                    if Some(t.git) == patch.soft_git {
+                        t.git = old.git;
+                    }
+                    if Some(t.gradle) == patch.soft_gradle {
+                        t.gradle = old.gradle;
+                    }
+                    if Some(t.android_studio) == patch.soft_studio {
+                        t.android_studio = old.android_studio;
+                    }
+                })
+            {
+                tracing::warn!(error = %e, "settings: proxy targets not restored");
+                failed = true;
+            }
+            // A restart can fail after the protection component committed its
+            // toggle. Re-read its own document even when its call returned Err.
+            let mut current = backend.protection.read(|d| d.settings.toggles());
+            if Some(current.leak_protection) == patch.leak_protection
+                && current.leak_protection != before.leak_protection
+            {
+                current.leak_protection = before.leak_protection;
+                if let Err(e) = tunnel.set_protection_toggles(current).await {
+                    tracing::warn!(error = %e, "settings: leak protection not restored");
+                    failed = true;
+                }
+            }
+            shared.dirty.notify_one();
+            return if failed {
+                Err(
+                    AppError::msg(ErrorKind::Internal, Msg::new("app.settings.rollbackFailed"))
+                        .with_source(err),
+                )
+            } else {
+                Err(err)
+            };
+        }
+    };
     let new = backend.settings.snapshot();
     if old.disable_geo_lookup != new.disable_geo_lookup {
         backend.geo.set_enabled(!new.disable_geo_lookup);

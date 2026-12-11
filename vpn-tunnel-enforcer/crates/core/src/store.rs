@@ -199,17 +199,24 @@ impl<T: Document> Store<T> {
         self.state.read().clone()
     }
 
+    /// A cheap preflight for operations spanning several documents. It does not
+    /// reserve the writer; update rechecks under its lock and can still fail on I/O.
+    pub fn require_writable(&self) -> AppResult<()> {
+        match self.mode() {
+            Mode::Writable => Ok(()),
+            Mode::ReadOnly(_) => Err(AppError::conflict(
+                Msg::new("core.store.readOnly").arg("file", T::FILE),
+            )),
+        }
+    }
+
     /// Applies `f` to a copy, writes the copy atomically and only then makes it current. A change that
     /// leaves the document equal makes no write (AT-09-013). On any error the in-memory state stays
     /// the old one. `f` must not call `update` on the same store (writers are serialised). Blocking
     /// file I/O: async callers with large documents use `spawn_blocking`.
     pub fn update<R>(&self, f: impl FnOnce(&mut T) -> R) -> AppResult<R> {
         let _writer = self.writer.lock();
-        if let Mode::ReadOnly(_) = self.mode() {
-            return Err(AppError::conflict(
-                Msg::new("core.store.readOnly").arg("file", T::FILE),
-            ));
-        }
+        self.require_writable()?;
         let mut next = self.snapshot();
         let out = f(&mut next);
         if *self.state.read() == next {

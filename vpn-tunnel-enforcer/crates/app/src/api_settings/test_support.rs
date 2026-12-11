@@ -117,6 +117,10 @@ pub struct FakeTunnel {
     pub evidence: watch::Sender<IpEvidence>,
     pub traffic: watch::Sender<TrafficStats>,
     pub level: Mutex<KillSwitchLevel>,
+    /// Optional synthetic owner that can fail after persisting, like a failed restart.
+    pub protection_store: Mutex<Option<Arc<Store<ProtectionDoc>>>>,
+    pub fail_after_toggle: std::sync::atomic::AtomicBool,
+    pub fail_after_level: std::sync::atomic::AtomicBool,
     /// `(old, new)` of every `apply_settings_change`.
     pub applied: Mutex<Vec<(Settings, Settings)>>,
     /// What the next `apply_settings_change` does with an open session.
@@ -152,6 +156,9 @@ impl FakeTunnel {
             evidence: watch::Sender::new(IpEvidence::default()),
             traffic: watch::Sender::new(TrafficStats::default()),
             level: Mutex::new(KillSwitchLevel::Off),
+            protection_store: Mutex::new(None),
+            fail_after_toggle: Default::default(),
+            fail_after_level: Default::default(),
             applied: Mutex::new(Vec::new()),
             restart: Mutex::new(Restart::Keeps),
             always: std::sync::atomic::AtomicBool::new(false),
@@ -235,13 +242,35 @@ impl TunnelOps for FakeTunnel {
             ));
         }
         *self.level.lock() = level;
+        if self
+            .fail_after_level
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(AppError::new(ErrorKind::Network));
+        }
         Ok(())
     }
     fn always_available(&self) -> bool {
         self.always.load(std::sync::atomic::Ordering::Relaxed)
     }
-    async fn set_protection_toggles(&self, _toggles: Toggles) -> AppResult<()> {
-        Err(needs_admin())
+    async fn set_protection_toggles(&self, toggles: Toggles) -> AppResult<()> {
+        let store = self
+            .protection_store
+            .lock()
+            .clone()
+            .ok_or_else(needs_admin)?;
+        store.update(|d| {
+            d.settings.leak_protection = toggles.leak_protection;
+            d.settings.allow_lan = toggles.allow_lan;
+            d.settings.public_wifi_compat = toggles.public_wifi_compat;
+        })?;
+        if self
+            .fail_after_toggle
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(AppError::new(ErrorKind::Network));
+        }
+        Ok(())
     }
     async fn add_exception(
         &self,
