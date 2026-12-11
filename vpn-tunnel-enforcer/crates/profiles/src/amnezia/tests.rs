@@ -177,6 +177,19 @@ fn bare_payloads_and_damage() {
     crate::test_locales::assert_localized(&DeepLinkError::AmneziaDamaged.msg().key);
 }
 
+#[test]
+fn qcompress_length_does_not_replace_the_checksum() {
+    let share = key(&document(vec![awg_container()]));
+    let mut bytes = URL_SAFE_NO_PAD.decode(&share["vpn://".len()..]).unwrap();
+    assert!(q_uncompress(&bytes).is_some());
+    bytes.pop();
+    assert!(q_uncompress(&bytes).is_none());
+    assert_eq!(
+        decode_key(&format!("vpn://{}", URL_SAFE_NO_PAD.encode(bytes))),
+        None
+    );
+}
+
 /// A `vpn://` line among other keys is a link candidate: one server comes in, its other
 /// containers become notes; a key with several servers asks to be pasted alone.
 #[test]

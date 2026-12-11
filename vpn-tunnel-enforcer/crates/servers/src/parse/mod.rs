@@ -38,7 +38,17 @@ pub fn parse_text(input: &str) -> Result<ParseReport, TooLarge> {
 /// the same report as [`parse_text`]. gzip / zlib / UTF-16 / brotli bodies are decoded first;
 /// response headers are merged afterwards with `text::header_meta(headers, report.meta)`.
 pub fn parse_body(raw: &[u8]) -> Result<ParseReport, TooLarge> {
-    parse_body_full(raw).map(|parsed| parsed.report)
+    Ok(match parse_body_full(raw)? {
+        Some(parsed) => parsed.report,
+        None => ParseReport {
+            skipped: vec![invalid(
+                "…".to_owned(),
+                "body",
+                "incomplete or damaged encoding".to_owned(),
+            )],
+            ..ParseReport::default()
+        },
+    })
 }
 
 /// A subscription body as the fetcher reads it: the report, the provider controls and relocation
@@ -50,14 +60,16 @@ pub(crate) struct Parsed {
 }
 
 /// [`parse_body`] with the provider keys and the decoded text kept.
-pub(crate) fn parse_body_full(raw: &[u8]) -> Result<Parsed, TooLarge> {
-    let body = text::decode_body(raw, text::MAX_BODY_BYTES)?;
+pub(crate) fn parse_body_full(raw: &[u8]) -> Result<Option<Parsed>, TooLarge> {
+    let Some(body) = text::decode_subscription_body(raw, text::MAX_BODY_BYTES)? else {
+        return Ok(None);
+    };
     let (report, keys) = parse_prepared(text::prepare(&body, text::MAX_BODY_BYTES)?);
-    Ok(Parsed {
+    Ok(Some(Parsed {
         report,
         keys,
         text: body,
-    })
+    }))
 }
 
 /// The validation error for a [`TooLarge`] input; `limit` is the byte limit that was exceeded.

@@ -542,6 +542,52 @@ async fn clipped_json_preserves_an_overdue_feed_row_until_a_complete_answer() {
 }
 
 #[tokio::test]
+async fn damaged_text_does_not_retire_an_overdue_feed_row() {
+    let e = env();
+    let body = Arc::new(Mutex::new(format!("{KEY_A}\n{KEY_B}").into_bytes()));
+    let answer = body.clone();
+    let panel = Server::start(move |_| reply("200 OK", &[], &answer.lock())).await;
+    let group = e.import(&panel.url("/feed")).await;
+    let overdue = now_ms() - MISSING_GRACE_MS - 1;
+    let unseen = e.rows()[1].id.clone();
+    e.servers
+        .update(|doc| {
+            doc.row_mut(&unseen).unwrap().missing_since = Some(overdue);
+            Ok(())
+        })
+        .unwrap();
+    let line = format!("{KEY_A}\n");
+    let mut utf16 = vec![0xff, 0xfe];
+    utf16.extend(line.encode_utf16().flat_map(u16::to_le_bytes));
+    let before = e.rows();
+    for bytes in [
+        [utf16.as_slice(), b"v"].concat(),
+        [utf16.as_slice(), &0xd812u16.to_le_bytes()].concat(),
+        [line.as_bytes(), &[0xe2, 0x82]].concat(),
+    ] {
+        let report = crate::parse::parse_body(&bytes).unwrap();
+        assert!(report.profiles.is_empty());
+        assert!(matches!(
+            report.skipped[0].reason,
+            vpnte_profiles::model::SkipReason::Invalid { .. }
+        ));
+        *body.lock() = bytes;
+        // Even a "partial" successful update could silently overwrite a password or change
+        // provider controls. Retry as an unreadable answer and leave the full list alone.
+        assert!(e.refresh(&group, Owner::Manual).await.is_err());
+        assert_eq!(e.rows(), before);
+        assert_eq!(
+            e.group(&group).fetch.last_outcome,
+            Some(FetchOutcome::Unparseable(crate::model::BodyKind::Other))
+        );
+    }
+    *body.lock() = utf16;
+    let complete = e.refresh(&group, Owner::Manual).await.unwrap();
+    assert!(!complete.partial);
+    assert_eq!(complete.archived, 1);
+}
+
+#[tokio::test]
 async fn mixed_json_refresh_keeps_the_link_beside_a_direct_outbound() {
     let e = env();
     let direct = serde_json::json!({

@@ -11,7 +11,7 @@ mod routing_profile;
 mod spans;
 mod uris;
 
-pub use body::{decode_body, prepare};
+pub use body::{decode_body, decode_subscription_body, prepare};
 pub use controls::{AutoconnectPick, Controls, ProviderKeys, Relocation, body_keys, header_keys};
 pub use layers::{decode_base64_layer, layers};
 pub use meta::{apply_meta, body_meta, body_meta_over, header_meta};

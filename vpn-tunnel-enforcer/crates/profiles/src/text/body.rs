@@ -15,33 +15,61 @@ pub fn prepare(input: &str, max_bytes: usize) -> Result<&str, TooLarge> {
 
 /// Subscription body bytes as text: gzip / zlib by their magic bytes, UTF-16 by BOM or NUL
 /// density, UTF-8 otherwise, brotli only when the bytes are not text. Input and decompressed
-/// output are both capped at `cap` bytes. A broken compressed stream is kept as raw bytes: a
-/// truncated list must never pass for the whole list.
+/// output are both capped at `cap` bytes. This compatibility decoder is lossy; before applying
+/// a subscription to stored keys use [`decode_subscription_body`].
 pub fn decode_body(raw: &[u8], cap: usize) -> Result<String, TooLarge> {
+    decode(raw, cap).map(|(text, _)| text)
+}
+
+/// Only a complete, lossless body can replace a subscription. A replacement character could
+/// silently alter a password; dropping the final half of a UTF-16 unit could retire old keys.
+/// None means damaged text or a broken stream, not an empty list.
+pub fn decode_subscription_body(raw: &[u8], cap: usize) -> Result<Option<String>, TooLarge> {
+    decode(raw, cap).map(|(text, intact)| intact.then_some(text))
+}
+
+/// Text and whether all of the bytes were accounted for without repairs.
+fn decode(raw: &[u8], cap: usize) -> Result<(String, bool), TooLarge> {
     if raw.len() > cap {
         return Err(TooLarge);
     }
+    let mut tail = raw;
     let inflated = if raw.starts_with(&GZIP_MAGIC) {
-        gunzip(raw, cap)?
+        gunzip(&mut tail, cap)?
     } else if is_zlib_header(raw) {
-        inflate(flate2::read::ZlibDecoder::new(raw), cap)?
+        inflate(flate2::bufread::ZlibDecoder::new(&mut tail), cap)?
     } else {
         None
     };
+    let intact = if inflated.is_some() {
+        // Historical panels pad gzip files with NULs or a newline. A second unfinished
+        // member (or any other non-padding tail) is different.
+        tail.iter().all(|b| *b == 0 || b.is_ascii_whitespace())
+    } else {
+        // Plain text starting with "x^" or "x " can look like a zlib header.
+        !raw.starts_with(&GZIP_MAGIC)
+            && (!is_zlib_header(raw)
+                || raw
+                    .iter()
+                    .all(|b| !b.is_ascii_control() || b.is_ascii_whitespace()))
+    };
     let bytes = inflated.as_deref().unwrap_or(raw);
-    if let Some(text) = to_text(bytes) {
-        return Ok(text);
+    if let Some((text, exact)) = to_text(bytes) {
+        return Ok((text, exact && intact));
     }
     // Some panels serve brotli files without a Content-Encoding header; only bytes that are not
     // text at all are worth the attempt.
-    if let Some(text) = inflate(brotli::Decompressor::new(bytes, 4096), cap)?
+    if let Some((text, exact)) = inflate(brotli::Decompressor::new(bytes, 4096), cap)?
         .as_deref()
         .and_then(to_text)
-        .filter(|t| !t.trim().is_empty())
+        .filter(|(t, _)| !t.trim().is_empty())
     {
-        return Ok(text);
+        return Ok((text, exact && intact));
     }
-    Ok(String::from_utf8_lossy(bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes)).into_owned())
+    Ok((
+        String::from_utf8_lossy(bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes)).into_owned(),
+        false,
+    ))
 }
 
 const UTF8_BOM: &[u8] = &[0xef, 0xbb, 0xbf];
@@ -50,15 +78,14 @@ const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 /// Every gzip member, one after another, as Node's `gunzipSync` read them: bytes after a whole
 /// member that start no other member (a stray newline, NUL padding) are ignored. Each member is
 /// checked against its CRC, so a cut one still fails the whole body.
-fn gunzip(mut raw: &[u8], cap: usize) -> Result<Option<Vec<u8>>, TooLarge> {
+fn gunzip(raw: &mut &[u8], cap: usize) -> Result<Option<Vec<u8>>, TooLarge> {
     let mut out = Vec::new();
     while raw.starts_with(&GZIP_MAGIC) {
-        let mut member = flate2::bufread::GzDecoder::new(raw);
-        let Some(part) = inflate(&mut member, cap - out.len())? else {
+        let member = flate2::bufread::GzDecoder::new(&mut *raw);
+        let Some(part) = inflate(member, cap - out.len())? else {
             return Ok(None);
         };
         out.extend(part);
-        raw = member.into_inner();
     }
     Ok(Some(out))
 }
@@ -75,7 +102,11 @@ fn is_zlib_header(raw: &[u8]) -> bool {
 /// Everything a decompressor yields, or `None` when the stream is not valid.
 fn inflate(mut reader: impl Read, cap: usize) -> Result<Option<Vec<u8>>, TooLarge> {
     let mut out = Vec::new();
-    match reader.by_ref().take(cap as u64 + 1).read_to_end(&mut out) {
+    match reader
+        .by_ref()
+        .take((cap as u64).saturating_add(1))
+        .read_to_end(&mut out)
+    {
         Ok(_) if out.len() > cap => Err(TooLarge),
         Ok(_) => Ok(Some(out)),
         Err(_) => Ok(None),
@@ -83,9 +114,9 @@ fn inflate(mut reader: impl Read, cap: usize) -> Result<Option<Vec<u8>>, TooLarg
 }
 
 /// Bytes as text without a byte-order mark when they are UTF-8 or UTF-16; `None` otherwise.
-fn to_text(bytes: &[u8]) -> Option<String> {
+fn to_text(bytes: &[u8]) -> Option<(String, bool)> {
     if let Some(rest) = bytes.strip_prefix(UTF8_BOM) {
-        return std::str::from_utf8(rest).ok().map(str::to_owned);
+        return std::str::from_utf8(rest).ok().map(|s| (s.to_owned(), true));
     }
     if let Some(rest) = bytes.strip_prefix(&[0xff, 0xfe]) {
         return Some(utf16(rest, u16::from_le_bytes));
@@ -106,13 +137,23 @@ fn to_text(bytes: &[u8]) -> Option<String> {
         };
         return Some(utf16(bytes, unit));
     }
-    std::str::from_utf8(bytes).ok().map(str::to_owned)
+    std::str::from_utf8(bytes)
+        .ok()
+        .map(|s| (s.to_owned(), true))
 }
 
-fn utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> String {
-    char::decode_utf16(bytes.as_chunks::<2>().0.iter().map(|pair| unit(*pair)))
-        .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
-        .collect()
+fn utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> (String, bool) {
+    let (pairs, tail) = bytes.as_chunks::<2>();
+    let mut exact = tail.is_empty();
+    let text = char::decode_utf16(pairs.iter().map(|pair| unit(*pair)))
+        .map(|r| {
+            r.unwrap_or_else(|_| {
+                exact = false;
+                char::REPLACEMENT_CHARACTER
+            })
+        })
+        .collect();
+    (text, exact)
 }
 
 #[cfg(test)]
@@ -167,6 +208,61 @@ mod tests {
         assert_eq!(decode_body(&brotli(LIST.as_bytes()), MAX).unwrap(), LIST);
         // Compressed UTF-16 is decoded after inflating.
         assert_eq!(decode_body(&gzip(&utf16le(LIST, true)), MAX).unwrap(), LIST);
+    }
+
+    #[test]
+    fn zlib_requires_the_whole_checksum_even_after_all_text_was_produced() {
+        let bytes = zlib(LIST.as_bytes());
+        for n in 1..=4 {
+            let cut = &bytes[..bytes.len() - n];
+            assert_ne!(decode_body(cut, MAX).unwrap(), LIST);
+            assert_eq!(decode_subscription_body(cut, MAX), Ok(None));
+        }
+    }
+
+    #[test]
+    fn subscription_bodies_must_be_lossless_not_just_decodable() {
+        for bytes in [gzip(LIST.as_bytes()), zlib(LIST.as_bytes())] {
+            let mut padded = bytes;
+            padded.extend_from_slice(b"\n\0\0");
+            assert_eq!(
+                decode_subscription_body(&padded, MAX).unwrap().as_deref(),
+                Some(LIST)
+            );
+            padded.push(0x1f);
+            assert_eq!(decode_subscription_body(&padded, MAX), Ok(None));
+        }
+        for raw in [
+            utf16le("a�b", false),
+            utf16le("a�b", true),
+            b"a\xef\xbf\xbdb".to_vec(),
+        ] {
+            assert_eq!(
+                decode_subscription_body(&raw, MAX).unwrap().as_deref(),
+                Some("a�b")
+            );
+        }
+        for raw in [
+            b"\xfe\xff\0a\0".as_slice(),
+            b"\xff\xfe\x00\xdc",
+            b"a\xe2\x82",
+        ] {
+            assert_eq!(decode_subscription_body(raw, MAX), Ok(None));
+        }
+        for line in ["x^ test", "x test", "x? test"] {
+            assert_eq!(
+                decode_subscription_body(line.as_bytes(), MAX)
+                    .unwrap()
+                    .as_deref(),
+                Some(line)
+            );
+        }
+        assert_eq!(
+            decode_subscription_body(&brotli(LIST.as_bytes()), MAX)
+                .unwrap()
+                .as_deref(),
+            Some(LIST)
+        );
     }
 
     /// Concatenated gzip members all count; bytes after a whole member that start no other one

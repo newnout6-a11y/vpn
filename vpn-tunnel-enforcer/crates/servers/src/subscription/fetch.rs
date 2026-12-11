@@ -239,7 +239,9 @@ async fn evaluate(headers: Vec<(String, String)>, body: Vec<u8>) -> Result<Evalu
 /// answer: an answer made of them only is the provider's refusal, never a list (p-live-fix).
 fn evaluate_now(headers: &[(String, String)], body: &[u8]) -> Result<Evaluated, NoServers> {
     let parsed = parse::parse_body_full(body)
-        .map_err(|_| (FetchOutcome::Unparseable(BodyKind::Other), None))?;
+        .ok()
+        .flatten()
+        .ok_or((FetchOutcome::Unparseable(BodyKind::Other), None))?;
     let mut report = parsed.report;
     let (placeholders, servers): (Vec<_>, Vec<_>) = std::mem::take(&mut report.profiles)
         .into_iter()
