@@ -739,6 +739,20 @@ fn share_of_a_native_graph_is_its_xray_document() {
     assert_eq!(export_share(&p), Some(Shared::Json(document)));
 }
 
+/// Export should not silently drop a provider's certificate requirement.
+#[test]
+fn http_proxy_shares_do_not_discard_certificate_checks() {
+    let p = crate::uri::parse_uri(&format!(
+        "https://user:pass@proxy.example:443?pinSHA256={}#Pinned",
+        "cd".repeat(32)
+    ))
+    .unwrap();
+    assert!(export_uri(&p).is_some());
+    // Whole-certificate pins have no sing-box field. A standard JSON share
+    // cannot truthfully represent this key.
+    assert!(export_share(&p).is_none());
+}
+
 /// Proxy-list lines (profiles §7.1 "proxy lines", servers §7 export vectors).
 #[test]
 fn proxy_lines() {

@@ -89,12 +89,18 @@ pub fn export_uri(p: &Profile) -> Option<String> {
     schemes::link(p)
 }
 
-/// The key as a link when the link is lossless, otherwise as a `.conf` or JSON document: the provider Xray
+/// The key as a link when the app can import it unambiguously, otherwise as a
+/// `.conf` or JSON document: the provider Xray
 /// document for a native graph, else `{"remarks", "outbounds"|"endpoints"}` from
 /// [`emit_singbox`](crate::emit_singbox::emit_singbox) with the default policy. `None`: neither
 /// a link nor the engine JSON can carry the key (e.g. an Xray-only transport with dial options).
 pub fn export_share(p: &Profile) -> Option<Shared> {
-    if let Some(uri) = export_uri(p) {
+    // Pasting a bare HTTP(S) URL fetches a subscription, including its credentials.
+    // Generic key import deliberately ignores web addresses inside mixed lists.
+    // Never hand out an ambiguous URL here; explicit proxy-list tools still use
+    // export_proxy_line or export_uri for a single proxy.
+    let proxy = matches!(p.kind, Kind::Http { .. });
+    if !proxy && let Some(uri) = export_uri(p) {
         return Some(Shared::Uri(uri));
     }
     if matches!(p.kind, Kind::Amneziawg { .. }) {
@@ -111,9 +117,35 @@ pub fn export_share(p: &Profile) -> Option<Shared> {
     }
     let doc = match &p.native_xray {
         Some(graph) => crate::xray_native::export_document(graph, &p.name).ok()?,
+        None if proxy => http_proxy_document(p)?,
         None => singbox_document(p)?,
     };
     Some(Shared::Json(doc))
+}
+
+fn http_proxy_document(p: &Profile) -> Option<Value> {
+    let mut doc = singbox_document(p)?;
+    // Runtime synthesis must not pin an app default to a shared key. An
+    // explicitly requested fingerprint is left untouched.
+    if p.tls.as_ref().is_some_and(|tls| tls.fingerprint.is_none())
+        && let Some(tls) = doc
+            .pointer_mut("/outbounds/0/tls")
+            .and_then(Value::as_object_mut)
+    {
+        tls.remove("utls");
+    }
+    // Don't report success if an engine document could not carry the proxy's
+    // credentials or its exact certificate / TLS requirements.
+    let parsed = crate::json::parse_json(&doc);
+    let [back] = parsed.profiles.as_slice() else {
+        return None;
+    };
+    (parsed.skipped.is_empty()
+        && back.kind == p.kind
+        && back.tls == p.tls
+        && back.server == p.server
+        && back.port == p.port)
+        .then_some(doc)
 }
 
 /// The WireGuard part and AmneziaWG parameters of a profile the `.conf` and mihomo exporters

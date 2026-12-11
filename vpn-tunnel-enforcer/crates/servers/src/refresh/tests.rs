@@ -496,6 +496,47 @@ async fn manual_paste_imports_known_socks_aliases_not_generic_web_addresses() {
 }
 
 #[tokio::test]
+async fn http_proxy_shares_reimport_as_manual_servers_not_feed_requests() {
+    use vpnte_profiles::export::{Shared, export_proxy_line, export_share, export_uri};
+
+    let panel = Server::start(move |_| reply("500 Unexpected", &[], b"not a feed")).await;
+    for (scheme, params) in [("http", ""), ("https", "?sni=proxy.example&alpn=h2")] {
+        let line = format!("{scheme}://user:p%40ss%3Aword@{}{params}#Own", panel.addr);
+        let original = vpnte_profiles::uri::parse_uri(&line).unwrap();
+        assert_eq!(export_uri(&original).as_deref(), Some(line.as_str()));
+        assert!(export_proxy_line(&original).unwrap().starts_with(scheme));
+        let shared = export_share(&original).unwrap();
+        let single = shared.text();
+        assert!(crate::subscription::canonical_source(&single).is_none());
+        let Shared::Json(doc) = shared else {
+            panic!("proxy share is not a document")
+        };
+        let bulk = serde_json::json!([KEY_A, doc]).to_string();
+        for (text, count) in [(single, 1), (bulk, 2)] {
+            let e = env();
+            let AddOutcome::Added {
+                report, skipped, ..
+            } = e.paste(&text, ClientDevice::Pc).await.unwrap()
+            else {
+                panic!("proxy share is not a refresh")
+            };
+            assert!(e.group(&report.group).is_manual());
+            assert_eq!((report.added.len(), skipped.len()), (count, 0));
+            let row = e
+                .rows()
+                .into_iter()
+                .find(|row| row.identity() == Some(original.identity()))
+                .unwrap();
+            let imported = row.profile().unwrap();
+            assert_eq!(imported.kind, original.kind);
+            assert_eq!(imported.name, original.name);
+            assert_eq!(imported.tls, original.tls);
+        }
+    }
+    assert!(panel.seen().is_empty());
+}
+
+#[tokio::test]
 async fn clipped_json_preserves_an_overdue_feed_row_until_a_complete_answer() {
     let e = env();
     let other = serde_json::json!({
