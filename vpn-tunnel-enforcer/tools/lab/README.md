@@ -52,9 +52,11 @@ exact four adapter constants, the engine selection enum, the loopback helper,
 the portable speed-test code through `measure` (not Windows store/history)
 and local HTTP/1 and HTTP/2 tests, including shaped loopback transfers.
 The tunnel projection includes API, outcome, state machine, switch
-coordinator, crash policy, pause policy, capture plan, ProxyCapture,
+coordinator, bounded switch proof, crash policy, pause policy, capture plan, ProxyCapture,
 wait_passing, and the original egress proof with its loopback echo tests.
-It extracts just the original bound probe and config functions from tun.rs
+It also tests portable history row parsing, period totals and JSON/CSV export,
+not Win32 store persistence or visual rendering. It extracts just the original
+bound probe and config functions from tun.rs
 with public test shims, not Win32 adapter or WFP management. The desktop
 workspace is unchanged.
 

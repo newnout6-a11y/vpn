@@ -83,6 +83,8 @@ def tests(workspace, target, out):
                    "a_large_echo_is_an_answer_but_not_an_exit_address",
                    "switch_proof_compares_the_canonical_address", "traffic_only_proof_bounds_a_stalled_counter_read",
                    "a_stuck_service_is_passed_at_the_hedge", "silence_for_the_whole_budget_is_no_reply",
+                   "stats_only_include_the_requested_window", "stats_skip_failed_starts",
+                   "json_renders_the_engine_reason_and_round_trips_as_text",
                    "guard_of_a_new_session", "terminal_outcomes", "slow_retries_back_off_to_five_minutes"),
         "probes": ("oversized_latency_replies_", "bounded_latency_replies_", "oversized_upload_replies_",
                    "streams_share_a_connection_and_every_connection_takes_a_slot", "cancel_aborts_the_streams",

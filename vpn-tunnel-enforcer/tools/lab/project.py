@@ -23,6 +23,27 @@ def between(path, start, end):
     return text[text.index(start):text.index(end)]
 
 
+def project_history(tunnel):
+    """Pure row/export and statistics tests, not the Windows store or UI runtime."""
+    history = tunnel / "history/mod.rs"
+    omit = ("use std::collections::", "use std::path::Path;", "use std::sync::Arc;",
+            "use tokio::sync::watch;", "use vpnte_core::store::")
+    src = between(history, "//! Connection history:", "/// The `history/connections.json` document.")
+    # Leave the Windows wiring visible to the original source/catalogue scan.
+    history.with_name("projected.rs").write_text(
+        "\n".join(line for line in src.splitlines() if not line.startswith(omit))
+        + "\nmod export;\npub use export::*;\nmod tests;\n")
+    tests = history.with_name("tests.rs")
+    src = between(tests, "use serde_json::json;", "/// The history document of a data root.")
+    omit = ("use crate::test_support::TempDir;", "use crate::outcome::tests::text;")
+    tests.write_text("\n".join(line for line in src.splitlines() if not line.startswith(omit)))
+
+    with (tunnel / "lib.rs").open("a") as mod:
+        mod.write('#[cfg(test)] #[path = "history/projected.rs"] pub mod history;\n')
+    with (tunnel.parent / "Cargo.toml").open("a") as manifest:
+        manifest.write("uuid.workspace = true\n")
+
+
 def project(root, dest):
     """Create an independent workspace; an existing destination is never reused."""
     dest.mkdir(parents=True, exist_ok=False)
@@ -101,6 +122,7 @@ def project(root, dest):
     t = tunnel / "lib.rs"
     t.write_text("#[cfg(test)]\nmod test_locales;\n" + between(t, "pub const LOCALES:", "pub mod api;")
                  + "pub mod api;\npub mod fsm;\npub mod outcome;\npub mod runtime;\npub mod switch;\n")
+    project_history(tunnel)
     # Keep the actual portable capture path, not Win32 adapter management.
     # Expose only the dedicated local packet probe and config adapter from tun.rs.
     # Exact crash policy and pause table. Only two timeout constants from
