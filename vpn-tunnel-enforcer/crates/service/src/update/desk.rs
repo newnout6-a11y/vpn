@@ -66,10 +66,10 @@ impl Checked {
     /// fixr3-b2).
     fn stands_in(&self, version: Version) -> Option<bool> {
         match &self.read {
+            Read::Skipped => None,
             _ if self.version == version => Some(self.ok),
             Read::Feed(feed) => (!offers(feed, version)).then_some(true),
             Read::Failed => Some(false),
-            Read::Skipped => None,
         }
     }
 }
@@ -77,7 +77,7 @@ impl Checked {
 /// What a check's feed read gave.
 #[derive(Clone)]
 enum Read {
-    /// None was tried: the kill switch blocked (the next ask tries again: the block may be gone).
+    /// Blocked before or during a request: re-evaluate policy on the next explicit ask.
     Skipped,
     /// It was tried and no feed was taken (unreachable, refused, outdated, cut).
     Failed,
@@ -384,9 +384,19 @@ impl Updates {
         let cut = self.requests();
         let _done = cut.clone().drop_guard();
         let Some(fetched) = self.feed(cached, &cut).await else {
-            return (false, Read::Failed);
+            return (
+                false,
+                if cut.is_cancelled() {
+                    Read::Skipped
+                } else {
+                    Read::Failed
+                },
+            );
         };
         let ok = self.take_release(&fetched, version, &cut).await;
+        if !ok && cut.is_cancelled() {
+            return (false, Read::Skipped);
+        }
         (ok, Read::Feed(fetched))
     }
 

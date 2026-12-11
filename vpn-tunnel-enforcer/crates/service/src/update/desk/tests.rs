@@ -866,3 +866,51 @@ async fn a_flood_of_asks_while_the_feed_cannot_be_read_reads_it_once() {
     assert!(!s.updates.queue.lock().running, "no check left behind");
     assert_eq!(s.memory.reads.load(Ordering::SeqCst), 1);
 }
+
+/// A policy-enforced skip is not a successful feed read. An explicit retry
+/// after ordinary connectivity returns must check even the same release.
+#[tokio::test]
+async fn same_release_is_rechecked_after_a_temporary_block() {
+    for always in [false, true] {
+        let s = setup(true);
+        s.publish_next(9, b"next exe");
+        s.always.store(always, Ordering::SeqCst);
+        s.holds.send_replace(!always);
+        for _ in 0..2 {
+            s.ask(take(NEXT), false).await;
+            assert_eq!(s.settled().await.phase, UpdatePhase::Idle);
+        }
+        assert_eq!(s.memory.reads.load(Ordering::SeqCst), 0);
+        s.holds.send_replace(false);
+        s.tunnel(true);
+        s.ask(take(NEXT), false).await;
+        assert_eq!(s.settled().await.phase, UpdatePhase::Waiting);
+        assert_eq!(s.memory.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(s.exe(), b"running exe");
+    }
+}
+
+/// A cancelled download is different from a genuine failed mirror check.
+/// Reusing the last failure for a minute must not hide an ordinary retry.
+#[tokio::test]
+async fn same_release_is_rechecked_after_a_policy_interrupted_download() {
+    let s = setup(true);
+    s.publish_next(9, b"next exe");
+    s.tunnel(true);
+    *s.memory.pause.lock() = Some("vpnte-service-");
+    s.ask(take(NEXT), false).await;
+    tokio::time::timeout(Duration::from_secs(5), s.memory.reached.notified())
+        .await
+        .expect("downloading");
+    s.holds.send_replace(true);
+    s.tunnel(false);
+    assert_eq!(s.settled().await.phase, UpdatePhase::Failed);
+    assert!(!s.files.staged(NEXT).exists());
+    *s.memory.pause.lock() = None;
+    s.tunnel(true);
+    s.holds.send_replace(false);
+    s.ask(take(NEXT), false).await;
+    assert_eq!(s.settled().await.phase, UpdatePhase::Waiting);
+    assert_eq!(s.memory.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(s.exe(), b"running exe");
+}
