@@ -233,10 +233,7 @@ async fn unconfirmed_and_silent_controllers() {
     );
 
     let redirect = fake_controller(|_| {
-        Some(
-            "HTTP/1.1 302 Found\r\nLocation: http://example.com/\r\nContent-Length: 0\r\n\r\n"
-                .into(),
-        )
+        Some("HTTP/1.1 302 Found\r\nLocation: /no-redirect\r\nContent-Length: 0\r\n\r\n".into())
     })
     .await;
     assert!(matches!(
@@ -364,4 +361,73 @@ async fn a_dns_query_goes_through_the_engines_router() {
     api.dns_query("www.msftconnecttest.com", "A").await.unwrap();
     assert!(asked.load(std::sync::atomic::Ordering::SeqCst) >= 1);
     sb.terminate(STOP_TIMEOUT).await.unwrap();
+}
+
+/// A contradictory controller reply cannot confirm a slot absent from its own list.
+#[test]
+fn readback_rejects_unlisted_current_slot() {
+    let bad =
+        r#"{"type":"Selector","now":"unknown","all":["vpnte-upstream-a","vpnte-upstream-b"]}"#;
+    assert!(!confirms(&selection(bad).unwrap(), "unknown", &SLOTS));
+}
+
+/// A positional array (even an empty one) deserializes into a defaulted serde struct;
+/// it is not a connection object and must not add phantom rows to the dashboard.
+#[test]
+fn snapshot_skips_positional_rows() {
+    let snap =
+        parse_connections(br#"{"connections":[[],["ghost"],{"id":"ok"},null,123]}"#).unwrap();
+    assert_eq!(snap.connections.len(), 1);
+    assert_eq!(snap.connections[0].id, "ok");
+}
+
+fn json_reply(text: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{text}",
+        text.len()
+    )
+}
+
+#[tokio::test]
+async fn empty_version_is_not_readiness() {
+    let port = fake_controller(|_| Some(json_reply(r#"{"version":" "}"#))).await;
+    assert!(matches!(api(port).version().await, Err(ClashError::Schema)));
+}
+
+/// Validate the first traffic tick, not an arbitrary JSON value. A subsequent
+/// buffered line does not count towards this first-line limit.
+#[tokio::test]
+async fn traffic_reads_only_one_nonempty_counter_object() {
+    let missing = fake_controller(|_| Some(json_reply("{}\n"))).await;
+    assert!(matches!(
+        api(missing).traffic().await,
+        Err(ClashError::Schema)
+    ));
+    let array = fake_controller(|_| Some(json_reply("[1,2]\n"))).await;
+    assert!(matches!(
+        api(array).traffic().await,
+        Err(ClashError::Schema)
+    ));
+    let oversized = fake_controller(|_| {
+        Some(json_reply(&format!(
+            "{}{{\"up\":5}}\n",
+            " ".repeat(MAX_CONTROL_ANSWER)
+        )))
+    })
+    .await;
+    assert!(matches!(
+        api(oversized).traffic().await,
+        Err(ClashError::Schema)
+    ));
+    let valid = fake_controller(|_| {
+        Some(json_reply(&format!(
+            "{{\"up\":5}}\r\n{}\n",
+            " ".repeat(MAX_CONTROL_ANSWER)
+        )))
+    })
+    .await;
+    assert_eq!(
+        api(valid).traffic().await.unwrap(),
+        Traffic { up: 5, down: 0 }
+    );
 }

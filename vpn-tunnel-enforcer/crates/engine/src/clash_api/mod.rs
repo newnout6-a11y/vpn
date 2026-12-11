@@ -219,6 +219,7 @@ pub fn parse_connections(body: &[u8]) -> Result<Connections, ClashError> {
         upload_total: root.get("uploadTotal").map_or(0, number),
         connections: items
             .into_iter()
+            .filter(Value::is_object)
             .filter_map(|item| serde_json::from_value(item).ok())
             .collect(),
     })
@@ -258,6 +259,7 @@ pub fn confirms(selection: &Selection, member: &str, members: &[&str]) -> bool {
     }
     selection.kind == "Selector"
         && selection.now == member
+        && seen.contains(&member)
         && seen.len() == members.len()
         && members.iter().all(|m| seen.contains(m))
         && seen.iter().all(|s| members.contains(s))
@@ -303,6 +305,7 @@ impl ClashApi {
             value
                 .get("version")
                 .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned)
                 .ok_or(ClashError::Schema)
         })
@@ -363,16 +366,26 @@ impl ClashApi {
                 return Err(ClashError::Status(resp.status().as_u16()));
             }
             let mut line = Vec::new();
-            while !line.contains(&b'\n') {
+            loop {
                 let chunk = resp.chunk().await.map_err(ClashError::Transport)?;
                 let chunk = chunk.ok_or(ClashError::Schema)?;
-                line.extend_from_slice(&chunk);
-                if line.len() > MAX_CONTROL_ANSWER {
+                let end = chunk.iter().position(|b| *b == b'\n');
+                let part = &chunk[..end.unwrap_or(chunk.len())];
+                if part.len() > MAX_CONTROL_ANSWER - line.len() {
                     return Err(ClashError::Schema);
                 }
+                line.extend_from_slice(part);
+                if end.is_some() {
+                    break;
+                }
             }
-            let end = line.iter().position(|b| *b == b'\n').unwrap_or(line.len());
-            serde_json::from_slice(&line[..end]).map_err(|_| ClashError::Schema)
+            // serde accepts positional arrays and supplies zero for absent counters.
+            // Neither a row nor an empty object proves the engine reported a tick.
+            let value: Value = serde_json::from_slice(&line).map_err(|_| ClashError::Schema)?;
+            if value.get("up").is_none() && value.get("down").is_none() {
+                return Err(ClashError::Schema);
+            }
+            serde_json::from_value(value).map_err(|_| ClashError::Schema)
         })
         .await
     }
