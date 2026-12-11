@@ -346,7 +346,8 @@ fn composed_preferences_wait_for_their_missing_reads_and_keep_existing_files() {
         let fx = Fixture::new(&format!("composed-retry-{keep_settings}"));
         fx.store(
             "settings",
-            &json!({"settings": {"routingMode": "soft", "autoStart": true}}),
+            // D-16: Standard uses the old explicit boolean; the granular name alone is Off.
+            &json!({"settings": {"routingMode": "soft", "autoStart": true, "firewallKillSwitch": true}}),
         );
         fx.store(
             "granular-kill-switch",
