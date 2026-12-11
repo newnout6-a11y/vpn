@@ -23,6 +23,29 @@ static COMPONENT: LazyLock<Regex> = LazyLock::new(|| {
 static APP_EMPTY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"<application\s*/>").expect("static regex"));
 
+/// A wider *detection* rule than our exact edit grammar. Different quoting,
+/// spacing or attribute order still means the component is already present.
+static COMPONENT_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"<component\b[^<>]*\sname\s*=\s*["']HttpConfigurable["']"#).expect("static regex")
+});
+
+pub(super) fn reversible(value: &str) -> bool {
+    value.len() <= 255 && !value.chars().any(char::is_control)
+}
+
+/// Text in a comment or CDATA section is not an active IDE setting. Reject
+/// ambiguous edits rather than reporting a successful configuration.
+fn literal_at(content: &str, at: usize) -> bool {
+    [("<!--", "-->"), ("<![CDATA[", "]]>")]
+        .into_iter()
+        .any(|(start, end)| {
+            let prefix = &content[..at];
+            prefix
+                .rfind(start)
+                .is_some_and(|open| !prefix[open..].contains(end))
+        })
+}
+
 /// The newest `AndroidStudio<version>` directory under `root` (`%APPDATA%\Google`). Versions
 /// compare numerically per component; a `Preview` sorts below the release of the same number.
 pub fn newest_install(root: &Path) -> io::Result<Option<PathBuf>> {
@@ -121,12 +144,12 @@ pub fn read_option(path: &Path, option: StudioOption) -> io::Result<Val> {
 /// Sets or removes one option, creating the file (`true`) or the component when needed.
 pub fn write_option(path: &Path, option: StudioOption, value: &Val) -> io::Result<bool> {
     let value = match value {
-        Val::Text(v) => Some(v.as_str()),
+        Val::Text(v) if reversible(v) => Some(v.as_str()),
         Val::Absent => None,
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "IDE options are text",
+                "IDE option cannot be restored",
             ));
         }
     };
@@ -151,7 +174,7 @@ pub fn prune(path: &Path) -> io::Result<()> {
         return Ok(());
     };
     let rest = match component(&content)? {
-        Some(c) if content[c.body.clone()].contains('<') => return Ok(()),
+        Some(c) if !content[c.body.clone()].trim().is_empty() => return Ok(()),
         Some(c) => format!("{}{}", &content[..c.start], &content[c.end..]),
         None => content.clone(),
     };
@@ -179,14 +202,18 @@ struct Component {
 }
 
 fn component(content: &str) -> io::Result<Option<Component>> {
-    let mut all = COMPONENT.captures_iter(content);
-    let Some(caps) = all.next() else {
-        return Ok(None);
+    let mentions = COMPONENT_NAME.find_iter(content).take(2).count();
+    let Some(caps) = COMPONENT.captures(content) else {
+        return if mentions == 0 {
+            Ok(None)
+        } else {
+            Err(block::malformed("unexpected HttpConfigurable component"))
+        };
     };
-    if all.next().is_some() {
-        return Err(block::malformed("two HttpConfigurable components"));
-    }
     let open = caps.get(0).ok_or_else(|| block::malformed("no match"))?;
+    if mentions != 1 || literal_at(content, open.start()) {
+        return Err(block::malformed("ambiguous HttpConfigurable component"));
+    }
     if caps.get(1).is_some_and(|m| !m.is_empty()) {
         return Ok(Some(Component {
             start: open.start(),
@@ -199,7 +226,7 @@ fn component(content: &str) -> io::Result<Option<Component>> {
         .find("</component>")
         .map(|i| open.end() + i)
         .ok_or_else(|| block::malformed("HttpConfigurable not closed"))?;
-    if content[open.end()..close].contains("<component") {
+    if literal_at(content, close) || content[open.end()..close].contains("<component") {
         return Err(block::malformed("nested component"));
     }
     Ok(Some(Component {
@@ -217,16 +244,29 @@ fn find_option(
     option: StudioOption,
 ) -> io::Result<Option<(std::ops::Range<usize>, &str)>> {
     let name = option.name();
-    let mentions = body.matches(&format!("name=\"{name}\"")).count();
+    let mentions = Regex::new(&format!(r#"\sname\s*=\s*["']{name}["']"#))
+        .map_err(io::Error::other)?
+        .find_iter(body)
+        .take(2)
+        .count();
     let re = Regex::new(&format!(
         r#"<option\s+name="{name}"\s+value="([^"]*)"\s*/>"#
     ))
     .map_err(io::Error::other)?;
-    let found: Vec<_> = re.captures_iter(body).collect();
+    let found: Vec<_> = re.captures_iter(body).take(2).collect();
     match (mentions, found.as_slice()) {
         (0, []) => Ok(None),
         (1, [caps]) => match (caps.get(0), caps.get(1)) {
-            (Some(all), Some(value)) => Ok(Some((all.range(), value.as_str()))),
+            (Some(all), Some(value)) => {
+                let raw = value.as_str();
+                let decoded = unescape(raw);
+                // Only values our XML writer can round-trip byte for byte.
+                if literal_at(body, all.start()) || !reversible(&decoded) || escape(&decoded) != raw
+                {
+                    return Err(block::malformed("IDE option cannot be restored"));
+                }
+                Ok(Some((all.range(), raw)))
+            }
             _ => Err(block::malformed("option without value")),
         },
         _ => Err(block::malformed("option not in the expected form")),
@@ -318,6 +358,9 @@ fn whole_line(content: &str, start: usize, end: usize) -> (usize, usize) {
 fn insert_component(content: &str, eol: &str) -> io::Result<String> {
     let component = empty_component(eol);
     if let Some(close) = content.find("</application>") {
+        if literal_at(content, close) {
+            return Err(block::malformed("ambiguous application element"));
+        }
         let line_start = content[..close].rfind('\n').map_or(0, |i| i + 1);
         let at = if content[line_start..close].trim().is_empty() {
             line_start
@@ -329,6 +372,9 @@ fn insert_component(content: &str, eol: &str) -> io::Result<String> {
     let m = APP_EMPTY
         .find(content)
         .ok_or_else(|| block::malformed("no application element"))?;
+    if literal_at(content, m.start()) {
+        return Err(block::malformed("ambiguous application element"));
+    }
     Ok(format!(
         "{}<application>{eol}{component}</application>{}",
         &content[..m.start()],
@@ -354,3 +400,5 @@ fn unescape(v: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod validation;
