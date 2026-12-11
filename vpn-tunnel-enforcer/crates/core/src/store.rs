@@ -362,7 +362,7 @@ enum Decoded<T> {
 /// Bound bytes read from the same handle that was measured. A file can grow
 /// after metadata is queried, so the stream limit is mandatory.
 fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
-    let file = std::fs::File::open(path)?;
+    let file = crate::paths::open_plain_input(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() || meta.len() > limit {
         return Err(io::ErrorKind::InvalidData.into());

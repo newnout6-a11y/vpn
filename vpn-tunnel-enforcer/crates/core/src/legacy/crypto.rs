@@ -169,7 +169,7 @@ fn read_local_state(path: &Path) -> Result<Vec<u8>, KeyError> {
         kind => KeyError::Io(kind),
     };
     use std::io::Read as _;
-    let file = std::fs::File::open(path).map_err(io)?;
+    let file = crate::paths::open_plain_input(path).map_err(io)?;
     if file.metadata().map_err(io)?.len() > MAX_LOCAL_STATE_BYTES {
         return Err(KeyError::Malformed);
     }

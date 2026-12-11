@@ -14,7 +14,6 @@ mod rotate;
 mod tests;
 
 use std::collections::BTreeSet;
-use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -325,7 +324,7 @@ fn tail_bytes(dir: &Path, file: &LogFile, max_bytes: usize) -> io::Result<RawTai
     if file.stem == APP_STEM {
         flush();
     }
-    let mut handle = match File::open(dir.join(file.file_name())) {
+    let mut handle = match crate::paths::open_plain_input(&dir.join(file.file_name())) {
         Ok(handle) => handle,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             return Ok(RawTail {

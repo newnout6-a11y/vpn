@@ -1,6 +1,5 @@
 //! The old Electron build's data dir, opened strictly read-only.
 use sha2::{Digest, Sha256};
-use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
@@ -109,31 +108,12 @@ impl LegacyDir {
         // std opens with FILE_SHARE_READ | WRITE | DELETE, so a running old app can still replace
         // the file atomically while we read it.
         let path = self.path.join(file);
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_file() => {}
-            Ok(_) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "legacy input is not a regular file",
-                )
-                .into());
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-        }
-        let file = match File::open(path) {
+        let file = match crate::paths::open_plain_input(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
         let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "legacy file changed during open",
-            )
-            .into());
-        }
         if metadata.len() > MAX_DOC_BYTES {
             return Err(DocError::TooLarge);
         }

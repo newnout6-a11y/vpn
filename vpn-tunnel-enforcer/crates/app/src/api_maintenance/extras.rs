@@ -12,14 +12,12 @@ use crate::svc_journal;
 /// Skip a malformed or unbounded file rather than loading it or exporting a prefix.
 fn read_events(path: &Path) -> io::Result<String> {
     const LIMIT: u64 = 2 * svc_journal::CAP_BYTES;
-    let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.is_file() || metadata.len() > LIMIT {
+    let file = vpnte_core::paths::open_plain_input(path)?;
+    if file.metadata()?.len() > LIMIT {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut raw = String::new();
-    std::fs::File::open(path)?
-        .take(LIMIT + 1)
-        .read_to_string(&mut raw)?;
+    file.take(LIMIT + 1).read_to_string(&mut raw)?;
     if raw.len() as u64 > LIMIT {
         return Err(io::ErrorKind::InvalidData.into());
     }

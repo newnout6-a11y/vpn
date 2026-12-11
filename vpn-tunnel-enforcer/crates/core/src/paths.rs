@@ -36,6 +36,40 @@ pub const ENV_LEGACY_DIR: &str = "VPNTE_LEGACY_DIR";
 /// Overrides the engines / resources dir.
 pub const ENV_RESOURCES_DIR: &str = "VPNTE_RESOURCES_DIR";
 
+/// Opens an existing input in an app-owned directory. Pin the final file and
+/// inspect that same handle before consuming it. This is not a directory
+/// traversal check: each caller must still choose and validate its own root.
+pub fn open_plain_input(path: &Path) -> std::io::Result<File> {
+    use std::io::ErrorKind;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+    }
+    // This non-Windows path is for the disposable test lab only.
+    #[cfg(not(windows))]
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err(ErrorKind::InvalidData.into());
+        }
+    }
+    Ok(file)
+}
+
 /// The app's directories (storage §6.1). Only `root` and its children are ever written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataDirs {
@@ -348,6 +382,25 @@ mod tests {
         // Read-only: only asks Windows where Roaming AppData is; nothing is created or opened.
         let dir = roaming_app_data().unwrap();
         assert!(dir.is_absolute() && dir.is_dir(), "{dir:?}");
+    }
+
+    #[test]
+    fn plain_input_is_a_regular_file_and_missing_stays_missing() {
+        let tmp = TempDir::new("paths-input");
+        let p = tmp.path().join("input");
+        assert!(open_plain_input(tmp.path()).is_err());
+        assert_eq!(
+            open_plain_input(&p).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        std::fs::write(&p, b"record").unwrap();
+        assert_eq!(open_plain_input(&p).unwrap().metadata().unwrap().len(), 6);
+        #[cfg(unix)]
+        {
+            let other = tmp.path().join("link");
+            std::os::unix::fs::symlink(&p, &other).unwrap();
+            assert!(open_plain_input(&other).is_err());
+        }
     }
 
     /// B27: a second writer is refused while the first holds the lock, and admitted after release.
