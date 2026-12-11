@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 use vpnte_base::types::KillSwitchLevel;
+use vpnte_core::store::Document;
 use vpnte_ui::theme::{Rgb, ThemeMode};
 
 use super::*;
