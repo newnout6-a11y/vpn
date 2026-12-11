@@ -3,10 +3,13 @@
 //! re-read the icon from disk and rebuilt the whole menu on every traffic tick (L-03).
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use dioxus::desktop::trayicon::menu::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem};
+#[cfg(windows)]
 use dioxus::desktop::trayicon::{TrayIcon, TrayIconBuilder};
 use vpnte_base::i18n::Lang;
 
+#[cfg(windows)]
 use super::icon::{TrayIcons, tray_icon_size};
 use super::model::{Badge, TrayItemId, TrayModel, fit_tooltip};
 
@@ -51,6 +54,7 @@ impl Backoff {
 
 /// muda id of the «Доступна версия X» line (shown only while a version is offered, so it is not
 /// one of the fixed [`TrayItemId`] entries).
+#[cfg(windows)]
 pub const UPDATE_MENU_ID: &str = "tray.update";
 
 /// muda id of the Stop entry while it turns "Always" off: its own id, so a click does what the
@@ -115,7 +119,8 @@ pub struct Changes {
     pub badge: Option<Badge>,
     /// The update line changed: `Some(None)` removes it.
     pub update: Option<Option<String>>,
-    /// The Stop entry's meaning changed: it is built again with the id of the new one.
+    /// The Stop entry's meaning changed: replace the item with the new id,
+    /// text and enabled flag from `Rendered`, never relabel the other command.
     pub always: Option<bool>,
 }
 
@@ -136,6 +141,7 @@ impl Changes {
 pub struct Differ {
     shown: Option<Rendered>,
     speed_at: Option<Instant>,
+    stop_retry: Backoff,
 }
 
 impl Differ {
@@ -147,6 +153,9 @@ impl Differ {
         let mut changes = Changes::default();
         for (i, id) in TrayItemId::ALL.into_iter().enumerate() {
             let (text, enabled) = &next.items[i];
+            if id == TrayItemId::Stop && prev.is_some_and(|p| p.always != next.always) {
+                continue;
+            }
             let old = prev.map(|p| &p.items[i]);
             if old.map(|(t, _)| t) != Some(text) {
                 changes.texts.push((id, text.clone()));
@@ -188,15 +197,90 @@ impl Differ {
         changes
     }
 
+    /// Tie the stop label and action together even if the native menu rejects a
+    /// replacement. Disable the previous command and retry from the actual old id.
+    fn menu_changes(
+        &mut self,
+        next: &Rendered,
+        now: Instant,
+        replace: impl FnOnce(bool, &str, bool) -> Result<(), String>,
+    ) -> Changes {
+        if let Some(old) = &self.shown
+            && old.always != next.always
+        {
+            let slot = TrayItemId::Stop as usize;
+            let (label, enabled) = &next.items[slot];
+            if self.stop_retry.due(now) {
+                match replace(next.always, label, *enabled) {
+                    Ok(()) => {
+                        self.stop_retry.worked();
+                        return self.changes(next, now);
+                    }
+                    Err(err) if self.stop_retry.refused(now) => {
+                        tracing::warn!(%err, "tray stop entry not rebuilt; retrying less often");
+                    }
+                    Err(_) => {}
+                }
+            }
+            let mut retained = next.clone();
+            retained.always = old.always;
+            retained.items[slot] = (old.items[slot].0.clone(), false);
+            return self.changes(&retained, now);
+        }
+        self.stop_retry.worked();
+        self.changes(next, now)
+    }
+
     /// Marks `rendered` as shown (the tray was just built with it).
     pub fn shown(&mut self, rendered: Rendered, now: Instant) {
         self.shown = Some(rendered);
         self.speed_at = Some(now);
+        self.stop_retry.worked();
+    }
+}
+
+/// The requested colour may differ from the last successful notification-area write.
+#[derive(Default)]
+struct BadgeState {
+    shown: Option<Badge>,
+    failed: Option<Badge>,
+    retry: Backoff,
+}
+
+impl BadgeState {
+    /// Retry the latest desired badge, never a delayed colour from an older state.
+    fn refresh(
+        &mut self,
+        desired: Badge,
+        now: Instant,
+        set: impl FnOnce(Badge) -> Result<(), String>,
+    ) -> bool {
+        if self.shown == Some(desired) {
+            self.failed = None;
+            self.retry.worked();
+            return false;
+        }
+        // A new state (notably red) gets an immediate attempt despite an earlier refusal.
+        if self.failed == Some(desired) && !self.retry.due(now) {
+            return false;
+        }
+        if let Err(err) = set(desired) {
+            self.failed = Some(desired);
+            if self.retry.refused(now) {
+                tracing::warn!(%err, "tray icon not set; retrying less often");
+            }
+            return false;
+        }
+        self.shown = Some(desired);
+        self.failed = None;
+        self.retry.worked();
+        true
     }
 }
 
 /// Counts of Win32 updates since start (the demo shows them: diffs keep them low).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg(windows)]
 pub struct NativeCalls {
     pub text: u32,
     pub enabled: u32,
@@ -206,6 +290,7 @@ pub struct NativeCalls {
 
 /// What the native tray holds right now, read back from the muda items.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg(windows)]
 pub struct NativeReport {
     /// `(text, enabled)` per entry as muda holds them.
     pub items: Vec<(String, bool)>,
@@ -218,6 +303,7 @@ pub struct NativeReport {
 
 /// The tray icon with its menu. Dropping it removes the icon (the old tray was never destroyed,
 /// F-134).
+#[cfg(windows)]
 pub struct NativeTray {
     icon: TrayIcon,
     /// The menu (muda shares it with the icon): the update line comes and goes.
@@ -230,10 +316,11 @@ pub struct NativeTray {
     /// The tooltip still to set (Windows refused the last try: see [`Backoff`]).
     pending_tooltip: Option<String>,
     tooltip_retry: Backoff,
-    badge: Option<Badge>,
+    badge: BadgeState,
     calls: NativeCalls,
 }
 
+#[cfg(windows)]
 impl NativeTray {
     /// Builds the icon and menu showing `model`. `None` (logged) when Windows refuses; the app
     /// then runs without a tray, and the close button must not hide the window.
@@ -264,6 +351,10 @@ impl NativeTray {
         }
         let icons = TrayIcons::new(tray_icon_size());
         let icon = icons.as_ref().and_then(|icons| icons.get(rendered.badge));
+        let badge = BadgeState {
+            shown: icon.is_some().then_some(rendered.badge),
+            ..Default::default()
+        };
         if icon.is_none() {
             tracing::warn!("tray status icons unavailable; using the exe icon");
         }
@@ -285,7 +376,6 @@ impl NativeTray {
                 return None;
             }
         };
-        let badge = icons.as_ref().map(|_| rendered.badge);
         let update = rendered.update.clone();
         let mut differ = Differ::default();
         differ.shown(rendered, Instant::now());
@@ -330,31 +420,25 @@ impl NativeTray {
         }
     }
 
-    /// Builds the Stop entry again, in its place, with the id of what it does now: a new entry
-    /// first, then the old one goes (a failed insert leaves the menu as it was).
-    fn rebuild_stop(&mut self, always: bool) {
-        let slot = TrayItemId::Stop as usize;
-        let old = &self.items[slot];
-        let item = MenuItem::with_id(
-            menu_id(TrayItemId::Stop, always),
-            old.text(),
-            old.is_enabled(),
-            None,
-        );
-        let at = position(TrayItemId::Stop) + usize::from(self.update.is_some());
-        if let Err(err) = self.menu.insert(&item, at) {
-            tracing::warn!(%err, "tray stop entry not rebuilt");
-            return;
-        }
-        if let Err(err) = self.menu.remove(old) {
-            tracing::warn!(%err, "old tray stop entry not removed");
-        }
-        self.items[slot] = item;
-    }
-
     /// Brings the tray to `model` with the fewest Win32 calls.
     pub fn apply(&mut self, model: &TrayModel, lang: Lang, now: Instant) {
-        let changes = self.differ.changes(&Rendered::of(model, lang), now);
+        let next = Rendered::of(model, lang);
+        let changes = self
+            .differ
+            .menu_changes(&next, now, |always, label, enabled| {
+                let old = &mut self.items[TrayItemId::Stop as usize];
+                let item =
+                    MenuItem::with_id(menu_id(TrayItemId::Stop, always), label, enabled, None);
+                let at = position(TrayItemId::Stop) + usize::from(self.update.is_some());
+                self.menu.insert(&item, at).map_err(|err| err.to_string())?;
+                // If removal fails the obsolete item must not still be actionable.
+                old.set_enabled(false);
+                if let Err(err) = self.menu.remove(old) {
+                    tracing::warn!(%err, "old tray stop entry not removed");
+                }
+                *old = item;
+                Ok(())
+            });
         for (id, text) in changes.texts {
             self.items[id as usize].set_text(text);
             self.calls.text += 1;
@@ -365,9 +449,6 @@ impl NativeTray {
         }
         if let Some(update) = changes.update {
             self.set_update(update);
-        }
-        if let Some(always) = changes.always {
-            self.rebuild_stop(always);
         }
         if let Some(tooltip) = changes.tooltip {
             self.pending_tooltip = Some(tooltip);
@@ -392,14 +473,15 @@ impl NativeTray {
                 }
             }
         }
-        if let Some(badge) = changes.badge
-            && let Some(icon) = self.icons.as_ref().and_then(|icons| icons.get(badge))
+        if let Some(icons) = &self.icons
+            && self.badge.refresh(next.badge, now, |badge| {
+                let icon = icons.get(badge).ok_or("badge unavailable")?;
+                self.icon
+                    .set_icon(Some(icon))
+                    .map_err(|err| err.to_string())
+            })
         {
-            match self.icon.set_icon(Some(icon)) {
-                Ok(()) => self.calls.icon += 1,
-                Err(err) => tracing::warn!(%err, "tray icon not set"),
-            }
-            self.badge = Some(badge);
+            self.calls.icon += 1;
         }
     }
 
@@ -412,7 +494,7 @@ impl NativeTray {
                 .map(|item| (item.text(), item.is_enabled()))
                 .collect(),
             tooltip: self.tooltip.clone(),
-            badge: self.badge,
+            badge: self.badge.shown,
             calls: self.calls,
             update: self.update.as_ref().map(MenuItem::text),
         }
@@ -589,6 +671,90 @@ mod tests {
         assert!(differ.changes(&offered(Some("2.0.1")), t0).is_empty());
         assert_eq!(differ.changes(&offered(None), t0).update, Some(None));
         assert_eq!(update_position(), 5);
+    }
+
+    #[test]
+    fn rejected_stop_swap_keeps_the_disabled_old_id_until_a_retry_succeeds() {
+        let t0 = Instant::now();
+        let original = render(&connected(0));
+        let extras = TrayExtras {
+            always: true,
+            ..Default::default()
+        };
+        let paused = TrayState {
+            paused: true,
+            kill_switch: true,
+            ..Default::default()
+        };
+        let held = Rendered::of(&TrayModel::build_with(&paused, &extras, false), Lang::Ru);
+        let slot = TrayItemId::Stop as usize;
+        for (old, next) in [(&held, &original), (&original, &held)] {
+            let mut differ = Differ::default();
+            differ.shown(old.clone(), t0);
+            let refused = differ.menu_changes(next, t0, |_, _, _| Err("refused".into()));
+            assert!(!refused.texts.iter().any(|(id, _)| *id == TrayItemId::Stop));
+            let shown = differ.shown.as_ref().unwrap();
+            assert_eq!(shown.always, old.always);
+            assert_eq!(shown.items[slot], (old.items[slot].0.clone(), false));
+            assert_eq!(shown.badge, next.badge, "other state keeps updating");
+            differ.menu_changes(next, t0, |_, _, _| panic!("early retry"));
+            let retry = differ.menu_changes(next, t0 + RETRY_FIRST, |always, label, enabled| {
+                assert_eq!(always, next.always);
+                assert_eq!((label.to_owned(), enabled), next.items[slot]);
+                Ok(())
+            });
+            assert_eq!(retry.always, Some(next.always));
+            assert_eq!(differ.shown.as_ref(), Some(next));
+            differ.menu_changes(next, t0 + RETRY_MAX, |_, _, _| panic!("already installed"));
+        }
+    }
+
+    #[test]
+    fn failed_icon_write_keeps_the_old_badge_and_retries_the_latest() {
+        let now = Instant::now();
+        let mut state = BadgeState {
+            shown: Some(Badge::Green),
+            ..Default::default()
+        };
+        assert!(!state.refresh(Badge::Amber, now, |_| Err("refused".into())));
+        assert_eq!(state.shown, Some(Badge::Green));
+        assert!(!state.refresh(Badge::Amber, now, |_| panic!("early retry")));
+        assert!(state.refresh(Badge::Red, now, |desired| {
+            assert_eq!(desired, Badge::Red);
+            Ok(())
+        }));
+        assert_eq!(state.shown, Some(Badge::Red));
+        assert!(!state.refresh(Badge::Red, now + RETRY_MAX, |_| panic!("no diff")));
+        assert!(!state.refresh(Badge::Off, now + RETRY_MAX, |_| Err("refused".into())));
+        assert!(state.refresh(Badge::Off, now + RETRY_MAX + RETRY_FIRST, |_| Ok(())));
+        assert_eq!(state.shown, Some(Badge::Off));
+    }
+
+    #[test]
+    fn swapping_stop_never_relabels_the_old_command() {
+        let t0 = Instant::now();
+        let original = render(&connected(0));
+        let extras = TrayExtras {
+            always: true,
+            ..Default::default()
+        };
+        let paused = TrayState {
+            paused: true,
+            kill_switch: true,
+            ..Default::default()
+        };
+        let held = Rendered::of(&TrayModel::build_with(&paused, &extras, false), Lang::Ru);
+        let mut differ = Differ::default();
+        differ.shown(original.clone(), t0);
+        for next in [&held, &original] {
+            let change = differ.changes(next, t0);
+            assert_eq!(change.always, Some(next.always));
+            assert!(
+                !change.texts.iter().any(|(id, _)| *id == TrayItemId::Stop),
+                "never write the replacement label onto the other command"
+            );
+            assert!(!change.enabled.iter().any(|(id, _)| *id == TrayItemId::Stop));
+        }
     }
 
     /// fix-follow (pfollow-b2): when the Stop entry starts or stops turning "Always" off, it

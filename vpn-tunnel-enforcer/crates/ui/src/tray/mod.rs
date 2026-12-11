@@ -17,7 +17,8 @@ mod host;
 #[cfg(windows)]
 mod icon;
 mod model;
-#[cfg(windows)]
+// The diff and retry policy are portable; only the Win32 adapter needs the desktop.
+#[cfg(any(test, windows))]
 mod native;
 
 #[cfg(windows)]
