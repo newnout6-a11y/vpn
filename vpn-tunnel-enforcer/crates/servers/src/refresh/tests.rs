@@ -566,6 +566,71 @@ async fn user_agent_overrides_are_not_public_family_labels() {
     assert!(!persisted.contains(marker));
 }
 
+#[tokio::test]
+async fn clipped_and_nested_provider_lists_never_age_unread_keys() {
+    use vpnte_profiles::clash::MAX_PROVIDERS;
+    let mode = Arc::new(AtomicUsize::new(0));
+    let current = mode.clone();
+    let server = Server::start(move |request| {
+        let host = request.header("host").unwrap();
+        let provider = |name: &str| format!(
+            "  {name}: {{type: http, url: 'http://{host}/{name}'}}\n"
+        );
+        let mut body = String::from("proxies: []\nproxy-providers:\n");
+        match request.path.as_str() {
+            "/root" => match current.load(AtomicOrdering::SeqCst) {
+                0 => {
+                    body += &provider("p0");
+                    body += &provider("saved");
+                }
+                1 => {
+                    for n in 0..MAX_PROVIDERS {
+                        body += &provider(&format!("p{n}"));
+                    }
+                    body += &provider("saved");
+                }
+                2 => body += &provider("nested"),
+                _ => {
+                    body += &provider("p0");
+                    body += "  saved: {type: http, url: [invalid]}\n";
+                }
+            },
+            "/nested" => {
+                body = "proxies:\n  - {name: X, type: socks5, server: x.example, port: 1080}\nproxy-providers:\n".into();
+                body += &provider("saved");
+            }
+            "/saved" => body = KEY_B.into(),
+            _ => body = KEY_A.into(),
+        }
+        reply("200 OK", &[], body.as_bytes())
+    }).await;
+    let e = env();
+    let group = e.import(&server.url("/root")).await;
+    assert_eq!(e.rows().len(), 2);
+    e.servers
+        .update(|doc| {
+            doc.profiles[1].missing_since = Some(now_ms() - MISSING_GRACE_MS - 1);
+            Ok(())
+        })
+        .unwrap();
+    let saved = e.rows()[1].clone();
+    for (state, expected_requests) in [(1, MAX_PROVIDERS + 1), (2, 2), (3, 2)] {
+        let before = server.seen().len();
+        mode.store(state, AtomicOrdering::SeqCst);
+        let report = e.refresh(&group, Owner::Manual).await.unwrap();
+        assert!(report.partial, "state {state}");
+        assert_eq!((report.archived, report.pending_absent), (0, 0));
+        assert_eq!(e.servers.get(&saved.id), Some(saved.clone()));
+        let seen = server.seen();
+        assert_eq!(seen.len() - before, expected_requests);
+        assert!(seen[before..].iter().all(|r| r.path != "/saved"));
+    }
+    mode.store(0, AtomicOrdering::SeqCst);
+    assert!(!e.refresh(&group, Owner::Manual).await.unwrap().partial);
+    let back = e.servers.get(&saved.id).unwrap();
+    assert!(back.missing_since.is_none() && back.archived.is_none());
+}
+
 /// AT-04-007: a range containing a perfectly valid key cannot start or finish the
 /// missing-key grace period. The server sees real requests, not a prebuilt ParseReport.
 #[tokio::test]

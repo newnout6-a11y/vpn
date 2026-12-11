@@ -31,47 +31,73 @@ impl fmt::Debug for HttpProvider {
 /// The `type: http` providers of a Clash document, in document order, without repeated URLs, at
 /// most [`MAX_PROVIDERS`]. Anything else (`file`, `inline`, broken YAML) yields nothing.
 pub fn http_providers(text: &str) -> Vec<HttpProvider> {
+    scan_http_providers(text).providers
+}
+
+/// Bounded provider discovery. A partial list may add or update keys, never
+/// establish that the previously published keys disappeared.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ProviderScan {
+    pub providers: Vec<HttpProvider>,
+    pub incomplete: bool,
+}
+
+/// Unlike [`http_providers`], also reports an unreadable or clipped declaration.
+pub fn scan_http_providers(text: &str) -> ProviderScan {
+    let mut scan = ProviderScan::default();
     // Cheap guard: most bodies are not Clash documents with providers.
     if !text.contains("proxy-providers") {
-        return Vec::new();
+        return scan;
     }
-    let Ok(Some(Node::Map(entries))) = yaml::read_root(text, "proxy-providers") else {
-        return Vec::new();
+    let entries = match yaml::read_root(text, "proxy-providers") {
+        Ok(Some(Node::Map(entries))) => entries,
+        Ok(None) => return scan,
+        Ok(Some(_)) => {
+            scan.incomplete = true;
+            return scan;
+        }
+        Err(_) => {
+            // A word in a share-link remark is not a provider section.
+            scan.incomplete = text.lines().any(|line| {
+                line.trim_start()
+                    .strip_prefix("proxy-providers")
+                    .is_some_and(|tail| tail.trim_start().starts_with(':'))
+            });
+            return scan;
+        }
     };
-    let mut out: Vec<HttpProvider> = Vec::new();
     for (name, node) in entries {
-        if out.len() == MAX_PROVIDERS {
+        if !node
+            .get("type")
+            .and_then(Node::as_str)
+            .is_some_and(|ty| ty.trim().eq_ignore_ascii_case("http"))
+        {
+            continue;
+        }
+        let Some(found) = provider(&name, &node) else {
+            scan.incomplete = true;
+            continue;
+        };
+        if scan.providers.iter().any(|p| p.url == found.url) {
+            continue;
+        }
+        // A duplicate, file or inline entry after the cap is not a missed request.
+        if scan.providers.len() == MAX_PROVIDERS {
+            scan.incomplete = true;
             break;
         }
-        if let Some(found) = provider(&name, &node)
-            && !out.iter().any(|p| p.url == found.url)
-        {
-            out.push(found);
-        }
+        scan.providers.push(found);
     }
-    out
+    scan
 }
 
 fn provider(name: &str, node: &Node) -> Option<HttpProvider> {
-    let Node::Map(pairs) = node else {
-        return None;
-    };
-    let field = |key: &str| {
-        pairs
-            .iter()
-            .find(|(k, _)| k == key)
-            .and_then(|(_, v)| match v {
-                Node::Scalar { text, .. } => Some(text.trim()),
-                _ => None,
-            })
-    };
-    if !field("type")?.eq_ignore_ascii_case("http") {
-        return None;
-    }
-    let url = url::Url::parse(field("url")?).ok()?;
+    let mut url = url::Url::parse(node.get("url")?.as_str()?.trim()).ok()?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return None;
     }
+    // Fragments never travel in an HTTP request; ignore them during deduplication too.
+    url.set_fragment(None);
     let name: String = name
         .chars()
         .filter(|c| !c.is_control())
@@ -124,6 +150,25 @@ proxies: []
         assert_eq!(names, ["Main", "Mirror"]);
         assert_eq!(got[0].url, "https://panel.example/sub/TOKEN?flag=clash");
         assert!(!format!("{got:?}").contains("TOKEN"));
+    }
+
+    #[test]
+    fn completeness_counts_only_distinct_usable_http_targets() {
+        let mut body = String::from("proxy-providers:\n");
+        for i in 0..MAX_PROVIDERS {
+            body += &format!("  p{i}: {{type: http, url: 'https://p{i}.example/t'}}\n");
+        }
+        body += "  same: {type: http, url: 'https://p0.example/t#copy'}\n  disk: {type: file}\n";
+        assert!(!scan_http_providers(&body).incomplete);
+        body += "  other: {type: http, url: 'https://other.example/private'}\n";
+        let scan = scan_http_providers(&body);
+        assert!(scan.incomplete);
+        assert_eq!(scan.providers.len(), MAX_PROVIDERS);
+        assert!(!format!("{scan:?}").contains("private"));
+        for invalid in ["  broken: {type: http, url: [bad]}\n", "  broken: [\n"] {
+            assert!(scan_http_providers(&format!("proxy-providers:\n{invalid}")).incomplete);
+        }
+        assert!(!scan_http_providers("socks://x:1080#proxy-providers").incomplete);
     }
 
     #[test]

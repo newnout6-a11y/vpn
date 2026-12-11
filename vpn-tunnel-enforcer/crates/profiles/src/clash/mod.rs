@@ -25,7 +25,9 @@ mod check;
 #[cfg(test)]
 mod tests;
 
-pub use providers::{HttpProvider, MAX_PROVIDERS, http_providers};
+pub use providers::{
+    HttpProvider, MAX_PROVIDERS, ProviderScan, http_providers, scan_http_providers,
+};
 use yaml::Node;
 
 /// Entries read from one document; the text pipeline caps a whole paste at the same number.

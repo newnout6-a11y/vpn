@@ -14,7 +14,7 @@ use vpnte_base::{AppError, AppResult};
 use vpnte_core::net::{Route, builder_for, is_public_ip};
 use vpnte_core::resolve::{How, resolve_host};
 use vpnte_profiles::clash::HttpProvider;
-use vpnte_profiles::model::{ParseReport, SubscriptionMeta};
+use vpnte_profiles::model::{ParseReport, SkipReason, Skipped, SubscriptionMeta};
 use vpnte_profiles::text::{self, ProviderKeys};
 use vpnte_profiles::{clash, device};
 
@@ -244,7 +244,13 @@ fn evaluate_now(headers: &[(String, String)], body: &[u8]) -> Result<Evaluated, 
         .into_iter()
         .partition(is_placeholder_profile);
     report.profiles = servers;
-    let providers = clash::http_providers(&parsed.text);
+    let clash::ProviderScan {
+        providers,
+        incomplete,
+    } = clash::scan_http_providers(&parsed.text);
+    if incomplete {
+        mark_provider_gap(&mut report);
+    }
     if report.profiles.is_empty() && providers.is_empty() {
         if !placeholders.is_empty() {
             let said = provider_words(placeholders.iter().map(|p| p.name.as_str()));
@@ -261,6 +267,18 @@ fn evaluate_now(headers: &[(String, String)], body: &[u8]) -> Result<Evaluated, 
         keys,
         providers,
     })
+}
+
+/// A bounded or unreadable list is never evidence of deletion. The report (and any
+/// logs derived from it) must not include provider URLs, names or response fragments.
+fn mark_provider_gap(report: &mut ParseReport) {
+    report.skipped.push(Skipped {
+        excerpt: "proxy-providers".to_owned(),
+        reason: SkipReason::Invalid {
+            scheme: "clash".to_owned(),
+            detail: "not all HTTP providers could be read".to_owned(),
+        },
+    });
 }
 
 impl SubscriptionFetcher {
@@ -535,7 +553,7 @@ impl<'a> Ctx<'a> {
                 allowed = http::vet_relocation(base, &url, routes.local_dns) => allowed,
             };
             if !allowed {
-                tracing::info!(provider = %provider.name, "subscription: provider URL refused");
+                tracing::info!("subscription: provider URL refused");
                 return Some(Err(FetchError::LocalTarget));
             }
             let _host = match hosts.get(&host_key(&url)) {
@@ -557,10 +575,18 @@ impl<'a> Ctx<'a> {
         let mut out = Vec::with_capacity(refs.len());
         for (provider, fetched) in refs.iter().zip(fetched_all) {
             let Some(fetched) = fetched else {
+                mark_provider_gap(report);
                 continue;
             };
             let (servers, failed) = match fetched {
-                Ok(got) => (merge(report, &mut seen, got.report), None),
+                Ok(got) => {
+                    if !got.providers.is_empty() {
+                        // Provider lists aren't recursively fetched. A parent which points
+                        // onward isn't a complete account of its own servers.
+                        mark_provider_gap(report);
+                    }
+                    (merge(report, &mut seen, got.report), None)
+                }
                 Err(FetchError::Failed(outcome) | FetchError::Said(outcome, _)) => {
                     (0, Some(ProviderFailure::Fetch(outcome)))
                 }
