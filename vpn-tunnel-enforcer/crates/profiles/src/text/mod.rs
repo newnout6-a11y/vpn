@@ -14,7 +14,7 @@ mod uris;
 pub use body::{decode_body, prepare};
 pub use controls::{AutoconnectPick, Controls, ProviderKeys, Relocation, body_keys, header_keys};
 pub use layers::{decode_base64_layer, layers};
-pub use meta::{apply_meta, body_meta, header_meta};
+pub use meta::{apply_meta, body_meta, body_meta_over, header_meta};
 pub use routing_profile::{
     Entry, MAX_PROFILE_BYTES, Route, RouteEntry, RoutingError, RoutingProfile, RoutingValue,
     parse_routing,

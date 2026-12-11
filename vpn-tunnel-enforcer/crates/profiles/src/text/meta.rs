@@ -18,7 +18,12 @@ const MAX_ANNOUNCE_CHARS: usize = 200;
 /// comment block. Comment lines that are not metadata are skipped with it; parse the rest (it may
 /// be a base64 blob).
 pub fn body_meta(text: &str) -> (SubscriptionMeta, &str) {
-    let mut meta = SubscriptionMeta::default();
+    body_meta_over(text, SubscriptionMeta::default())
+}
+
+/// Overlay a higher-priority comment block on already decoded inner metadata.
+/// A present `expire=0` clears an expiry; an absent or invalid field leaves it alone.
+pub fn body_meta_over(text: &str, mut meta: SubscriptionMeta) -> (SubscriptionMeta, &str) {
     let rest = comment_block(text, |key, value| apply_meta(&mut meta, key, value));
     (meta, rest)
 }
@@ -99,7 +104,9 @@ pub fn header_meta<'a>(
     headers: impl IntoIterator<Item = (&'a str, &'a str)>,
     body: SubscriptionMeta,
 ) -> SubscriptionMeta {
-    let mut meta = SubscriptionMeta::default();
+    // Apply in precedence order rather than merging Options: a valid header
+    // can explicitly clear a field (`expire=0`), unlike a missing header.
+    let mut meta = body;
     let mut filename = None;
     for (name, value) in headers {
         if name.trim().eq_ignore_ascii_case("content-disposition") {
@@ -108,17 +115,8 @@ pub fn header_meta<'a>(
             apply_meta(&mut meta, name, value);
         }
     }
-    SubscriptionMeta {
-        upload: meta.upload.or(body.upload),
-        download: meta.download.or(body.download),
-        total: meta.total.or(body.total),
-        expires_at: meta.expires_at.or(body.expires_at),
-        refresh_hours: meta.refresh_hours.or(body.refresh_hours),
-        title: meta.title.or(body.title).or(filename),
-        web_page_url: meta.web_page_url.or(body.web_page_url),
-        support_url: meta.support_url.or(body.support_url),
-        announce: meta.announce.or(body.announce),
-    }
+    meta.title = meta.title.or(filename);
+    meta
 }
 
 /// `upload=1; download=2; total=3; expire=<unix seconds>`; `expire=0` means no expiry.
@@ -134,8 +132,12 @@ fn userinfo(meta: &mut SubscriptionMeta, value: &str) {
             "upload" => meta.upload = Some(n),
             "download" => meta.download = Some(n),
             "total" => meta.total = Some(n),
-            "expire" if n > 0 => {
-                meta.expires_at = i64::try_from(n).ok().and_then(|s| s.checked_mul(1000))
+            "expire" if n == 0 && amount.trim().parse::<f64>() == Ok(0.0) => meta.expires_at = None,
+            "expire"
+                if n > 0
+                    && let Some(ms) = i64::try_from(n).ok().and_then(|s| s.checked_mul(1000)) =>
+            {
+                meta.expires_at = Some(ms)
             }
             _ => {}
         }
@@ -147,7 +149,7 @@ fn non_negative(s: &str) -> Option<u64> {
     digits(s).or_else(|| {
         s.parse::<f64>()
             .ok()
-            .filter(|f| f.is_finite() && *f >= 0.0)
+            .filter(|f| *f >= 0.0 && *f < u64::MAX as f64)
             .map(|f| f as u64)
     })
 }

@@ -725,6 +725,11 @@ async fn metadata_comes_from_headers_and_body_lines() {
             ],
             body.as_bytes(),
         ),
+        "/renewed" => reply(
+            "200 OK",
+            &[("subscription-userinfo", "expire=0")],
+            format!("#subscription-userinfo: expire=100; total=42\n{KEY_A}").as_bytes(),
+        ),
         "/file" => reply(
             "200 OK",
             &[("content-disposition", "attachment; filename=\"100%.txt\"")],
@@ -748,6 +753,11 @@ async fn metadata_comes_from_headers_and_body_lines() {
     assert_eq!(meta.support_url.as_deref(), Some("https://t.me/body"));
     let meta = fetch(&direct(), &server.url("/file")).await.unwrap().meta;
     assert_eq!(meta.title.as_deref(), Some("100%"));
+    let meta = fetch(&direct(), &server.url("/renewed"))
+        .await
+        .unwrap()
+        .meta;
+    assert_eq!((meta.expires_at, meta.total), (None, Some(42)));
 }
 
 #[tokio::test]

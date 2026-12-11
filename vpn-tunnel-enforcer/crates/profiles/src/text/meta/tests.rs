@@ -77,6 +77,40 @@ fn userinfo_amounts_and_expiry() {
     );
 }
 
+#[test]
+fn no_expiry_overrides_earlier_values_without_changing_the_storage_format() {
+    let key = "subscription-userinfo";
+    let (body, _) = body_meta("#subscription-userinfo: expire=123; total=77\n");
+    for fields in [
+        vec![(key, "expire=0")],
+        vec![(key, "expire=42;Expire = 0")],
+        vec![(key, "expire=42"), (key, "expire=0;upload=1")],
+    ] {
+        let out = header_meta(fields, body.clone());
+        assert_eq!(out.expires_at, None);
+        assert_eq!(out.total, Some(77));
+    }
+    for value in [
+        "upload=5",
+        "expire=bogus",
+        "expire=-1",
+        "expire=0.25",
+        "expire=999999999999999999",
+        "expire=0;expire=123;expire=1e66",
+    ] {
+        assert_eq!(
+            header_meta([(key, value)], body.clone()).expires_at,
+            Some(123_000)
+        );
+    }
+    assert_eq!(
+        body_meta("#subscription-userinfo: expire=123\n#subscription-userinfo: expire=0\n")
+            .0
+            .expires_at,
+        None
+    );
+}
+
 /// P-21: the interval is in hours, positive decimal digits only.
 #[test]
 fn update_interval_is_hours() {

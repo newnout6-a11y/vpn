@@ -107,7 +107,12 @@ fn parse_document(text: &str) -> (ParseReport, ProviderKeys) {
     let layers = text::layers(body);
     for (index, layer) in layers.iter().enumerate() {
         let (inner_meta, rest) = text::body_meta(layer);
-        fill_gaps(&mut meta, inner_meta);
+        // Only the terminal decoded layer can contain metadata; a comment
+        // block is not itself base64. Apply the outer block *after* it so
+        // that an explicit no-expiry survives without a sentinel on disk.
+        if index > 0 && inner_meta != SubscriptionMeta::default() {
+            meta = text::body_meta_over(text, inner_meta).0;
+        }
         // Layer 0 is `body`, which `text` covered already.
         if index > 0 {
             keys = keys.or(text::body_keys(layer));
@@ -366,28 +371,4 @@ fn link_skipped(link: &str, detail: String) -> ParseReport {
         skipped: vec![invalid(excerpt, &scheme, detail)],
         ..ParseReport::default()
     }
-}
-
-/// Fields of `from` that `meta` does not have yet.
-fn fill_gaps(meta: &mut SubscriptionMeta, from: SubscriptionMeta) {
-    let SubscriptionMeta {
-        upload,
-        download,
-        total,
-        expires_at,
-        refresh_hours,
-        title,
-        web_page_url,
-        support_url,
-        announce,
-    } = from;
-    meta.upload = meta.upload.or(upload);
-    meta.download = meta.download.or(download);
-    meta.total = meta.total.or(total);
-    meta.expires_at = meta.expires_at.or(expires_at);
-    meta.refresh_hours = meta.refresh_hours.or(refresh_hours);
-    meta.title = meta.title.take().or(title);
-    meta.web_page_url = meta.web_page_url.take().or(web_page_url);
-    meta.support_url = meta.support_url.take().or(support_url);
-    meta.announce = meta.announce.take().or(announce);
 }

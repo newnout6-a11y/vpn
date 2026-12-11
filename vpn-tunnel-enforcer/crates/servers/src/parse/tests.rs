@@ -129,6 +129,19 @@ fn body_metadata_outer_and_inner() {
     );
 }
 
+#[test]
+fn outer_no_expiry_overrides_an_expired_inner_layer() {
+    let inner = format!("#subscription-userinfo: expire=123;total=42\n{VLESS}");
+    let body = format!(
+        "#subscription-userinfo: expire=0\n{}",
+        STANDARD.encode(STANDARD.encode(inner))
+    );
+    let report = parse_body(body.as_bytes()).unwrap();
+    assert_eq!(names(&report), ["VLESS"]);
+    assert_eq!(report.meta.expires_at, None);
+    assert_eq!(report.meta.total, Some(42));
+}
+
 /// Nothing recognisable: an empty report that still carries the metadata.
 #[test]
 fn nothing_recognisable() {
