@@ -500,7 +500,7 @@ pub trait WizardApi: 'static {
     fn state(&self) -> watch::Receiver<WizardState>;
     async fn detect_proxy(&self) -> AppResult<Option<LocalProxy>>;          // Happ / local proxy, no side effects
     async fn check_key(&self, text: String, send_hwid: bool, cancel: CancellationToken) -> AppResult<KeyCheck>; // HWID only after the click
-    async fn finish(&self, choices: WizardChoices) -> AppResult<()>;        // §6.7 order, see below
+    async fn finish(&self, choices: WizardChoices) -> AppResult<()>;        // service apply/undo order below
     async fn skip(&self, lang: Lang) -> AppResult<()>;
 }
 pub struct WizardState { pub open: bool, pub current: WizardDefaults }
@@ -514,13 +514,16 @@ pub struct WizardChoices { lang, connection, routing, smart_ru: bool, key: Optio
 #[component] pub fn Wizard() -> Element;  // into Shell { overlays }; a modal shown while state.open
 pub use demo::{DemoScene, DemoWizardApi};
 ```
-Both routing modes are offered with either connection (NOADMIN §2): `routing` is sent as picked.
-The page never sends `Soft` with `KillSwitchLevel::Strict` (it explains and holds «Завершить»);
-the app still refuses that pair itself (`tunnel.lifecycle.soft.strictUnavailable`).
-`finish` order: import the key through the normal profile import (dedupe; it stays if a later step
-fails) → autostart if changed → kill-switch level if changed → one atomic settings write (`language`,
-`connection_mode`, `routing_mode`, `smart_ru_split`, `kill_switch`, `first_run_complete = true`); on failure undo the
-level, then autostart, and return the failing step's `Msg` (a failed undo is the app's own notice).
+Both routing modes are offered with either connection (NOADMIN §2). The page sends the selected
+routing and preserves the chosen protection level, including a stored `Strict`. The app checks
+TUN availability: when Hard is unavailable, the summary indicates Proxy and the app stores Soft
+and reports the adjustment. This is not a guarantee of effective protection; that is the
+backend's responsibility.
+`finish` order (`app/src/api_settings/wizard.rs`): preflight → kill-switch level if changed →
+autostart if changed → checked key import in key mode through the normal importer → settings
+write (`locale`, `connection_mode`, `routing_mode`, `smart_ru_split`, `first_run_complete = true`).
+It is not a transaction across stores. If a step fails, the app attempts to restore autostart,
+then the level; imported profiles remain. A failed undo generates an additional notice.
 Push `open: false` after `finish` / `skip`; push `open: true` for `SettingsApi::open_wizard`.
 
 ## Servers page: `servers`

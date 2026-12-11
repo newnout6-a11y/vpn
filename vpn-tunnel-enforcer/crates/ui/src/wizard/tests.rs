@@ -333,10 +333,8 @@ fn strict_with_autostart() -> WizardChoices {
     }
 }
 
-/// §6.7 apply order as the demo backend shows it to the app: key import first, the OS side
-/// effects next, one settings write last; a failed write undoes the side effects in reverse
-/// order and leaves the wizard open (AT-09-014 "restores the previous autostart when saving
-/// onboarding completion fails afterwards").
+/// The service applies level, autostart, then import. On a failed write it
+/// tries both restores in reverse order; imported profiles are kept.
 #[tokio::test]
 async fn demo_finish_undoes_side_effects_when_the_write_fails() {
     let api = DemoWizardApi::new(DemoScene::FinishFails);
@@ -346,13 +344,39 @@ async fn demo_finish_undoes_side_effects_when_the_write_fails() {
     assert_eq!(
         *api.log().borrow(),
         [
-            "import: 1 servers",
-            "autostart: true",
             "kill switch: strict",
+            "autostart: true",
+            "import: 1 servers",
             "settings: write failed",
-            "undo kill switch: off",
             "undo autostart: false",
+            "undo kill switch: off",
         ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn demo_finish_attempts_both_restores_even_if_the_first_fails() {
+    let api = DemoWizardApi::new(DemoScene::RestoreFails);
+    api.finish(strict_with_autostart()).await.unwrap_err();
+    assert!(api.state().borrow().open);
+    assert_eq!(
+        &api.log().borrow()[4..],
+        ["undo autostart: failed", "undo kill switch: off"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn demo_finish_like_the_app_ignores_a_stale_key_in_proxy_mode() {
+    let api = DemoWizardApi::new(DemoScene::FirstRun);
+    let mut choices = strict_with_autostart();
+    choices.connection = Connection::LocalProxy;
+    api.finish(choices).await.unwrap();
+    assert_eq!(api.state().borrow().current.servers, 0);
+    assert!(
+        !api.log()
+            .borrow()
+            .iter()
+            .any(|entry| entry.starts_with("import:"))
     );
 }
 

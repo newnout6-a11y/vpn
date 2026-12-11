@@ -137,9 +137,10 @@ pub trait WizardApi: 'static {
         send_hwid: bool,
         cancel: CancellationToken,
     ) -> AppResult<KeyCheck>;
-    /// Applies the choices all-or-nothing: import the key, autostart and kill switch when they
-    /// change (undone if a later step fails), then one settings write with `first_run_complete`.
-    /// On failure the wizard stays open and shows the error's message.
+    /// After preflight: apply protection and autostart changes, import a checked key in key
+    /// mode, then write settings with `first_run_complete`. On failure the app attempts to
+    /// restore autostart and protection, in that order. Already imported profiles are kept;
+    /// the wizard stays open and shows the failing step's message.
     async fn finish(&self, choices: WizardChoices) -> AppResult<()>;
     /// «Пропустить»: saves the language shown now and `first_run_complete`, nothing else.
     async fn skip(&self, lang: Lang) -> AppResult<()>;

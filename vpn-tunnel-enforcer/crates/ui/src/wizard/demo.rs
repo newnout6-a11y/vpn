@@ -1,6 +1,6 @@
 //! [`DemoWizardApi`]: the fake backend of `demo_wizard`. Detection, key checks and «Завершить»
-//! take realistic time; scenes inject the failures the spec's tests describe. It follows the apply
-//! order the app must implement (ui-servers §6.7) and keeps a log of what it was asked to do (keys
+//! take realistic time; scenes inject the failures the spec's tests describe. It follows the order of
+//! app::api_settings::wizard::apply and undo and keeps a log of what it was asked to do (keys
 //! are never written to it).
 use std::time::Duration;
 
@@ -206,38 +206,43 @@ impl WizardApi for DemoWizardApi {
     async fn finish(&self, c: WizardChoices) -> AppResult<()> {
         let current = self.state.borrow().current.clone();
         wait(400, None).await?;
-        // ui-servers §6.7: key import first (it stays even if a later step fails), then the OS
-        // side effects with their previous values remembered, the settings write last.
-        let imported = c.key.as_ref().map_or(0, |k| count_keys(&k.0).servers);
-        if c.key.is_some() {
-            self.note(format!("import: {imported} servers"));
+        // Match the service's apply/undo order, not the pre-Rust import-first flow.
+        let level_changed = c.kill_switch != current.kill_switch;
+        if level_changed {
+            self.note(format!("kill switch: {}", level_name(c.kill_switch)));
         }
         let autostart_changed = c.autostart != current.autostart;
         if autostart_changed {
             self.note(format!("autostart: {}", c.autostart));
         }
-        let level_changed = c.kill_switch != current.kill_switch;
-        if level_changed {
-            self.note(format!("kill switch: {}", level_name(c.kill_switch)));
-        }
+        let imported = if let (Connection::Key, Some(key)) = (c.connection, &c.key) {
+            let count = count_keys(&key.0).servers;
+            self.note(format!("import: {count} servers"));
+            count
+        } else {
+            0
+        };
         wait(500, None).await?;
         if matches!(self.scene, DemoScene::FinishFails | DemoScene::RestoreFails) {
             self.note("settings: write failed".into());
+            let restore_failed = autostart_changed && self.scene == DemoScene::RestoreFails;
+            if restore_failed {
+                self.note("undo autostart: failed".into());
+            } else if autostart_changed {
+                self.note(format!("undo autostart: {}", current.autostart));
+            }
             if level_changed {
                 self.note(format!(
                     "undo kill switch: {}",
                     level_name(current.kill_switch)
                 ));
             }
-            if autostart_changed && self.scene == DemoScene::RestoreFails {
-                self.note("undo autostart: failed".into());
+            if restore_failed {
+                // The demo has no app notifier: surface the restore warning in-place.
                 return Err(AppError::msg(
                     ErrorKind::Internal,
                     Msg::new("ui.wizard.demo.autostartNotRestored"),
                 ));
-            }
-            if autostart_changed {
-                self.note(format!("undo autostart: {}", current.autostart));
             }
             return Err(Self::disk_full());
         }
