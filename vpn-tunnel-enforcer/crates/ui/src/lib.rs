@@ -1,4 +1,10 @@
 //! Dioxus desktop UI: window frame, shell, the start page in the Plomba design, the mascot and every other page. Talks to the backend only through view models and API traits.
+//!
+//! On Linux, run `cargo test --locked --lib -p vpnte-ui -p vpnte-view` to exercise the page
+//! components and view models without GTK. A headless test can mount [`pages::PageHost`]
+//! under [`pages::use_nav_provider`] with the same API contexts the desktop supplies.
+//! This is not a Linux desktop build. Demo binaries, WebView2, tray integration, screen
+//! capture, and Windows language/theme discovery still require a Windows runtime.
 
 #[cfg(test)]
 mod test_locales;
@@ -86,6 +92,7 @@ pub mod dashboard;
 pub mod helper;
 pub mod hooks;
 pub mod lang;
+#[cfg(windows)]
 pub mod launch;
 pub mod logs;
 pub mod maintenance;
@@ -95,6 +102,7 @@ pub mod panels;
 pub mod schedule;
 pub mod servers;
 pub mod settings;
+#[cfg(windows)]
 pub mod shell;
 pub mod speedtest;
 pub mod split_tunnel;

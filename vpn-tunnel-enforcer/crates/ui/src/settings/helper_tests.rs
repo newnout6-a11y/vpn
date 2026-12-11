@@ -9,7 +9,7 @@ use super::demo::DemoSettingsApi;
 use super::{SettingsApi, SettingsPage};
 use crate::helper::HelperApi;
 use crate::helper::demo::{DemoHelper, HelperScene};
-use crate::pages::{Page, use_nav_provider};
+use crate::pages::{Page, PageHost, PageRegistry, use_nav_provider};
 use crate::test_support::{Shown, shown};
 use crate::theme::ThemeMode;
 use crate::widgets::Toasts;
@@ -19,8 +19,10 @@ fn Root() -> Element {
     let advanced = use_signal(|| true);
     use_nav_provider(Page::Settings, advanced.into());
     Toasts::use_provider();
+    let mut registry = PageRegistry::new();
+    registry.register(Page::Settings, SettingsPage);
     rsx! {
-        SettingsPage {}
+        PageHost { registry }
     }
 }
 

@@ -9,7 +9,7 @@ use vpnte_base::Msg;
 use super::model::{NotificationChange, NotifyEvent, NotifyMethod, OsNotifications, ResetReport};
 use super::{ActionError, Line, use_api, use_ctx};
 use crate::lang::tr;
-use crate::shell::WindowState;
+use crate::pages::WindowState;
 use crate::t;
 use crate::widgets::{Button, ButtonKind, Panel, Segmented, Switch, use_job};
 

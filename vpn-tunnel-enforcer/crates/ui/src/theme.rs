@@ -5,8 +5,11 @@
 //! plus the derived accent hover) is written into a `<style id="theme-vars">` block, so a custom
 //! theme recolours the non-«Пломба» surfaces. The window itself is painted with `--paper` until
 //! WebView2 shows the first frame, so no theme ever flashes a colour it does not use.
+#[cfg(windows)]
 use dioxus::desktop::tao::event::{Event, WindowEvent};
+#[cfg(windows)]
 use dioxus::desktop::tao::window::Theme as TaoTheme;
+#[cfg(windows)]
 use dioxus::desktop::{DesktopContext, use_window, use_wry_event_handler};
 use dioxus::prelude::*;
 
@@ -123,6 +126,7 @@ impl Scheme {
         }
     }
 
+    #[cfg(windows)]
     pub(crate) fn tao(self) -> TaoTheme {
         match self {
             Scheme::Light => TaoTheme::Light,
@@ -330,6 +334,7 @@ pub fn vars_css(palette: &Palette, scheme: Scheme) -> String {
 }
 
 /// Windows app mode: `AppsUseLightTheme` = 0 means dark; light when the value is unreadable.
+#[cfg(windows)]
 pub fn os_prefers_dark() -> bool {
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     use windows::core::w;
@@ -353,6 +358,7 @@ pub fn os_prefers_dark() -> bool {
 static INITIAL: std::sync::OnceLock<Theme> = std::sync::OnceLock::new();
 
 /// The theme of the first frame (from [`crate::launch::LaunchOptions`]).
+#[cfg(windows)]
 pub(crate) fn set_initial(theme: Theme) {
     let _ = INITIAL.set(theme);
 }
@@ -364,15 +370,25 @@ fn initial() -> Theme {
 /// The active theme. Write it to switch; the frame applies it to the page and the window.
 pub static THEME: GlobalSignal<Theme> = Signal::global(initial);
 
+#[cfg(windows)]
 static SCHEME: GlobalSignal<Scheme> = Signal::global(|| initial().mode.resolve(os_prefers_dark()));
 
 /// Light or dark as currently shown; subscribes the caller.
 pub fn scheme() -> Scheme {
-    *SCHEME.read()
+    #[cfg(windows)]
+    {
+        *SCHEME.read()
+    }
+    // A headless document has no Windows mode change events.
+    #[cfg(not(windows))]
+    {
+        THEME.read().mode.resolve(false)
+    }
 }
 
 /// Script that sets `data-theme` and replaces the palette block. Built from numbers only, so it
 /// never carries an untrusted string into `eval`.
+#[cfg(windows)]
 fn apply_js(theme: &Theme, scheme: Scheme) -> String {
     format!(
         "(()=>{{const h=document.documentElement;h.dataset.theme='{name}';\
@@ -384,6 +400,7 @@ fn apply_js(theme: &Theme, scheme: Scheme) -> String {
     )
 }
 
+#[cfg(windows)]
 fn sync(desktop: &DesktopContext, theme: Theme) {
     let scheme = theme.mode.resolve(os_prefers_dark());
     if *SCHEME.peek() != scheme {
@@ -398,6 +415,7 @@ fn sync(desktop: &DesktopContext, theme: Theme) {
 
 /// Keeps `<html data-theme>`, the palette block and the window colours in sync with [`THEME`]
 /// and, for `System`, with the Windows app mode. Called once by the frame root.
+#[cfg(windows)]
 pub(crate) fn use_theme_sync() {
     let desktop = use_window();
     let on_os_change = desktop.clone();

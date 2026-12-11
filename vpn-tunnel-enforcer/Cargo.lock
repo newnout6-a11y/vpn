@@ -5891,8 +5891,10 @@ version = "2.0.0"
 dependencies = [
  "async-trait",
  "dioxus",
+ "dioxus-html",
  "fastrand",
  "futures-util",
+ "http",
  "image",
  "include_dir",
  "jiff",

@@ -2,10 +2,13 @@
 //! Servers page for a link Windows handed over, the page hook that puts it into the add dialog,
 //! and the add dialog's sources (clipboard, key file, QR picture, QR on screen). Every source
 //! only fills the dialog: the user confirms with «Добавить».
+#[cfg(windows)]
 use std::time::Duration;
 
+#[cfg(windows)]
 use dioxus::desktop::{DesktopContext, use_window};
 use dioxus::prelude::*;
+#[cfg(windows)]
 use tokio::sync::oneshot;
 use vpnte_base::ErrorKind;
 
@@ -13,10 +16,12 @@ use super::actions::Actions;
 use super::api::use_servers_api;
 use crate::pages::{Page, use_nav};
 use crate::t;
+#[cfg(windows)]
 use crate::tray::show_window;
 use crate::widgets::{Button, ButtonKind, UiError};
 
 /// How long the hidden window needs to leave the screen before it is read (DWM animation).
+#[cfg(windows)]
 const HIDE_SETTLE: Duration = Duration::from_millis(350);
 
 /// Mount once under the shell (the root's overlays): each link Windows hands the app opens the
@@ -94,19 +99,27 @@ enum Source {
 #[component]
 pub(crate) fn AddSources() -> Element {
     let actions = use_context::<Actions>();
+    #[cfg(windows)]
     let desktop = use_window();
     let f = actions.store.add.read();
     let off = f.busy || f.reading;
     drop(f);
     let button = |source: Source, label: String, title: String| {
-        let (actions, desktop) = (actions.clone(), desktop.clone());
+        let actions = actions.clone();
+        #[cfg(windows)]
+        let click = {
+            let desktop = desktop.clone();
+            move |_| fill(&actions, desktop.clone(), source)
+        };
+        #[cfg(not(windows))]
+        let click = move |_| fill(&actions, source);
         rsx! {
             Button {
                 kind: ButtonKind::Ghost,
                 small: true,
                 disabled: off,
                 title,
-                onclick: move |_| fill(&actions, desktop.clone(), source),
+                onclick: click,
                 {label}
             }
         }
@@ -124,7 +137,7 @@ pub(crate) fn AddSources() -> Element {
 
 /// Reads `source` in the page's scope (the dialog may close meanwhile) and puts the text into the
 /// draft; a dismissed dialog changes nothing, a failure shows under the field.
-fn fill(actions: &Actions, desktop: DesktopContext, source: Source) {
+fn fill(actions: &Actions, #[cfg(windows)] desktop: DesktopContext, source: Source) {
     let mut form = actions.store.add;
     if form.peek().reading || form.peek().busy {
         return;
@@ -136,6 +149,11 @@ fn fill(actions: &Actions, desktop: DesktopContext, source: Source) {
             Source::Clipboard => api.read_clipboard().await.map(Some),
             Source::File => api.read_key_file().await,
             Source::QrFile => api.scan_qr_file().await,
+            #[cfg(not(windows))]
+            Source::QrScreen => Err(vpnte_base::AppError::conflict(vpnte_base::Msg::new(
+                "ui.helper.notInVersion",
+            ))),
+            #[cfg(windows)]
             Source::QrScreen => {
                 // Our own window would cover what the user wants read; it comes back as soon as
                 // the screen is read, not after the slower decoding.

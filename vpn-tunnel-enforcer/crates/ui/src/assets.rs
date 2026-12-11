@@ -7,8 +7,9 @@
 use std::borrow::Cow;
 use std::path::Path;
 
+#[cfg(windows)]
 use dioxus::desktop::wry::WebViewId;
-use dioxus::desktop::wry::http::{Request, Response, StatusCode, header};
+use http::{Request, Response, StatusCode, header};
 use include_dir::{Dir, File, include_dir};
 use vpnte_base::i18n::Lang;
 
@@ -94,7 +95,13 @@ fn mime(path: &Path) -> &'static str {
 }
 
 /// `Config::with_custom_protocol("app", serve)`. Runs on the UI thread, so it only borrows.
+#[cfg(windows)]
 pub fn serve(_id: WebViewId, req: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
+    serve_request(req)
+}
+
+/// Resolves an embedded request without a native WebView.
+pub fn serve_request(req: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
     let path = req.uri().path();
     let response = match resolve(path) {
         Some(file) => Response::builder()
@@ -230,7 +237,7 @@ mod tests {
             .uri(format!("{ORIGIN}{path}"))
             .body(Vec::new())
             .unwrap();
-        serve("main", req)
+        serve_request(req)
     }
 
     #[test]

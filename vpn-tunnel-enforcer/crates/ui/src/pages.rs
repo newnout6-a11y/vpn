@@ -3,7 +3,6 @@
 //! mounted.
 use dioxus::prelude::*;
 
-use crate::shell::WindowState;
 use crate::t;
 
 /// A page of the main window, in sidebar order.
@@ -251,7 +250,7 @@ impl Nav {
 
 /// Creates the navigation state on `start` and provides [`Nav`] as context; leaves (and
 /// forgets) advanced-only pages when advanced mode is switched off.
-pub(crate) fn use_nav_provider(start: Page, advanced: ReadSignal<bool>) -> Nav {
+pub fn use_nav_provider(start: Page, advanced: ReadSignal<bool>) -> Nav {
     let nav = use_context_provider(|| Nav {
         state: Signal::new(NavState::new(start.allowed(*advanced.peek()))),
         advanced,
@@ -268,6 +267,33 @@ pub(crate) fn use_nav_provider(start: Page, advanced: ReadSignal<bool>) -> Nav {
 /// The [`Nav`] provided by the shell. Panics outside it, like `use_context`.
 pub fn use_nav() -> Nav {
     use_context::<Nav>()
+}
+
+/// Live state of the main window, in context under the shell.
+#[derive(Clone, Copy, PartialEq)]
+pub struct WindowState {
+    pub(crate) minimized: Signal<bool>,
+    pub(crate) maximized: Signal<bool>,
+    /// `document.hidden`: the tray hides the window together with the WebView.
+    pub(crate) page_hidden: Signal<bool>,
+    pub(crate) focused: Signal<bool>,
+}
+
+impl WindowState {
+    /// Neither minimised nor hidden (subscribes the caller).
+    pub fn visible(&self) -> bool {
+        !*self.minimized.read() && !*self.page_hidden.read()
+    }
+
+    /// Maximised (subscribes the caller).
+    pub fn maximized(&self) -> bool {
+        *self.maximized.read()
+    }
+
+    /// The window is active (its WebView has the focus; subscribes the caller).
+    pub fn focused(&self) -> bool {
+        *self.focused.read()
+    }
 }
 
 /// The page a component belongs to, provided by the page host around each page.
@@ -347,7 +373,7 @@ impl std::fmt::Debug for PageRegistry {
 /// The page area: each mounted page in its own `<main>`; hidden pages keep their state under
 /// `display: none` and `aria-hidden`, the shown page plays its [`Entry`].
 #[component]
-pub(crate) fn PageHost(registry: PageRegistry) -> Element {
+pub fn PageHost(registry: PageRegistry) -> Element {
     let nav = use_nav();
     let current = nav.current();
     rsx! {

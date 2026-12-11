@@ -9,6 +9,7 @@ use dioxus::desktop::{DesktopContext, use_window, use_wry_event_handler};
 use dioxus::html::input_data::MouseButton;
 use dioxus::prelude::*;
 
+pub use crate::pages::WindowState;
 use crate::pages::{Page, PageHost, PageRegistry, nav_number, use_nav, use_nav_provider};
 use crate::t;
 use crate::widgets::Toasts;
@@ -63,33 +64,6 @@ pub fn Shell(props: ShellProps) -> Element {
                 {props.toasts}
             }
         }
-    }
-}
-
-/// Live state of the main window, in context under the shell.
-#[derive(Clone, Copy, PartialEq)]
-pub struct WindowState {
-    minimized: Signal<bool>,
-    maximized: Signal<bool>,
-    /// `document.hidden`: the tray hides the window together with the WebView.
-    page_hidden: Signal<bool>,
-    focused: Signal<bool>,
-}
-
-impl WindowState {
-    /// Neither minimised nor hidden (subscribes the caller).
-    pub fn visible(&self) -> bool {
-        !*self.minimized.read() && !*self.page_hidden.read()
-    }
-
-    /// Maximised (subscribes the caller).
-    pub fn maximized(&self) -> bool {
-        *self.maximized.read()
-    }
-
-    /// The window is active (its WebView has the focus; subscribes the caller).
-    pub fn focused(&self) -> bool {
-        *self.focused.read()
     }
 }
 

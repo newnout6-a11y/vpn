@@ -8,27 +8,38 @@
 //! ([`TrayExtras`]): in "Always" the paused menu turns "Always" off, and an offered app version
 //! gets a line that opens the window. A [`WindowBell`] among the root's contexts lets any thread
 //! show or hide the window without the VirtualDom (a later launch, a toast click, the installer).
+#[cfg(windows)]
 mod bell;
+#[cfg(windows)]
 mod demo;
+#[cfg(windows)]
 mod host;
+#[cfg(windows)]
 mod icon;
 mod model;
+#[cfg(windows)]
 mod native;
 
+#[cfg(windows)]
 pub use bell::WindowBell;
+#[cfg(windows)]
 pub use demo::{DemoTray, data_uri};
+#[cfg(windows)]
 pub use host::{QuitMode, TrayApi, TrayContext, TrayHost, hide_to_tray, show_window};
+#[cfg(windows)]
 pub(crate) use host::{WindowLost, set_webview_hidden};
+#[cfg(windows)]
 pub use icon::{TrayIcons, base_icon, ico_entries, tray_icon_size, variant, variant_png};
 pub use model::{
     Badge, CloseAction, ProxyStatus, TOOLTIP_MAX, Transition, TrayExtras, TrayItem, TrayItemId,
     TrayModel, TrayState, TrayStatus, TunnelState, fit_tooltip, format_speed,
 };
+#[cfg(windows)]
 pub use native::{
     Changes, Differ, NativeCalls, NativeReport, NativeTray, Rendered, SPEED_REFRESH, UPDATE_MENU_ID,
 };
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use vpnte_base::Msg;
     use vpnte_base::i18n::Lang;

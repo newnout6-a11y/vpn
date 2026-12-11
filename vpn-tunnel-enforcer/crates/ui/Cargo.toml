@@ -9,11 +9,9 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
-dioxus.workspace = true
 fastrand.workspace = true
 futures-util.workspace = true
-# tray: decodes the app icon and draws the status badges (dioxus-desktop already builds image 0.25)
-image = { version = "0.25.10", default-features = false, features = ["png"] }
+http = "1"
 # frame: the embedded assets directory
 include_dir = "0.7.4"
 jiff.workspace = true
@@ -24,6 +22,20 @@ tokio-util.workspace = true
 tracing.workspace = true
 vpnte-base.workspace = true
 vpnte-view.workspace = true
+
+# Only Windows builds launch the WebView2 host. Linux can exercise the same
+# VirtualDom, page models, event handlers and embedded assets without GTK.
+[target.'cfg(not(windows))'.dependencies]
+dioxus = { version = "=0.7.10", default-features = false, features = ["macro", "html", "signals", "hooks", "document"] }
+
+[target.'cfg(not(windows))'.dev-dependencies]
+# Desktop normally enables the serialized mouse events used in component tests.
+dioxus-html = { version = "=0.7.10", features = ["serialize"] }
+
+[target.'cfg(windows)'.dependencies]
+dioxus.workspace = true
+# tray: decodes the app icon and draws the status badges (dioxus-desktop already builds image 0.25)
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 # frame: WebView2 settings, at the versions wry builds
 webview2-com = "0.38"
 windows.workspace = true

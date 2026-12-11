@@ -1,6 +1,8 @@
 //! UI language: the reactive [`LANG`] signal, the [`t!`](crate::t) macro and [`tr`] on top of
 //! `vpnte_base::i18n`, and the registration of every locale layer.
-use std::sync::{Once, OnceLock};
+use std::sync::Once;
+#[cfg(windows)]
+use std::sync::OnceLock;
 
 use dioxus::prelude::*;
 use vpnte_base::Msg;
@@ -9,18 +11,28 @@ pub use vpnte_base::i18n::Lang;
 /// The current UI language. Every `t!` / [`tr`] caller re-renders when it changes.
 pub static LANG: GlobalSignal<Lang> = Signal::global(initial);
 
+#[cfg(windows)]
 static INITIAL: OnceLock<Lang> = OnceLock::new();
 
 /// The language of the first frame (from [`crate::launch::LaunchOptions`]).
+#[cfg(windows)]
 pub(crate) fn set_initial(lang: Lang) {
     let _ = INITIAL.set(lang);
 }
 
+// No OS language provider in a headless document. Tests can still switch LANG.
+#[cfg(not(windows))]
+fn initial() -> Lang {
+    Lang::En
+}
+
+#[cfg(windows)]
 fn initial() -> Lang {
     INITIAL.get().copied().unwrap_or_else(os_lang)
 }
 
 /// The Windows display language: Russian → `ru`, anything else → `en`.
+#[cfg(windows)]
 pub fn os_lang() -> Lang {
     // SAFETY: no arguments and no preconditions.
     let id = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
@@ -88,6 +100,7 @@ macro_rules! t {
 
 /// Keeps `<html lang>` equal to [`LANG`] (screen readers, hyphenation, `:lang()`). Called once by
 /// the frame root.
+#[cfg(windows)]
 pub(crate) fn use_lang_sync() {
     use_effect(|| {
         let code = LANG.read().code();
