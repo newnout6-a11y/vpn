@@ -250,6 +250,7 @@ impl<C: Coordinator, P: RotationProfiles> Rotation<C, P> {
     pub fn with_verdicts(self, verdicts: Arc<Verdicts>) -> Self;   // Reactions::verdicts(), see adaptive::reaction
     pub fn config(&self) -> RotationConfig;
     pub fn subscribe(&self) -> watch::Receiver<u64>;  // store generation: re-read config() (countdown, index)
+    pub fn while_idle<T>(&self, commit: impl FnOnce() -> AppResult<T>) -> AppResult<T>; // reserve a short local transfer; no calls back into rotation
     pub fn set_config(&self, patch: RotationPatch) -> AppResult<RotationConfig>;  // store write errors only
     pub async fn rotate(&self, trigger: RotationTrigger) -> RotationOutcome;     // single flight
     pub async fn run(&self, cancel: CancellationToken); // the timer task

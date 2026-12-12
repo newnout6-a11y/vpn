@@ -162,7 +162,12 @@ pub async fn set_rotation(shared: &Arc<Shared>, patch: ui::RotationPatch) -> App
         }),
         profile_ids: None,
     };
-    blocking(move || auto.rotation.set_config(patch).map(drop)).await
+    let shared = shared.clone();
+    detached(async move {
+        let _writes = shared.writes.lock().await;
+        blocking(move || auto.rotation.set_config(patch).map(drop)).await
+    })
+    .await
 }
 
 /// Adds `id` to the rotation list (at the end) or removes it.
@@ -172,17 +177,24 @@ pub async fn set_rotation_profile(
     included: bool,
 ) -> AppResult<()> {
     let auto = automation(shared)?;
-    blocking(move || {
-        let mut ids = auto.rotation.config().profile_ids;
-        ids.retain(|p| *p != id);
-        if included {
-            ids.push(id);
-        }
-        let patch = Patch {
-            profile_ids: Some(ids),
-            ..Patch::default()
-        };
-        auto.rotation.set_config(patch).map(drop)
+    let shared = shared.clone();
+    detached(async move {
+        // Read-modify-write under the same owner as a v2 replacement or a
+        // second click. Do not resurrect an old list after import.
+        let _writes = shared.writes.lock().await;
+        blocking(move || {
+            let mut ids = auto.rotation.config().profile_ids;
+            ids.retain(|p| *p != id);
+            if included {
+                ids.push(id);
+            }
+            let patch = Patch {
+                profile_ids: Some(ids),
+                ..Patch::default()
+            };
+            auto.rotation.set_config(patch).map(drop)
+        })
+        .await
     })
     .await
 }

@@ -238,6 +238,7 @@ impl TunnelOps for TunnelService {
         let session = self.lifecycle.session();
         let snapshot = self.lifecycle.snapshot();
         let pause = self.lifecycle.kill_switch();
+        let rotation = self.automation.rotation.clone();
         let changed = next != expected;
         let result = self
             .lifecycle
@@ -255,7 +256,7 @@ impl TunnelOps for TunnelService {
                         "app.settings.transfer.disconnect",
                     )));
                 }
-                guard.apply_transfer(&expected, &next, publish)
+                rotation.while_idle(|| guard.apply_transfer(&expected, &next, publish))
             })
             .await?;
         if result.is_ok() {

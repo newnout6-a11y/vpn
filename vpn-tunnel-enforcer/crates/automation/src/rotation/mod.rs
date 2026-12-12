@@ -205,6 +205,19 @@ impl<C: Coordinator, P: RotationProfiles> Rotation<C, P> {
         self.store.subscribe()
     }
 
+    /// A short local network-settings transaction is incompatible with a
+    /// selection using a profile snapshot from before the transaction.
+    /// No waits on a running rotation; the caller can retry when it finishes.
+    /// The callback must not call back into rotation or start a probe.
+    pub fn while_idle<T>(&self, commit: impl FnOnce() -> AppResult<T>) -> AppResult<T> {
+        let busy = || vpnte_base::AppError::conflict(Msg::new("automation.rotation.busy"));
+        let slot = self.in_flight.try_lock().ok_or_else(busy)?;
+        if slot.is_some() {
+            return Err(busy());
+        }
+        commit()
+    }
+
     /// Applies a patch. An unchanged result is a no-op (the rotation in flight and the countdown
     /// are kept); a real change cancels the rotation in flight and restarts the countdown.
     /// Enabling with an empty list seeds it with every usable profile.
@@ -285,10 +298,14 @@ impl<C: Coordinator, P: RotationProfiles> Rotation<C, P> {
     pub async fn rotate(&self, trigger: RotationTrigger) -> RotationOutcome {
         let token = CancellationToken::new();
         {
-            let mut slot = self.in_flight.lock();
+            let busy = || RotationOutcome::NotStarted {
+                reason: Msg::new("automation.rotation.busy"),
+            };
+            let Some(mut slot) = self.in_flight.try_lock() else {
+                return busy();
+            };
             if slot.is_some() {
-                let reason = Msg::new("automation.rotation.busy");
-                return RotationOutcome::NotStarted { reason };
+                return busy();
             }
             *slot = Some(token.clone());
         }

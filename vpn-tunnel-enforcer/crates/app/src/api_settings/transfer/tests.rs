@@ -505,3 +505,34 @@ fn untrusted_exception_labels_and_program_paths_are_refused_before_disk_access()
     let row = json!({"type":"ip","id":"test","value":"192.0.2.30","label":"Allowed"});
     assert!(policy::plan(&old, &json!({"level":"off","exceptions":[row,row]}), false).is_err());
 }
+
+#[tokio::test]
+async fn a_queued_theme_choice_is_rechecked_after_a_replacement() {
+    let app = App::new();
+    let selected = app.preview(&all()).await;
+    app.api
+        .apply_config_import(selected.id, vec![Part::Themes], ImportMode::Replace)
+        .await
+        .unwrap();
+    let shared = app.api.0.clone();
+    let held = shared.writes.lock().await;
+    let waiting = super::super::actions::set_theme(&shared, "user-theme".into());
+    tokio::pin!(waiting);
+    tokio::select! {
+        biased;
+        _=&mut waiting => panic!("the settings writer is still owned"),
+        ()=tokio::task::yield_now()=>()
+    }
+    // The existing owner removes a custom theme in the meantime.
+    shared
+        .backend
+        .themes
+        .update(|themes| themes.custom_themes.clear())
+        .unwrap();
+    drop(held);
+    assert!(matches!(waiting.await,Err(e) if e.kind==ErrorKind::Validation));
+    assert_ne!(
+        shared.backend.settings.read(|s| s.active_theme_id.clone()),
+        "user-theme"
+    );
+}

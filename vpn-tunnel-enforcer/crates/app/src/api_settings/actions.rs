@@ -34,10 +34,12 @@ pub async fn set_theme(shared: &Arc<Shared>, id: String) -> AppResult<Theme> {
     let shared = shared.clone();
     detached(async move {
         let backend = &shared.backend;
+        // An import may remove the selected custom theme while this action
+        // waits in the settings lane. Validate the id after taking that lane.
+        let _writes = shared.writes.lock().await;
         if !backend.themes.read(|t| theme_exists(t, &id)) {
             return Err(AppError::validation(Msg::new("app.settings.themeUnknown")));
         }
-        let _writes = shared.writes.lock().await;
         backend
             .settings
             .update(|s| s.active_theme_id = id.clone())?;

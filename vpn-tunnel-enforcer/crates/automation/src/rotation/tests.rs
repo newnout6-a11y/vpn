@@ -788,3 +788,31 @@ fn stored_rotation_cursor_survives_dedup_without_changing_defaults() {
         RotationConfig::default()
     );
 }
+
+#[tokio::test]
+async fn config_commit_and_an_inflight_choice_are_mutually_exclusive() {
+    let fx = fixture(&["a", "b"], 0, RotationOrder::Sequential);
+    let rotation = fx.rotation.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (resume, hold) = std::sync::mpsc::channel();
+    let job = tokio::task::spawn_blocking(move || {
+        rotation.while_idle(|| {
+            tx.send(()).unwrap();
+            hold.recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            Ok(())
+        })
+    });
+    rx.await.unwrap();
+    assert!(matches!(
+        fx.rotation.rotate(RotationTrigger::User).await,
+        RotationOutcome::NotStarted { .. }
+    ));
+    resume.send(()).unwrap();
+    job.await.unwrap().unwrap();
+    assert!(fx.profiles.probes.lock().is_empty());
+    *fx.rotation.in_flight.lock() = Some(CancellationToken::new());
+    assert!(fx.rotation.while_idle(|| Ok(())).is_err());
+    *fx.rotation.in_flight.lock() = None;
+    assert_eq!(fx.rotation.while_idle(|| Ok(7)).unwrap(), 7);
+}
