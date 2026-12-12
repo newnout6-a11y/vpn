@@ -17,6 +17,7 @@ use vpnte_probes::speedtest::{
 };
 use vpnte_tunnel::api::TunStatus;
 use vpnte_tunnel::fsm::TunnelSnapshot;
+use vpnte_tunnel::lifecycle::SessionView;
 use vpnte_ui::availability::{
     AvailabilityState, DnsStage, GeoInfo, HttpStage, PathReport, PathSource as UiSource,
     RoutingReport, RoutingVerdict, TcpStage, TlsStage, UrlCheck, UrlVerdict,
@@ -41,13 +42,22 @@ pub(super) fn spawn(shared: &Arc<Shared>) {
     };
     let status = tunnel.runtime_status();
     let snapshot = tunnel.snapshot();
+    // The lifecycle can release the session after the last status and FSM
+    // push. That alone changes the Speed page's "reconnecting" hold.
+    let session = tunnel.session();
     let checks = shared.url_checks.subscribe();
     let tests = shared.speed_tests.subscribe();
     let stop = shared.backend.shutdown.child_token();
     let shared = shared.clone();
-    tokio::spawn(follow(status, snapshot, checks, tests, stop, move || {
-        shared.publish()
-    }));
+    tokio::spawn(follow(
+        status,
+        snapshot,
+        session,
+        checks,
+        tests,
+        stop,
+        move || shared.publish(),
+    ));
 }
 
 /// The loop of [`spawn`]: `publish` after every status, connection state or history change
@@ -57,6 +67,7 @@ pub(super) fn spawn(shared: &Arc<Shared>) {
 pub(super) async fn follow(
     mut status: watch::Receiver<TunStatus>,
     mut snapshot: watch::Receiver<TunnelSnapshot>,
+    mut session: watch::Receiver<Option<SessionView>>,
     mut checks: watch::Receiver<u64>,
     mut tests: watch::Receiver<u64>,
     stop: CancellationToken,
@@ -68,6 +79,7 @@ pub(super) async fn follow(
             () = stop.cancelled() => return,
             changed = status.changed() => changed,
             changed = snapshot.changed() => changed,
+            changed = session.changed() => changed,
             changed = checks.changed() => changed,
             changed = tests.changed() => changed,
         };
@@ -80,6 +92,7 @@ pub(super) async fn follow(
         }
         status.mark_unchanged();
         snapshot.mark_unchanged();
+        session.mark_unchanged();
         checks.mark_unchanged();
         tests.mark_unchanged();
         publish();

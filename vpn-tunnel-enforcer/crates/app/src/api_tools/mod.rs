@@ -61,6 +61,8 @@ pub(crate) struct Shared {
     pub reader: Arc<IpReader>,
     pub availability: watch::Sender<AvailabilityState>,
     pub speed: watch::Sender<SpeedTestState>,
+    /// Actions and the paced pump may publish from different threads.
+    projection: parking_lot::Mutex<()>,
     /// Another VPN's tunnel on this PC (the adapter table; a fake in tests).
     pub foreign: Arc<dyn ForeignVpn>,
     /// That tunnel carries the default route, as last scanned: a direct run measures it (b6).
@@ -77,6 +79,7 @@ impl Shared {
             reader: Arc::new(IpReader::new()),
             availability: watch::Sender::new(AvailabilityState::default()),
             speed: watch::Sender::new(SpeedTestState::default()),
+            projection: parking_lot::Mutex::new(()),
             foreign,
             other_vpn: watch::Sender::new(false),
             backend,
@@ -110,6 +113,9 @@ impl Shared {
 
     /// Re-projects both snapshots and sends the ones that changed.
     pub fn publish(&self) {
+        // Keep the read and both sends in order. A slow old snapshot must
+        // not overwrite a completed check or resurrect a cleared history.
+        let _projection = self.projection.lock();
         let running = self.session().is_ok_and(|s| s.running());
         let availability = project::availability_state(running, &self.url_checks);
         self.availability

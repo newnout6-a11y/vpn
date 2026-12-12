@@ -504,6 +504,7 @@ async fn progress_frames_reach_the_page_paced() {
 async fn check_results_reach_the_pages_paced() {
     let (_status, status) = watch::channel(TunStatus::default());
     let (_snapshot, snapshot) = watch::channel(TunnelSnapshot::default());
+    let (_session, session) = watch::channel(None);
     let (checks, checks_seen) = watch::channel(0u64);
     let (_tests, tests) = watch::channel(0u64);
     let stop = CancellationToken::new();
@@ -512,6 +513,7 @@ async fn check_results_reach_the_pages_paced() {
     let task = tokio::spawn(super::super::project::follow(
         status,
         snapshot,
+        session,
         checks_seen,
         tests,
         stop.clone(),
@@ -536,6 +538,32 @@ async fn check_results_reach_the_pages_paced() {
     }
     let last = pushes.last().map(|t| *t - start);
     assert!(last >= Some(Duration::from_millis(950)), "{last:?}");
+}
+
+/// Session publication is independent of changes to status and the FSM.
+#[tokio::test(start_paused = true)]
+async fn a_session_alone_pushes_and_releases_the_speed_test_hold() {
+    let (_dir, tunnel, shared) = shared("tools-session-only");
+    let mut speed = SpeedTest(shared).state();
+    assert!(speed.borrow().hold.is_none());
+    let within = Duration::from_secs(3);
+    tunnel.session.send_replace(session("a", 1));
+    tokio::time::timeout(
+        within,
+        speed.wait_for(|s| {
+            s.hold
+                .as_ref()
+                .is_some_and(|m| m.key == "probes.speed.hold.reconnecting")
+        }),
+    )
+    .await
+    .expect("a held session was pushed")
+    .expect("open");
+    tunnel.session.send_replace(None);
+    tokio::time::timeout(within, speed.wait_for(|s| s.hold.is_none()))
+        .await
+        .expect("releasing the session clears the hold")
+        .expect("open");
 }
 
 /// b1: the page follows the connection state: a session the lifecycle holds while its engine
