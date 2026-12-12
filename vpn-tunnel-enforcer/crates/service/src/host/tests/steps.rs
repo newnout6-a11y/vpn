@@ -30,7 +30,7 @@ async fn next_status(c: &mut Raw) -> crate::proto::StatusWire {
 /// The connected client owns the runtime's session (as after his start).
 fn own(h: &Harness) {
     let user = h.host.controller.lock().as_ref().map(|(_, u)| u.clone());
-    *h.host.session_user.lock() = user;
+    h.host.set_session_user(user);
 }
 
 #[tokio::test]
@@ -102,12 +102,15 @@ async fn asked(c: &mut Raw, id: u64) -> Option<OpSteps> {
 #[tokio::test]
 async fn another_users_steps_never_reach_this_client() {
     let h = harness();
-    *h.host.session_user.lock() = Some("S-1-5-21-1-2-3-1002".into());
+    h.host.set_session_user(Some("S-1-5-21-1-2-3-1002".into()));
     h.runtime
         .status
         .send_modify(|s| s.steps = Some(with_steps(1)));
     let mut c = Raw::open(&h).await;
-    assert!(h.host.session_user.lock().is_none(), "the Hello ended it");
+    assert!(
+        h.host.session_user.lock().user().is_none(),
+        "the Hello ended it"
+    );
     c.send(2, Request::Steps).await;
     let _ = c.answer(2).await;
     assert_eq!(asked(&mut c, 3).await, None, "nobody's session");

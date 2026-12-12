@@ -72,8 +72,8 @@ async fn update_needs_no_slot_and_never_ends_another_users_session() {
         .await
         .expect("same user, first frame");
     // Another Windows user's session: never the asker's.
-    let mine = h.host.session_user.lock().clone();
-    *h.host.session_user.lock() = Some("S-1-5-21-0-0-0-1001".into());
+    let mine = h.host.session_user.lock().user().map(str::to_owned);
+    h.host.set_session_user(Some("S-1-5-21-0-0-0-1001".into()));
     connect(&h).await.call(take()).await.expect("take");
     let own: Vec<bool> = desk
         .asks
@@ -87,6 +87,6 @@ async fn update_needs_no_slot_and_never_ends_another_users_session() {
     // The judge reads the session's user when it is called, not when the ask came.
     let judge = desk.last.lock().clone().expect("judge");
     assert!(!judge());
-    *h.host.session_user.lock() = mine;
+    h.host.set_session_user(mine);
     assert!(judge(), "the asker's session again");
 }

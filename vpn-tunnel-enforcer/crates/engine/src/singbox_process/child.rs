@@ -338,20 +338,75 @@ fn pump<R: AsyncRead + Unpin + Send + 'static>(pipe: R, out: Arc<Output>) -> Joi
     })
 }
 
-/// Opens `<dir>/<stem>.log` for a new engine session: the previous session's file becomes the
-/// previous generation first (`<stem>.1.log`), so `<stem>.log` is always the current session.
-fn open_session_log(dir: &Path, stem: &str) -> Option<RotatingFile> {
-    let current = dir.join(format!("{stem}.log"));
-    if std::fs::metadata(&current).is_ok_and(|m| m.len() > 0) {
-        // A writer still alive from the previous session notices the move within a second and
-        // reopens `<stem>.log`; until then its lines land in the previous generation.
-        if let Err(err) = std::fs::rename(&current, dir.join(format!("{stem}.1.log"))) {
-            tracing::warn!(error = %err, stem, "engine log rotation at start failed");
-        }
+/// Process-local proof that a new engine log has been opened in this directory
+/// since observation began. Never made from a timestamp or a pre-existing path.
+/// The service creates a fresh observer when the session changes Windows user.
+pub struct SessionLogs {
+    dir: std::path::PathBuf,
+    files: Mutex<std::collections::BTreeMap<String, Arc<LogOpen>>>,
+}
+
+#[derive(Default)]
+struct LogOpen {
+    token: Arc<()>,
+    ready: AtomicBool,
+}
+
+static OBSERVERS: Mutex<Vec<std::sync::Weak<SessionLogs>>> = Mutex::new(Vec::new());
+
+impl SessionLogs {
+    pub fn observe(dir: std::path::PathBuf) -> Arc<Self> {
+        let logs = Arc::new(Self {
+            dir,
+            files: Mutex::default(),
+        });
+        let mut observers = OBSERVERS.lock();
+        observers.retain(|w| w.strong_count() > 0);
+        observers.push(Arc::downgrade(&logs));
+        logs
     }
-    RotatingFile::engine(dir, stem)
+
+    /// An opaque identity, comparable with `Arc::ptr_eq`. No identity while
+    /// opening, after uncertain rotation, or for a stem never started here.
+    pub fn current(&self, stem: &str) -> Option<Arc<()>> {
+        let files = self.files.lock();
+        let file = files.get(stem)?;
+        file.ready
+            .load(Ordering::Acquire)
+            .then(|| file.token.clone())
+    }
+
+    fn begin(dir: &Path, stem: &str) -> Arc<LogOpen> {
+        let file = Arc::new(LogOpen::default());
+        for logs in OBSERVERS.lock().iter().filter_map(std::sync::Weak::upgrade) {
+            if logs.dir == dir {
+                logs.files.lock().insert(stem.to_owned(), file.clone());
+            }
+        }
+        file
+    }
+}
+
+/// Opens `<dir>/<stem>.log` for a new engine session. Rotate as before, but
+/// grant readers a token only if no lines from the old file could remain.
+fn open_session_log(dir: &Path, stem: &str) -> Option<RotatingFile> {
+    // Revoke before rotation. No observer lock is held over filesystem work.
+    let opening = SessionLogs::begin(dir, stem);
+    let current = dir.join(format!("{stem}.log"));
+    let fresh = match std::fs::metadata(&current) {
+        Err(err) => err.kind() == io::ErrorKind::NotFound,
+        Ok(m) if m.len() == 0 => true,
+        Ok(_) => std::fs::rename(&current, dir.join(format!("{stem}.1.log")))
+            .inspect_err(
+                |err| tracing::warn!(error = %err, stem, "engine log rotation at start failed"),
+            )
+            .is_ok(),
+    };
+    let writer = RotatingFile::engine(dir, stem)
         .inspect_err(|err| tracing::warn!(error = %err, stem, "engine log unavailable"))
-        .ok()
+        .ok()?;
+    opening.ready.store(fresh, Ordering::Release);
+    Some(writer)
 }
 
 /// How to start one engine process.
@@ -670,3 +725,53 @@ pub(crate) async fn run_once<S: AsRef<OsStr>>(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod observed_logs {
+    use super::*;
+    use crate::test_support::TempDir;
+
+    #[test]
+    fn a_new_session_without_xray_never_inherits_its_file() {
+        let d = TempDir::new("new-log-owner");
+        let old = SessionLogs::observe(d.path().to_owned());
+        let xray = open_session_log(d.path(), "xray-b").expect("old Xray B");
+        xray.write_line("old session").expect("old line");
+        drop(xray);
+        assert!(old.current("xray-b").is_some());
+        let new = SessionLogs::observe(d.path().to_owned());
+        drop(open_session_log(d.path(), "sing-box").expect("new sing-box"));
+        assert!(new.current("sing-box").is_some());
+        assert!(new.current("xray-b").is_none());
+        let xray = open_session_log(d.path(), "xray-b").expect("new Xray B");
+        let first = new.current("xray-b").expect("opened for this owner");
+        xray.write_line("new session").expect("new line");
+        drop(xray);
+        assert!(
+            std::fs::read_to_string(d.path().join("xray-b.1.log"))
+                .expect("previous")
+                .contains("old session")
+        );
+        assert!(
+            !std::fs::read_to_string(d.path().join("xray-b.log"))
+                .expect("current")
+                .contains("old session")
+        );
+        drop(open_session_log(d.path(), "xray-b").expect("same filename again"));
+        let next = new.current("xray-b").expect("new file");
+        assert!(!Arc::ptr_eq(&first, &next));
+    }
+
+    #[test]
+    fn uncertain_rotation_does_not_issue_a_read_token() {
+        let d = TempDir::new("unavailable-rotation");
+        let observer = SessionLogs::observe(d.path().to_owned());
+        let first = open_session_log(d.path(), "xray-a").expect("first");
+        first.write_line("previous session").expect("line");
+        drop(first);
+        assert!(observer.current("xray-a").is_some());
+        std::fs::create_dir(d.path().join("xray-a.1.log")).expect("occupied previous name");
+        drop(open_session_log(d.path(), "xray-a").expect("writing remains best effort"));
+        assert!(observer.current("xray-a").is_none());
+    }
+}

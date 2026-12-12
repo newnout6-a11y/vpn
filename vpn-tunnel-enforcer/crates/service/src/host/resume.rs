@@ -33,7 +33,7 @@ impl Host {
     /// `client` started `start`: kept for a resume.
     pub(super) fn remember(&self, client: &ClientInfo, start: &TunnelStart) {
         // Publish the live takeover key only once the runtime committed this upstream.
-        *self.session_user.lock() = Some(client.user.clone());
+        self.set_session_user(Some(client.user.clone()));
         *self.upstream.lock() = Some(upstream_of(start));
         if let Some(path) = self.memory.get() {
             let mut start = start.clone();
@@ -53,7 +53,7 @@ impl Host {
     /// take-over key and the remembered start follow it, so a resume brings back what runs now
     /// and the app's take-over names that server (fixfollow-b1).
     pub(super) fn follow_adaptive(&self, client: &ClientInfo, restart: &AdaptiveRestart) {
-        if self.session_user.lock().as_deref() != Some(client.user.as_str()) {
+        if self.session_user.lock().user() != Some(client.user.as_str()) {
             return;
         }
         if let Some(server) = &restart.server {
@@ -104,7 +104,7 @@ impl Host {
             let _state = self.state.lock().await;
             self.deps.inputs.set(&kept.start.routing, level, &kept.user);
         }
-        *self.session_user.lock() = Some(kept.user.clone());
+        self.set_session_user(Some(kept.user.clone()));
         *self.upstream.lock() = Some(upstream_of(&kept.start));
         let req = start_request(&kept.start, level);
         match self.deps.runtime.start(req, cancel).await {

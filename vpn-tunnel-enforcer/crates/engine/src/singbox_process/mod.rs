@@ -23,7 +23,7 @@ mod tests;
 
 use crate::pin::NotPinned;
 use child::{EngineChild, Scrubber, Spec, exited};
-pub use child::{ExitInfo, GRACEFUL_STOP, KILL_CODE};
+pub use child::{ExitInfo, GRACEFUL_STOP, KILL_CODE, SessionLogs};
 
 /// Emitted by `Box.Start()` after every start stage, e.g.
 /// `+0300 2026-09-02 10:54:30 INFO sing-box started (0.40s)` (not `sing-box pre-started (`).

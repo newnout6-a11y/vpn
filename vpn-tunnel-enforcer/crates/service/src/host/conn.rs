@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use vpnte_base::ErrorKind;
 use vpnte_probes::leak::SelfTestResult;
 
+use super::engine_log::LogPermit;
 use super::{HELLO_TIMEOUT, Host};
 use crate::pipe::{ClientInfo, ident};
 use crate::proto::frame::{self, FrameError};
@@ -22,7 +23,8 @@ use crate::proto::{
     TunnelEventWire, WireError, negotiate,
 };
 
-type Pending = Pin<Box<dyn Future<Output = (u64, Result<Reply, WireError>)> + Send>>;
+type Pending =
+    Pin<Box<dyn Future<Output = (u64, Option<LogPermit>, Result<Reply, WireError>)> + Send>>;
 
 /// What the reader task hands over.
 enum Incoming {
@@ -225,11 +227,12 @@ async fn own_log(
     if !(host.deps.check)(&client) {
         return refuse(pipe, id, ErrorCode::Refused).await;
     }
+    let permit = engine.and_then(|log| host.log_permit(&client.user, log));
     let answer = match engine {
-        Some(log) => host.engine_log(&client, log).await,
+        Some(log) => host.engine_log(&client.user, log, permit.as_ref()).await,
         None => host.service_log(&client).await,
     };
-    let frame = match answer {
+    let frame = match host.check_log_reply(&client.user, permit.as_ref(), answer) {
         Ok(reply) => ServerFrame::Reply {
             id,
             reply: Box::new(reply),
@@ -445,8 +448,13 @@ async fn serve<W: AsyncWrite + Unpin>(
                         status.rx.mark_changed();
                     }
                     let (host, client, token) = (host.clone(), client.clone(), starts.clone());
+                    let permit = match &f.request {
+                        Request::EngineLog(log) => host.log_permit(&client.user, *log),
+                        _ => None,
+                    };
                     pending.push(Box::pin(async move {
-                        (f.id, host.handle(&client, f.request, &token).await)
+                        let reply = host.handle(&client, f.request, &token, permit.as_ref()).await;
+                        (f.id, permit, reply)
                     }));
                     true
                 }
@@ -461,10 +469,11 @@ async fn serve<W: AsyncWrite + Unpin>(
                 // Not even an id: not our protocol.
                 Some(Incoming::Bad(None)) | None => false,
             },
-            Some((id, result)) = pending.next(), if !pending.is_empty() => {
+            Some((id, permit, result)) = pending.next(), if !pending.is_empty() => {
                 let removing = matches!(result, Ok(Reply::Done { removing: true }));
                 let sent = if drain(&mut writer, &mut status, &mut events).await {
-                    let frame = match result {
+                    // The engine file's owner may have changed while earlier events drained.
+                    let frame = match host.check_log_reply(&client.user, permit.as_ref(), result) {
                         Ok(reply) => ServerFrame::Reply { id, reply: Box::new(status.reply(reply)) },
                         Err(error) => ServerFrame::Failed { id, error },
                     };

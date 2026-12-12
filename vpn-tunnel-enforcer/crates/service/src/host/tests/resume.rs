@@ -74,10 +74,7 @@ async fn a_restarted_service_resumes_the_kept_session_for_its_user() {
         matches!(&starts[..], [StartRequest { mode: vpnte_tunnel::api::Mode::LocalProxy { addr, .. }, .. }] if addr == "127.0.0.1:10808"),
         "{starts:?}"
     );
-    assert_eq!(
-        restarted.session_user.lock().as_deref(),
-        Some(user.as_str())
-    );
+    assert_eq!(restarted.session_user.lock().user(), Some(user.as_str()));
     let proxy = "127.0.0.1:10808".parse().expect("addr");
     assert_eq!(*restarted.upstream.lock(), Some((None, Some(proxy))));
 }
@@ -106,7 +103,7 @@ async fn refused_or_foreign_sessions_are_not_resumed() {
     refused.keep_sessions_in(path.clone());
     assert!(!refused.resume(CancellationToken::new()).await);
 
-    *h.host.session_user.lock() = Some(session.user.clone());
+    h.host.set_session_user(Some(session.user.clone()));
     h.host.admit("S-1-5-21-1-2-3-1002").await;
     assert!(kept(&h).is_none(), "another user's app forgets it");
     assert_eq!(h.runtime.stops.lock().len(), 1);

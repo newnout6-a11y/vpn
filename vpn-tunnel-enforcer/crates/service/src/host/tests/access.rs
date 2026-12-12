@@ -168,7 +168,7 @@ async fn status_stream_and_request_follow_the_same_owner() {
     for (id, own) in [(2, false), (3, true), (4, false)] {
         if id > 2 {
             let client = h.host.controller.lock().clone().expect("controller").1;
-            *h.host.session_user.lock() = own.then_some(client);
+            h.host.set_session_user(own.then_some(client));
             h.runtime.status.send_modify(|_| {});
         }
         let ServerFrame::Event { event } = c.next().await else {
@@ -225,7 +225,7 @@ async fn status_stream_and_request_follow_the_same_owner() {
 async fn a_failed_foreign_stop_preserves_ownership_and_releases_the_slot() {
     let h = harness();
     let old = "S-1-5-21-99-98-97-9999";
-    *h.host.session_user.lock() = Some(old.into());
+    h.host.set_session_user(Some(old.into()));
     *h.runtime.last_exit.lock() = Some(ExitInfo {
         at: 43,
         code: Some(0),

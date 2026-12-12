@@ -107,6 +107,12 @@ pub fn lines_for(dir: &Path, user: &str) -> io::Result<ServiceLogWire> {
     Ok(ServiceLogWire { lines, truncated })
 }
 
+/// The same service-private engine log directory used by the writer and reader.
+pub(crate) fn engine_dir() -> Option<PathBuf> {
+    let root = LOG.get()?.dir.parent()?;
+    Some(crate::paths::DataFiles::new(root).logs)
+}
+
 /// One engine log as `user` may read it (p-owner-logs O-4: the folder is SYSTEM and
 /// Administrators only): the current session's lines for the user whose session the engines run
 /// or ran last (`session`); nothing for anyone else, and nothing before [`init`].

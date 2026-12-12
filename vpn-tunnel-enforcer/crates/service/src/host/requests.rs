@@ -11,6 +11,7 @@ use vpnte_tunnel::api::{
 };
 
 use super::Host;
+use super::engine_log::LogPermit;
 use super::inputs::Offer;
 use crate::pipe::ClientInfo;
 use crate::proto::{
@@ -140,6 +141,7 @@ impl Host {
         client: &ClientInfo,
         request: Request,
         cancel: &CancellationToken,
+        log_permit: Option<&LogPermit>,
     ) -> Result<Reply, WireError> {
         let runtime = &self.deps.runtime;
         match request {
@@ -150,7 +152,7 @@ impl Host {
             )),
             Request::Start(start) => {
                 let (req, _offer) = self.prepare(client, &start).await?;
-                *self.session_user.lock() = Some(client.user.clone());
+                self.set_session_user(Some(client.user.clone()));
                 let receipt = runtime.start(req, cancel.clone()).await;
                 let receipt = receipt.map_err(tunnel_failed)?;
                 self.remember(client, &start);
@@ -158,7 +160,7 @@ impl Host {
             }
             Request::Restart(start) => {
                 let (req, _offer) = self.prepare(client, &start).await?;
-                *self.session_user.lock() = Some(client.user.clone());
+                self.set_session_user(Some(client.user.clone()));
                 let reason = "restart requested by the app".to_owned();
                 let opts = RestartOptions {
                     cancel: cancel.child_token(),
@@ -255,26 +257,9 @@ impl Host {
             Request::ForgetMe => self.forget(client).await,
             Request::Update(ask) => self.update(&client.user, ask).await,
             Request::ServiceLog => self.service_log(client).await,
-            Request::EngineLog(log) => self.engine_log(client, log).await,
+            Request::EngineLog(log) => self.engine_log(&client.user, log, log_permit).await,
             // The connection's status relay takes note of it (`conn`); nothing else changes.
             Request::Steps | Request::RuleProof => Ok(Reply::Done { removing: false }),
-        }
-    }
-
-    /// One engine log of the caller's own session (p-owner-logs O-4): the current file's tail
-    /// when the engines run or ran last for him, else nothing ([`crate::logs::engine_for`]).
-    pub(super) async fn engine_log(
-        &self,
-        client: &ClientInfo,
-        log: crate::proto::EngineLog,
-    ) -> Result<Reply, WireError> {
-        let owner = self.session_user.lock().clone();
-        let user = client.user.clone();
-        let read = move || crate::logs::engine_for(log, &user, owner.as_deref());
-        match tokio::task::spawn_blocking(read).await {
-            Ok(Ok(lines)) => Ok(Reply::EngineLog(lines)),
-            Ok(Err(err)) => Err(WireError::failed(&AppError::from(err))),
-            Err(err) => Err(WireError::failed(&AppError::internal(err))),
         }
     }
 
@@ -299,7 +284,7 @@ impl Host {
             return crate::logs::Owner::Busy;
         };
         let controller = controller.as_ref().map(|(_, user)| user.as_str());
-        crate::logs::owner_of(session.as_deref(), controller)
+        crate::logs::owner_of(session.user(), controller)
     }
 
     /// Removes the caller's SID; `removing` when he was the last user. The last user's leave first

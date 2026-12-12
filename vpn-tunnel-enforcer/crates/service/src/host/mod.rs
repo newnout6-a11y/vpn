@@ -23,6 +23,7 @@ use crate::update::{OwnSession, UpdateDesk};
 use crate::users::Users;
 
 mod conn;
+mod engine_log;
 mod inputs;
 pub mod killswitch;
 mod memory;
@@ -71,7 +72,7 @@ pub struct Host {
     unidentified: Arc<Semaphore>,
     /// The user whose start the runtime's last exit and fault belong to: nobody else reads them.
     /// Shared with the updater, which asks whose session it is right before it restarts.
-    session_user: Arc<Mutex<Option<String>>>,
+    session_user: Arc<Mutex<engine_log::SessionOwner>>,
     /// The upstream of the last start: `(server id, local proxy)`, for a take-over.
     upstream: Mutex<Option<(Option<String>, Option<SocketAddr>)>>,
     /// The last operation of another user's session that [`Host::admit`] ended, as `(seq,
@@ -128,7 +129,7 @@ impl Host {
             return Err(error);
         };
         let (owner, user) = (self.session_user.clone(), user.to_owned());
-        let own: OwnSession = Arc::new(move || owner.lock().as_deref() == Some(user.as_str()));
+        let own: OwnSession = Arc::new(move || owner.lock().user() == Some(user.as_str()));
         Ok(Reply::Update(desk.answer(ask, own).await))
     }
 
@@ -139,7 +140,7 @@ impl Host {
 
     /// Session ownership, separate from the pipe's controller slot.
     fn owns_status(&self, user: &str) -> bool {
-        self.session_user.lock().as_deref() == Some(user)
+        self.session_user.lock().user() == Some(user)
     }
 
     /// Exclude the last exit left by another user even after a new start acquires ownership.
@@ -152,7 +153,7 @@ impl Host {
     /// like its proven exit, and never the last operation of another user's session that
     /// [`Host::admit`] ended, which a start of his refused before its first step would inherit.
     fn steps_for(&self, user: &str, steps: &mut Option<OpSteps>) {
-        let own = self.session_user.lock().as_deref() == Some(user);
+        let own = self.session_user.lock().user() == Some(user);
         let ended = *self.ended_op.lock();
         let theirs = (steps.as_ref()).is_some_and(|op| Some((op.seq, op.started_at)) == ended);
         if !own || theirs {
@@ -163,7 +164,7 @@ impl Host {
     /// The latest self-test for `user`'s running TUN session; nobody else's (it names the
     /// machine's adapters and the session's exit address).
     fn self_test_for(&self, user: &str, tunnel: &StatusWire) -> Option<SelfTestResult> {
-        let own = self.session_user.lock().as_deref() == Some(user);
+        let own = self.session_user.lock().user() == Some(user);
         let tun = tunnel.running && tunnel.capture == Some(CaptureKind::Tun);
         if !(own && tun) {
             return None;
@@ -235,7 +236,7 @@ impl Host {
     /// keeps its block); the same user's app takes his over.
     /// False leaves that owner and resume data intact so cleanup can be retried.
     async fn admit(&self, user: &str) -> bool {
-        let other = self.session_user.lock().clone();
+        let other = self.session_user.lock().user().map(str::to_owned);
         if other.is_none_or(|u| u == user) {
             return true;
         }
@@ -259,7 +260,7 @@ impl Host {
             keep_block,
             "another user's kept session ended"
         );
-        *self.session_user.lock() = None;
+        self.set_session_user(None);
         *self.upstream.lock() = None;
         let last =
             (self.deps.runtime.status().borrow().steps.as_ref()).map(|op| (op.seq, op.started_at));

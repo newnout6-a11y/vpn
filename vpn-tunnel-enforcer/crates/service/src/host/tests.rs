@@ -544,7 +544,7 @@ async fn another_user_ends_a_kept_session_first() {
             service_version: "2.0.0-test".into(),
             refuse_tunnel: None,
         });
-        *host.session_user.lock() = Some("S-1-5-21-1-2-3-1001".into());
+        host.set_session_user(Some("S-1-5-21-1-2-3-1001".into()));
         host.admit("S-1-5-21-1-2-3-1001").await;
         assert!(runtime.stops.lock().is_empty(), "his own session is his");
         host.admit("S-1-5-21-1-2-3-1002").await;
@@ -554,7 +554,7 @@ async fn another_user_ends_a_kept_session_first() {
             stops[0].preserve_protection, keep_block,
             "{level:?} {always}"
         );
-        assert!(host.session_user.lock().is_none());
+        assert!(host.session_user.lock().user().is_none());
     }
 }
 
