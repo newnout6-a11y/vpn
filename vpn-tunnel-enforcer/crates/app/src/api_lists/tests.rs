@@ -782,3 +782,86 @@ async fn a_burst_of_engine_lines_reaches_the_page_paced() {
     }
     assert_eq!(pushes.last().map(|p| p.1), Some(20), "{pushes:?}");
 }
+
+/// Current-thread runtime: the store changes before the spawned follower can be polled.
+/// No scheduler loop runs and no further writes will wake a late subscription.
+#[tokio::test(start_paused = true)]
+async fn schedule_receives_an_import_before_the_first_task_poll() {
+    use vpnte_automation::schedule as core;
+    let dir = TempDir::new("lists-early-schedule");
+    let backend = schedule_backend(&dir);
+    let store = Arc::new(Store::<Schedules>::open(&backend.dirs.root));
+    let scheduler = Arc::new(Scheduler::new(store.clone(), Arc::new(Idle)));
+    let api = ScheduleService::start(backend, store.clone(), scheduler);
+    let mut state = api.state();
+    assert!(entries(&state.borrow()).is_empty());
+    store
+        .update(|doc| {
+            doc.schedules.push(core::ScheduleEntry {
+                id: "first".into(),
+                name: "Early import".into(),
+                enabled: false,
+                days: vec![1],
+                start_time: core::HhMm::new(9, 0).expect("start"),
+                end_time: core::HhMm::new(18, 0).expect("end"),
+                profile_id: String::new(),
+                capture: core::Capture::Proxy,
+                upstream: core::Upstream::LocalProxy,
+            })
+        })
+        .expect("import");
+    let next = until(&mut state, |s| !entries(s).is_empty()).await;
+    assert_eq!(entries(&next)[0].id, "first");
+}
+
+/// Seed one synthetic command so the first visit does not discover installed programs.
+#[tokio::test(start_paused = true)]
+async fn split_receives_rules_before_the_first_task_poll() {
+    use vpnte_engine::routing::process::ProcessName;
+    let dir = TempDir::new("lists-early-rules");
+    let backend = backend(&dir, FakeTunnel::new(false));
+    let add = |name| {
+        backend
+            .rules
+            .update(|doc| doc.add_command(ProcessName::parse(name).expect("name")))
+            .expect("add")
+    };
+    add("seed");
+    let api = SplitService::start(backend.clone(), RunScope::default());
+    let mut state = api.state();
+    assert_eq!(apps(&state.borrow()).len(), 1);
+    let added = add("second");
+    let next = until(&mut state, |s| apps(s).len() == 2).await;
+    assert_eq!(apps(&next)[1].id, added.to_string());
+}
+
+/// An inactive page has no receivers: reopening must give a fresh history and
+/// keep following updates even if the follower previously skipped a change.
+#[tokio::test(start_paused = true)]
+async fn reopened_history_catches_changes_while_hidden_and_after_mount() {
+    let dir = TempDir::new("lists-traffic-revisit");
+    let backend = backend(&dir, FakeTunnel::new(false));
+    let history = domain_history(&backend);
+    let api = TrafficService::start(backend, history.clone());
+    assert!(domains(&api.state().borrow()).is_empty());
+    let observe = |host: &str| {
+        let line = format!(
+            "+0300 2026-09-25 17:17:06 INFO [42 1ms] dns: exchanged A {host}.example.org. 60 IN A 198.51.100.7"
+        );
+        history.history.observe_log_line(&line);
+    };
+    observe("hidden");
+    tokio::task::yield_now().await;
+    let mut state = api.state();
+    assert_eq!(
+        domains(&state.borrow_and_update())[0].domain,
+        "hidden.example.org"
+    );
+    observe("active");
+    let next = until(&mut state, |s| domains(s).len() == 2).await;
+    assert!(
+        domains(&next)
+            .iter()
+            .any(|r| r.domain == "active.example.org")
+    );
+}

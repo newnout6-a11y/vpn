@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use tokio::sync::watch;
 use vpnte_base::{AppError, AppResult, Msg};
 use vpnte_forensics::enrichment::{EnrichInputs, EnrichStatus, HistoryEntry};
@@ -28,6 +29,8 @@ struct Shared {
     backend: Arc<Backend>,
     domains: Arc<DomainHistory>,
     state: watch::Sender<TrafficSnapshot>,
+    /// A slower read cannot restore an older list after clear or reload publishes.
+    publishing: Mutex<()>,
 }
 
 impl TrafficService {
@@ -38,6 +41,7 @@ impl TrafficService {
             backend,
             domains,
             state: watch::Sender::new(TrafficSnapshot::default()),
+            publishing: Mutex::new(()),
         });
         // Subscribe before the first projection: a change between it and the follow task's first
         // poll would otherwise be marked seen and never projected.
@@ -51,6 +55,7 @@ impl TrafficService {
 impl Shared {
     /// Publishes the history with the tunnel state when something differs.
     fn publish(&self) {
+        let _one = self.publishing.lock();
         let inputs = self.domains.inputs.borrow().clone();
         let entries = self
             .domains
@@ -76,9 +81,11 @@ impl Shared {
 #[async_trait(?Send)]
 impl TrafficHistoryApi for TrafficService {
     fn state(&self) -> watch::Receiver<TrafficSnapshot> {
-        // The follow task skips changes while nobody looks: a visit starts from now.
+        // The follower skips changes without receivers. Register before reading
+        // so a change during this visit's first projection cannot be skipped.
+        let rx = self.0.state.subscribe();
         self.0.publish();
-        self.0.state.subscribe()
+        rx
     }
 
     async fn reload(&self) -> AppResult<()> {

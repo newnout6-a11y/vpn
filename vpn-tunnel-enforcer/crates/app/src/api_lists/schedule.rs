@@ -12,7 +12,9 @@ use tokio::sync::watch;
 use vpnte_automation::coordinator::Coordinator;
 use vpnte_automation::schedule::{Capture as CoreCapture, Upstream as CoreUpstream};
 use vpnte_automation::schedule::{HhMm as CoreHhMm, ScheduleEntry as CoreEntry};
-use vpnte_automation::scheduler::{BoundaryKind, ScheduleDraft, Scheduler, Schedules, Upcoming};
+use vpnte_automation::scheduler::{
+    BoundaryKind, ScheduleDraft, Scheduler, SchedulerStatus, Schedules, Upcoming,
+};
 use vpnte_base::{AppError, AppResult, ErrorKind, Msg};
 use vpnte_core::store::Store;
 use vpnte_servers::store::{Servers, ServersEvent};
@@ -58,8 +60,10 @@ impl<C: Coordinator> ScheduleService<C> {
             writes: Mutex::new(()),
             publishing: Mutex::new(()),
         });
+        // A write before the spawned task's first poll must still wake it.
+        let sources = Sources::subscribe(&shared);
         shared.publish();
-        tokio::spawn(follow(shared.clone()));
+        tokio::spawn(follow(shared.clone(), sources));
         Self(shared)
     }
 }
@@ -176,12 +180,31 @@ impl<C: Coordinator> ScheduleApi for ScheduleService<C> {
     }
 }
 
+/// All inputs to the projection, subscribed before the first read.
+struct Sources {
+    doc: watch::Receiver<u64>,
+    status: watch::Receiver<SchedulerStatus>,
+    servers: broadcast::Receiver<ServersEvent>,
+}
+
+impl Sources {
+    fn subscribe<C: Coordinator>(shared: &Shared<C>) -> Self {
+        Self {
+            doc: shared.store.subscribe(),
+            status: shared.scheduler.status(),
+            servers: shared.backend.servers.subscribe(),
+        }
+    }
+}
+
 /// Re-projects on every change of the list (any writer, a config import), of the reconcile
 /// task's status and of the server list, until `backend.shutdown`.
-async fn follow<C: Coordinator>(shared: Arc<Shared<C>>) {
-    let mut doc = shared.store.subscribe();
-    let mut status = shared.scheduler.status();
-    let mut servers = shared.backend.servers.subscribe();
+async fn follow<C: Coordinator>(shared: Arc<Shared<C>>, sources: Sources) {
+    let Sources {
+        mut doc,
+        mut status,
+        mut servers,
+    } = sources;
     let shutdown = shared.backend.shutdown.clone();
     loop {
         let alive = tokio::select! {

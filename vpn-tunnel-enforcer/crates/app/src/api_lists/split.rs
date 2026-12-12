@@ -25,7 +25,8 @@ use vpnte_engine::routing::RulesDoc;
 use vpnte_engine::routing::process::{self as engine, AppPath, Probe, ProcessName, SplitTarget};
 use vpnte_servers::store::ServersEvent;
 use vpnte_service::proto::SCOPE_PROTOCOL;
-use vpnte_tunnel::api::CaptureKind;
+use vpnte_tunnel::api::{CaptureKind, TunStatus};
+use vpnte_tunnel::fsm::TunnelSnapshot;
 use vpnte_ui::split_tunnel::{
     AppKind, AppRule, AppScope, RoutingImported, RoutingOffer, RoutingPreview, RoutingSource,
     SplitApp, SplitSnapshot, SplitTunnelApi,
@@ -102,9 +103,11 @@ impl SplitService {
             routing: routing::Imports::default(),
             run,
         });
+        // Arm the receivers before reading either the offers or the list.
+        let sources = Sources::subscribe(&shared);
         shared.read_offers();
         shared.publish();
-        tokio::spawn(follow(shared.clone()));
+        tokio::spawn(follow(shared.clone(), sources));
         Self(shared)
     }
 
@@ -348,17 +351,41 @@ impl SplitTunnelApi for SplitService {
     }
 }
 
+/// All inputs to the projection, subscribed before the first read.
+struct Sources {
+    rules: watch::Receiver<u64>,
+    servers: broadcast::Receiver<ServersEvent>,
+    settings: watch::Receiver<u64>,
+    tunnel: Option<watch::Receiver<TunnelSnapshot>>,
+    status: Option<watch::Receiver<TunStatus>>,
+}
+
+impl Sources {
+    fn subscribe(shared: &Shared) -> Self {
+        let tunnel = shared.backend.tunnel().ok();
+        Self {
+            rules: shared.backend.rules.subscribe(),
+            servers: shared.backend.servers.subscribe(),
+            settings: shared.backend.settings.subscribe(),
+            tunnel: tunnel.as_ref().map(|t| t.snapshot()),
+            status: tunnel.map(|t| t.runtime_status()),
+        }
+    }
+}
+
 /// Re-projects on every change of `rules.json` (this page, the Settings page, an import), of the
 /// server list (a subscription's routing profile), of the settings (the scope, the routing
 /// mode) and of the connection (a new link to the service) until `backend.shutdown`.
-async fn follow(shared: Arc<Shared>) {
-    let mut rules = shared.backend.rules.subscribe();
-    let mut servers = shared.backend.servers.subscribe();
-    let mut settings = shared.backend.settings.subscribe();
-    let mut tunnel = shared.backend.tunnel().ok().map(|t| t.snapshot());
-    let mut status = shared.backend.tunnel().ok().map(|t| t.runtime_status());
+async fn follow(shared: Arc<Shared>, sources: Sources) {
+    let Sources {
+        mut rules,
+        mut servers,
+        mut settings,
+        mut tunnel,
+        mut status,
+    } = sources;
     let shutdown = shared.backend.shutdown.clone();
-    // A session that started between the first projection and these subscriptions.
+    // A newly linked service may report its protocol without a store change.
     shared.publish_scope();
     loop {
         let alive = tokio::select! {
