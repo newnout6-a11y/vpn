@@ -754,3 +754,25 @@ async fn a_silent_start_skips_an_ambiguous_implicit_selection() {
         );
     }
 }
+
+#[tokio::test]
+async fn stop_before_admission_does_not_reopen_the_lane_or_clear_user_stop() {
+    let r = rig("stop-before-admit");
+    let token = CancellationToken::new();
+    r.coord.user_acted(crate::svc_auto::UserAct::Stop);
+    token.cancel();
+    let before = *r.coord.user_acts().borrow();
+    let out = r
+        .coord
+        .start_claimed(
+            ConnectTarget::DirectVpn { profile_id: None },
+            Owner::Manual,
+            vpnte_core::ops::Source::Ui,
+            Some(token),
+        )
+        .await;
+    assert!(matches!(out, Err(ConnError::Cancelled(_))));
+    assert!(r.lane.calls.lock().is_empty());
+    let after = *r.coord.user_acts().borrow();
+    assert!(after.stopped && after.seq == before.seq);
+}

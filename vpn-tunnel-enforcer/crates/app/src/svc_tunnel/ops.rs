@@ -33,6 +33,73 @@ use crate::services::{Engines, KillSwitchStatus, TunnelOps};
 use crate::svc_auto::UserAct;
 use crate::svc_core::needs_admin;
 
+/// The lifecycle cannot yet see an upstream lookup or the coordinator's
+/// preparation. Hold one cancellable intention across both stages. Repeated
+/// clicks must not erase the first ticket or attach its answer to another one.
+#[derive(Default)]
+pub(super) struct Pending(parking_lot::Mutex<Option<CancellationToken>>);
+
+struct Claim<'a> {
+    pending: &'a Pending,
+    token: CancellationToken,
+}
+
+fn cancelled() -> ConnError {
+    ConnError::Cancelled(Msg::new("tunnel.lifecycle.lane.startCancelled"))
+}
+
+impl Pending {
+    fn begin(&self) -> Result<Claim<'_>, ConnError> {
+        let mut held = self.0.lock();
+        if held.is_some() {
+            return Err(ConnError::Refused(Msg::new(
+                "tunnel.lifecycle.lane.startInProgress",
+            )));
+        }
+        let token = CancellationToken::new();
+        *held = Some(token.clone());
+        Ok(Claim {
+            pending: self,
+            token,
+        })
+    }
+
+    /// Order the short user-action notification with the claim. No waiting
+    /// for IPC, a detector or the lane while holding this mutex.
+    fn stop(&self, notify: impl FnOnce(bool)) {
+        let mut held = self.0.lock();
+        let had_claim = held.is_some();
+        if let Some(token) = held.take() {
+            token.cancel();
+        }
+        notify(had_claim);
+    }
+}
+
+impl Claim<'_> {
+    fn admit(&self, notify: impl FnOnce()) -> Result<(), ConnError> {
+        let held = self.pending.0.lock();
+        if held.as_ref() != Some(&self.token) || self.token.is_cancelled() {
+            return Err(cancelled());
+        }
+        notify();
+        Ok(())
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.pending.0.lock().take_if(|t| *t == self.token);
+    }
+}
+
+fn same_target(before: &Settings, now: &Settings) -> bool {
+    before.connection_mode == now.connection_mode
+        && before.routing_mode == now.routing_mode
+        && (before.connection_mode != ConnectionMode::LocalProxy
+            || (before.proxy_type == now.proxy_type && before.proxy_override == now.proxy_override))
+}
+
 fn failed(e: AppError) -> ConnError {
     ConnError::Failed(TunError::from(e))
 }
@@ -55,20 +122,20 @@ impl TunnelService {
 
     /// The local proxy to chain to: the configured one, else a detected one (Happ & co.).
     /// "Cancel" ends the detection.
-    async fn upstream(&self, s: &Settings) -> Result<Option<decide::Upstream>, ConnError> {
+    async fn upstream(
+        &self,
+        s: &Settings,
+        token: &CancellationToken,
+    ) -> Result<Option<decide::Upstream>, ConnError> {
         if let Some(up) = decide::configured_upstream(s) {
             return Ok(Some(up));
         }
-        let token = CancellationToken::new();
-        *self.pending.lock() = Some(token.clone());
         let detector = crate::svc_tunnel::make_detector(&self.detector);
         let found = tokio::select! {
+            biased;
+            () = token.cancelled() => return Err(cancelled()),
             found = detector.detect() => found,
-            () = token.cancelled() => {
-                return Err(ConnError::Cancelled(Msg::new("tunnel.lifecycle.lane.startCancelled")));
-            }
         };
-        self.pending.lock().take();
         Ok(found.map(|p| decide::Upstream {
             addr: p.addr.to_string(),
             kind: p.kind,
@@ -79,6 +146,7 @@ impl TunnelService {
 #[async_trait]
 impl TunnelOps for TunnelService {
     async fn connect(&self, source: Source) -> Result<Done, ConnError> {
+        let claim = self.pending.begin()?;
         let s = self.settings.snapshot();
         if s.routing_mode == RoutingMode::Hard && !self.tun_available() {
             // Never fall back to Soft silently (NOADMIN §2): the message offers it.
@@ -88,40 +156,47 @@ impl TunnelOps for TunnelService {
             )));
         }
         let upstream = match s.connection_mode {
-            ConnectionMode::LocalProxy => self.upstream(&s).await?,
+            ConnectionMode::LocalProxy => self.upstream(&s, &claim.token).await?,
             ConnectionMode::DirectVpn => None,
         };
         let target = decide::connect_target(s.connection_mode, s.routing_mode, upstream)
             .ok_or_else(|| ConnError::NoServer(Msg::new("app.tunnel.noLocalProxy")))?;
-        // Through the coordinator: the adaptive bypass picks the mode of every start.
-        self.coord.start(target, Owner::Manual, source).await
+        // Never let a delayed detector reconnect after Stop, or connect a
+        // saved mode or local endpoint the user just replaced.
+        if !self.settings.read(|now| same_target(&s, now)) {
+            return Err(cancelled());
+        }
+        claim.admit(|| {
+            if matches!(source, Source::Ui | Source::Tray) {
+                self.coord.user_acted(UserAct::Connect);
+            }
+        })?;
+        self.coord
+            .start_claimed(target, Owner::Manual, source, Some(claim.token.clone()))
+            .await
     }
 
     async fn disconnect(&self, source: Source) -> Result<Done, ConnError> {
         // Nothing automatic after it (a restore of a lost switch, the retries) until the user
         // connects again.
-        self.coord.user_acted(UserAct::Stop);
+        self.pending.stop(|_| self.coord.user_acted(UserAct::Stop));
         self.lifecycle
             .disconnect(DisconnectReq::new(StopCause::User, Owner::Manual, source))
             .await
     }
 
     fn cancel(&self) {
-        let detection = self.pending.lock().take();
-        // Cancel of a connect or switch in flight is the user's stop, also when the lane then
-        // ends the session with an outcome automation reads as a fault; with nothing in flight
-        // it still ends what automation had begun.
-        let in_flight = detection.is_some() || self.lifecycle.busy();
-        let act = if in_flight {
-            UserAct::Stop
-        } else {
-            UserAct::Change
-        };
-        self.coord.user_acted(act);
-        if let Some(detection) = detection {
-            detection.cancel();
-        }
-        self.lifecycle.cancel_pending();
+        self.pending.stop(|preparing| {
+            // A Stop while preparing has the same meaning as a Stop in
+            // the lane. With no operation, only end automatic selection.
+            let act = if preparing || self.lifecycle.busy() {
+                UserAct::Stop
+            } else {
+                UserAct::Change
+            };
+            self.coord.user_acted(act);
+            self.lifecycle.cancel_pending();
+        });
     }
 
     fn end_autopick(&self) {
@@ -133,7 +208,7 @@ impl TunnelOps for TunnelService {
 
     async fn switch_server(&self, id: ProfileId, source: Source) -> Result<Done, ConnError> {
         // A server picked by hand ends every automatic path (and a restore on its way).
-        self.coord.user_acted(UserAct::Pick);
+        self.pending.stop(|_| self.coord.user_acted(UserAct::Pick));
         let servers = self.servers.clone();
         let pick = id.clone();
         tokio::task::spawn_blocking(move || servers.select(&pick, SelectBy::User))
@@ -507,9 +582,7 @@ impl TunnelOps for TunnelService {
                 .max(Duration::from_millis(500))
         };
         // An upstream detection may not have reached the lifecycle yet.
-        if let Some(token) = self.pending.lock().take() {
-            token.cancel();
-        }
+        self.pending.stop(|_| {});
         let mut report = self.lifecycle.shutdown(budget).await;
         if tokio::time::timeout(left(), self.automation.privacy.session_down())
             .await
@@ -643,6 +716,48 @@ mod tests {
     use vpnte_servers::model::ProfileId;
 
     use crate::api_settings::test_support::{FakeTunnel, TempDir, backend};
+
+    #[test]
+    fn a_late_lookup_cannot_connect_after_stop_or_steal_the_next_cancel() {
+        let pending = super::Pending::default();
+        let first = pending.begin().unwrap();
+        assert!(matches!(pending.begin(), Err(super::ConnError::Refused(_))));
+        pending.stop(|claimed| assert!(claimed));
+        assert!(first.token.is_cancelled());
+        let second = pending.begin().unwrap();
+        assert!(matches!(
+            first.admit(|| panic!("late connect")),
+            Err(super::ConnError::Cancelled(_))
+        ));
+        drop(first);
+        let mut notified = false;
+        second.admit(|| notified = true).unwrap();
+        assert!(notified && !second.token.is_cancelled());
+        pending.stop(|claimed| assert!(claimed));
+        assert!(second.token.is_cancelled());
+        drop(second);
+        drop(pending.begin().unwrap());
+        pending.stop(|claimed| assert!(!claimed, "dropped request left no stale owner"));
+    }
+
+    #[test]
+    fn an_old_connect_only_accepts_the_same_routing_target() {
+        let old = super::Settings {
+            connection_mode: super::ConnectionMode::LocalProxy,
+            ..Default::default()
+        };
+        let mut now = old.clone();
+        now.desktop_notifications = !now.desktop_notifications;
+        assert!(super::same_target(&old, &now));
+        now.connection_mode = super::ConnectionMode::DirectVpn;
+        assert!(!super::same_target(&old, &now));
+        now = old.clone();
+        now.routing_mode = match old.routing_mode {
+            super::RoutingMode::Hard => super::RoutingMode::Soft,
+            super::RoutingMode::Soft => super::RoutingMode::Hard,
+        };
+        assert!(!super::same_target(&old, &now));
+    }
 
     /// Review fix b1/a2/a4 (the user always wins): Cancel, Disconnect, a server picked by hand
     /// and a changed setting reach the automatic paths as the user's actions; a Cancel with

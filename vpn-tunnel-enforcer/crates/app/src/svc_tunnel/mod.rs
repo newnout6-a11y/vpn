@@ -34,7 +34,6 @@ mod wiring_tests;
 
 use std::sync::Arc;
 
-use parking_lot::Mutex;
 use tokio::sync::{Notify, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use vpnte_automation::{hardening, tweaks};
@@ -334,7 +333,7 @@ pub fn build(backend: &Arc<Backend>) -> AppResult<Built> {
         exes,
         starts,
         detector: Arc::clone(&proxy_capture),
-        pending: Mutex::new(None),
+        pending: ops::Pending::default(),
         rule_sets,
         proxies,
         live,
@@ -391,8 +390,8 @@ struct TunnelService {
     starts: watch::Receiver<EngineStarts>,
     /// The Soft capture: the runtime owns its mixed port, the detector skips it (see [`make_detector`]).
     detector: Arc<ProxyCapture>,
-    /// The token of the user's connect / switch in flight, cancelled by "Cancel".
-    pending: Mutex<Option<CancellationToken>>,
+    /// The same manual intent from upstream selection through lane admission.
+    pending: ops::Pending,
     /// Wakes the rule-set refresh task (a Smart RU / rule-set setting changed).
     rule_sets: Arc<Notify>,
     /// External proxy slots (stopped by the lifecycle with the VPN, and at exit).

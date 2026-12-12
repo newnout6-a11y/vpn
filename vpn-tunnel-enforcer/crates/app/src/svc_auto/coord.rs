@@ -9,6 +9,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 use tokio::sync::{broadcast, watch};
+use tokio_util::sync::CancellationToken;
 use vpnte_automation::autopick::UserActs;
 use vpnte_automation::coordinator::{
     ConnectOutcome, ConnectRequest, Coordinator, LifecycleEvent, NoticeCategory, OpError,
@@ -234,6 +235,22 @@ impl AppCoordinator {
         if owner == Owner::Manual && matches!(source, Source::Ui | Source::Tray) {
             self.user_acted(UserAct::Connect);
         }
+        self.start_claimed(target, owner, source, None).await
+    }
+
+    /// A manual upstream selection registers its user action once, under
+    /// the same lock as Stop. Carry its token all the way to admission.
+    pub(crate) async fn start_claimed(
+        &self,
+        target: ConnectTarget,
+        owner: Owner,
+        source: Source,
+        cancel: Option<CancellationToken>,
+    ) -> Result<Done, ConnError> {
+        let stopped = || ConnError::Cancelled(Msg::new("tunnel.lifecycle.lane.startCancelled"));
+        if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return Err(stopped());
+        }
         let kind = decide::target_kind(&target);
         let (profile, selection) = match &target {
             ConnectTarget::DirectVpn { profile_id } | ConnectTarget::SoftVpn { profile_id } => {
@@ -259,7 +276,15 @@ impl AppCoordinator {
                 ticket: Some(begun.ticket),
             });
         }
+        if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            // Dropping Preparation also retires the unfinished ticket.
+            return Err(stopped());
+        }
+        req.cancel = cancel.clone();
         let result = match (self.lane.connect(req).await, profile.as_deref()) {
+            (Err(_), _) if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) => {
+                Err(stopped())
+            }
             (Err(err), Some(_)) if err.user_msg().key == SILENT_EXIT => {
                 Err(self.judge_silent(err, timeout).await)
             }
