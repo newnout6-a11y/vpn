@@ -52,7 +52,7 @@ ip route add default via 198.18.1.3 dev lan0
 
 wait_for() {
     i=0
-    until grep -Fq "$2" "$1"; do
+    until [ -f "$1" ] && grep -Fq "$2" "$1"; do
         i=$((i + 1))
         [ "$i" -lt 150 ] || { echo "timeout: $2"; return 1; }
         sleep 0.1
@@ -83,6 +83,8 @@ client_start() {
     echo "CONNECT $1"
     lab config "$1" >/run/client.json
     sing-box check --disable-color -c stdin </run/client.json
+    # The child shell may not have opened its redirection when wait_for first runs.
+    : >/run/client.log
     sing-box run --disable-color -c stdin </run/client.json >/run/client.log 2>&1 &
     client=$!
     wait_for /run/client.log 'sing-box started'
