@@ -57,8 +57,6 @@ static TIMEOUT: LazyLock<Regex> = LazyLock::new(|| {
 // A reset is not a timeout (RU audit item 6): Go on Windows words it "actively refused it".
 static REFUSED: LazyLock<Regex> =
     LazyLock::new(|| re(r"connection refused|actively refused|econnrefused"));
-static TRACE_IP: LazyLock<Regex> = LazyLock::new(|| re(r"\bip=([0-9a-fA-F:.]+)"));
-static TRACE_LOC: LazyLock<Regex> = LazyLock::new(|| re(r"\bloc=([A-Za-z]{2})\b"));
 
 /// Why a key is offline, from the probe engine's output (`log`, kept at debug level: the
 /// patterns come from debug and error lines) and the error texts of the attempt (`err`).
@@ -110,10 +108,30 @@ pub(crate) fn config_failed(hysteria2: bool) -> HealthReason {
 /// `(egress IP, country)` of a Cloudflare trace body: the IP only when public, the country only
 /// when it is a real ISO code (the old code stored `XX` as a country).
 pub fn parse_trace(text: &str) -> (Option<IpAddr>, Option<Iso2>) {
-    let ip = TRACE_IP
-        .captures(text)
-        .and_then(|c| c[1].trim().parse::<IpAddr>().ok())
+    // The trace is a line protocol. Ignore fragments in e.g. the user-agent value
+    // and never turn a valid prefix of a malformed value into an exit address.
+    let field = |name: &str| text.lines().find_map(|line| line.strip_prefix(name));
+    let ip = field("ip=")
+        .and_then(|value| value.trim().parse::<IpAddr>().ok())
         .filter(|ip| is_public_ip(*ip));
-    let country = TRACE_LOC.captures(text).and_then(|c| Iso2::new(&c[1]));
+    let country = field("loc=").and_then(Iso2::new);
     (ip, country)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trace_values_must_fill_their_own_lines() {
+        assert_eq!(
+            parse_trace("ip=8.8.8.8-incomplete\nloc=FR-more\n"),
+            (None, None)
+        );
+        assert_eq!(parse_trace("uag=ip=8.8.8.8; loc=DE\n"), (None, None));
+        assert_eq!(
+            parse_trace("ip=8.8.8.8\r\nloc=DE\r\n"),
+            (Some("8.8.8.8".parse().unwrap()), Iso2::new("DE"))
+        );
+    }
 }

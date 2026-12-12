@@ -293,6 +293,10 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn parse_head(bytes: &[u8]) -> Result<Head, HeadError> {
+    // The final read can cross the limit and still contain the terminator.
+    if bytes.len() > HEAD_CAP {
+        return Err(HeadError::TooLarge);
+    }
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut response = httparse::Response::new(&mut headers);
     match response.parse(bytes) {
@@ -308,10 +312,29 @@ fn parse_head(bytes: &[u8]) -> Result<Head, HeadError> {
     for h in response.headers.iter() {
         let value = String::from_utf8_lossy(h.value);
         if h.name.eq_ignore_ascii_case("content-length") {
-            head.content_length = value.trim().parse().ok();
+            // A repeated length is unambiguous only if every value agrees.
+            for part in value.split(',').map(str::trim) {
+                if !part.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(HeadError::Malformed);
+                }
+                let len = part.parse::<u64>().map_err(|_| HeadError::Malformed)?;
+                if head
+                    .content_length
+                    .replace(len)
+                    .is_some_and(|old| old != len)
+                {
+                    return Err(HeadError::Malformed);
+                }
+            }
         } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
-            head.chunked = value.to_ascii_lowercase().contains("chunked");
+            if head.chunked || !value.trim().eq_ignore_ascii_case("chunked") {
+                return Err(HeadError::Malformed);
+            }
+            head.chunked = true;
         }
+    }
+    if head.chunked && head.content_length.is_some() {
+        return Err(HeadError::Malformed);
     }
     Ok(head)
 }
@@ -325,48 +348,61 @@ pub(crate) async fn read_body(
 ) -> Result<Vec<u8>, String> {
     let mut chunk = [0u8; 4096];
     loop {
-        let done = match head.content_length {
-            Some(len) => body.len() as u64 >= len,
-            None => head.chunked && find(&body, b"0\r\n\r\n").is_some(),
-        };
-        if done || body.len() > cap {
-            break;
+        if body.len() > cap || head.content_length.is_some_and(|n| n > cap as u64) {
+            return Err("response body too large".into());
         }
-        match stream.read(&mut chunk).await {
-            Ok(0) => break,
+        if let Some(len) = head.content_length {
+            if body.len() as u64 >= len {
+                body.truncate(len as usize); // len <= cap
+                return Ok(body);
+            }
+        } else if head.chunked
+            && let Some(decoded) = dechunk(&body)?
+        {
+            return Ok(decoded);
+        }
+        // One byte beyond the cap distinguishes an exact close-delimited body from overflow.
+        let limit = chunk.len().min((cap - body.len()).saturating_add(1));
+        match stream.read(&mut chunk[..limit]).await {
+            Ok(0) if head.content_length.is_none() && !head.chunked => return Ok(body),
+            Ok(0) => return Err("incomplete response body".into()),
             Ok(n) => body.extend_from_slice(&chunk[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
             Err(e) => return Err(io_text(&e)),
         }
     }
-    if body.len() > cap {
-        return Err("response body too large".into());
-    }
-    if let Some(len) = head.content_length {
-        body.truncate(usize::try_from(len).unwrap_or(usize::MAX));
-    }
-    Ok(if head.chunked { dechunk(&body) } else { body })
 }
 
-/// Joins the data of a chunked body (sizes in hex, extensions and trailers ignored).
-fn dechunk(raw: &[u8]) -> Vec<u8> {
+/// Decode bounded diagnostic replies. A zero anywhere in a payload is not an end marker:
+/// a complete last-chunk and the blank line after any trailers must both arrive.
+fn dechunk(mut rest: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    const INVALID: &str = "malformed chunked body";
     let mut out = Vec::new();
-    let mut rest = raw;
-    while let Some(eol) = find(rest, b"\r\n") {
-        let line = String::from_utf8_lossy(&rest[..eol]);
-        let size = line.split(';').next().unwrap_or_default().trim();
-        let Ok(size) = usize::from_str_radix(size, 16) else {
-            break;
-        };
-        rest = &rest[eol + 2..];
-        if size == 0 || rest.len() < size {
-            out.extend_from_slice(&rest[..size.min(rest.len())]);
-            break;
+    while let Some(first) = rest.first() {
+        if !first.is_ascii_hexdigit() {
+            return Err(INVALID.into());
         }
-        out.extend_from_slice(&rest[..size]);
-        rest = rest.get(size + 2..).unwrap_or_default();
+        let httparse::Status::Complete((len, size)) =
+            httparse::parse_chunk_size(rest).map_err(|_| INVALID)?
+        else {
+            return Ok(None);
+        };
+        rest = &rest[len..];
+        if size == 0 {
+            let mut trailers = [httparse::EMPTY_HEADER; 64];
+            let parsed = httparse::parse_headers(rest, &mut trailers).map_err(|_| INVALID)?;
+            return Ok(parsed.is_complete().then_some(out));
+        }
+        let size = usize::try_from(size).map_err(|_| INVALID)?;
+        let Some((data, tail)) = rest.split_at_checked(size) else {
+            return Ok(None);
+        };
+        if tail.len() < 2 {
+            return Ok(None);
+        }
+        rest = tail.strip_prefix(b"\r\n").ok_or(INVALID)?;
+        out.extend_from_slice(data);
     }
-    out
+    Ok(None)
 }
 
 /// The peer went away: for the verdict that is "no response", whatever the socket said.
@@ -399,5 +435,84 @@ fn tls_text(e: &std::io::Error) -> String {
         io_text(e)
     } else {
         e.to_string()
+    }
+}
+
+#[cfg(test)]
+mod body_tests {
+    use super::*;
+
+    // No remote resolver, connector or TLS settings: only the response reader runs.
+    async fn reply(headers: &str, initial: &[u8], rest: &[u8]) -> Result<Vec<u8>, String> {
+        let (mut peer, io) = tokio::io::duplex(128);
+        peer.write_all(rest).await.unwrap();
+        drop(peer);
+        let mut stream: Stream = Box::new(io);
+        let raw = format!("HTTP/1.1 200 OK\r\n{headers}\r\n");
+        let head = parse_head(raw.as_bytes()).unwrap();
+        read_body(&mut stream, &head, initial.to_vec(), 128).await
+    }
+
+    #[tokio::test]
+    async fn a_short_echo_is_not_a_complete_body() {
+        let ip = b"8.8.8.8";
+        assert!(reply("Content-Length: 8\r\n", ip, b"").await.is_err());
+        assert_eq!(
+            reply("Content-Length: 8\r\n", ip, b"\n").await.unwrap(),
+            b"8.8.8.8\n"
+        );
+        assert_eq!(reply("", b"", ip).await.unwrap(), ip);
+    }
+
+    #[tokio::test]
+    async fn a_trace_requires_complete_chunks_and_trailers() {
+        let h = "Transfer-Encoding: chunked\r\n";
+        for bad in [
+            b"8\r\n8.8.8.8".as_slice(),
+            b"7\r\n8.8.8.8\r\n",
+            b"7\r\n8.8.8.8xx0\r\n\r\n",
+            b"7\r\n8.8.8.8\r\n0\r\nX-End: 1\r\n",
+        ] {
+            assert!(reply(h, b"", bad).await.is_err(), "{bad:?}");
+        }
+        let body = reply(
+            h,
+            b"3;x=y\r\n8.8\r\n4\r\n.8.8\r\n0\r\n",
+            b"X-End: 1\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        assert_eq!(body, b"8.8.8.8");
+    }
+
+    #[tokio::test]
+    async fn terminal_chunk_text_inside_payload_is_data() {
+        let body = reply(
+            "Transfer-Encoding: chunked\r\n",
+            b"7\r\nx0\r\n\r\n",
+            b"y\r\n0\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        assert_eq!(body, b"x0\r\n\r\ny");
+    }
+
+    #[test]
+    fn ambiguous_reply_framing_is_not_close_delimited() {
+        for h in [
+            "Content-Length: nope",
+            "Content-Length: 2\r\nContent-Length: 3",
+            "Content-Length: 7\r\nTransfer-Encoding: chunked",
+            "Transfer-Encoding: notchunked",
+        ] {
+            assert_eq!(
+                parse_head(format!("HTTP/1.1 200 OK\r\n{h}\r\n\r\n").as_bytes()),
+                Err(HeadError::Malformed)
+            );
+        }
+        let mut large = b"HTTP/1.1 200 OK\r\nPadding: ".to_vec();
+        large.resize(HEAD_CAP - 3, b'x');
+        large.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(parse_head(&large), Err(HeadError::TooLarge));
     }
 }
