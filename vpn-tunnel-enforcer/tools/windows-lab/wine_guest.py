@@ -149,6 +149,11 @@ def reviewed_subset(data, packages):
 TARGET = "x86_64-pc-windows-gnu"
 
 
+def engine_lab_required():
+    """Two synthetic sweep fixtures exist only in the optional test build."""
+    return any(name.startswith("mihomo_process::") for name in selectors("vpnte-engine"))
+
+
 def collect_artifacts(packages, output, root):
     """Use only the test PEs Cargo reported; never look up old files by glob."""
     expected = {p.replace("-", "_"): p for p in packages}
@@ -163,6 +168,10 @@ def collect_artifacts(packages, output, root):
             if "lib" not in target["kind"] or target["name"] not in expected:
                 continue
             package = expected[target["name"]]
+            if package == "vpnte-engine":
+                features = obj.get("features")
+                require(isinstance(features, list) and ("lab" in features) == engine_lab_required(),
+                        "vpnte-engine: Cargo feature set does not match the selected tests")
             require(package not in found and obj["executable"], f"{package}: missing or duplicate PE")
             exe = Path(obj["executable"]).resolve(strict=True)
             require(exe.is_relative_to(root / TARGET / "debug") and
@@ -184,6 +193,9 @@ def build(packages):
            "--target-dir", str(target)]
     for package in packages:
         cmd.extend(["-p", package])
+    if "vpnte-engine" in packages and engine_lab_required():
+        # Package-qualified and test-only. Never enable lab on a product binary.
+        cmd.extend(["--features", "vpnte-engine/lab"])
     env = os.environ | {"CARGO_PROFILE_TEST_DEBUG": "0", "CARGO_INCREMENTAL": "0"}
     output = subprocess.check_output(cmd, cwd=workspace, env=env, text=True)
     return collect_artifacts(packages, output, target)

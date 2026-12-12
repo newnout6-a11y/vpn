@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from wine_guest import (
-    CASES, PACKET_CASES, TARGET, collect_artifacts, prepare,
+    CASES, PACKET_CASES, TARGET, build, collect_artifacts, prepare,
     reviewed_subset, selectors, verify, verify_version,
 )
 
@@ -58,6 +58,50 @@ class TestReceipts(unittest.TestCase):
                         (obj | {"executable": str(elsewhere)}, finish)]:
                 with self.assertRaises(ValueError):
                     collect(*bad)
+
+    def test_engine_lab_feature_tracks_only_the_selected_engine_cases(self):
+        package = "vpnte-engine"
+        lab_cases = [name for name in CASES[package] if name.startswith("mihomo_process::")]
+        plain = next(name for name in CASES[package] if name not in lab_cases)
+        self.assertEqual(len(lab_cases), 2)
+        for names, expected in [(CASES[package], True), ([plain], False),
+                                ([lab_cases[0]], True), ([lab_cases[1]], True)]:
+            with self.subTest(count=len(names), first=names[0]), patch.dict(CASES, {package: names}), \
+                    patch("wine_guest.subprocess.check_output") as cargo, \
+                    patch("wine_guest.collect_artifacts"):
+                build([package])
+                cmd = cargo.call_args.args[0]
+                self.assertEqual(cmd[:2], ["cargo", "test"])
+                self.assertIn("--no-run", cmd)
+                self.assertEqual(cmd.count("--features"), int(expected))
+                if expected:
+                    self.assertEqual(cmd[cmd.index("--features") + 1], "vpnte-engine/lab")
+                build(["vpnte-service"])
+                self.assertNotIn("--features", cargo.call_args.args[0])
+
+    def test_engine_artifact_must_match_its_feature_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            exe = root / TARGET / "debug" / "test.exe"
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b"fixture")
+            package = "vpnte-engine"
+            obj = {"reason": "compiler-artifact", "profile": {"test": True},
+                   "target": {"kind": ["lib"], "name": "vpnte_engine"},
+                   "executable": str(exe)}
+            done = {"reason": "build-finished", "success": True}
+
+            def collect(features):
+                text = "\n".join(map(json.dumps, (obj | {"features": features}, done)))
+                return collect_artifacts([package], text, root)
+
+            self.assertEqual(collect(["lab"]), {package: exe})
+            with self.assertRaises(ValueError):
+                collect([])
+            with patch.dict(CASES, {package: ["unit::ordinary"]}):
+                self.assertEqual(collect([]), {package: exe})
+                with self.assertRaises(ValueError):
+                    collect(["lab"])
 
     def test_reviewed_subset_can_only_narrow_selected_suites(self):
         name = CASES["vpnte-app"][0]
