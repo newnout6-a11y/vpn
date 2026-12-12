@@ -8,7 +8,9 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use vpnte_base::{AppError, AppResult, Msg};
 
-use super::dns::{BUILTIN_PREFIX, DnsAddr, DnsProfile, MAX_NAME_LEN, find_profile};
+use super::dns::{
+    BUILTIN_PREFIX, DnsAddr, DnsProfile, MAX_NAME_LEN, builtin_profiles, find_profile,
+};
 use super::doc::RulesDoc;
 use super::domain::{DomainAction, DomainPattern, DomainRule, MAX_RULES};
 use super::process::{AppPath, AppRule, ProcessName, SplitApp, SplitTarget};
@@ -48,7 +50,15 @@ pub fn export(doc: &RulesDoc, with_secrets: bool) -> Value {
     let domains:Vec<_> = doc.domain_rules.iter().enumerate().map(|(priority,row)| {
         json!({"id":row.id,"pattern":row.pattern,"action":row.action,"priority":priority})
     }).collect();
-    json!({"splitTunnel":apps, "domainRouting":domains, "dns":doc.dns.custom,
+
+    // Electron resolves the active id against this list *before* it
+    // strips its own built-ins. An id alone loses the selection on Replace.
+    let dns: Vec<_> = builtin_profiles()
+        .iter()
+        .chain(&doc.dns.custom)
+        .map(export_dns)
+        .collect();
+    json!({"splitTunnel":apps, "domainRouting":domains, "dns":dns,
         "activeDnsProfileId":doc.active_dns().map(|p|p.id)})
 }
 
@@ -59,16 +69,39 @@ pub fn plan(before: &RulesDoc, selected: Selection<'_>, merge: bool) -> AppResul
     let mut skipped = 0;
     let mut ignored_active = 0;
     if let Some(list) = selected.dns {
-        let rows = parsed(list, dns_profile, &mut skipped);
-        combine(
-            &mut doc.dns.custom,
-            rows,
-            |p| p.id.clone(),
-            |p| p.id.clone(),
-            merge,
-            &mut skipped,
-        )?;
+        let builtins = builtin_profiles();
+        let mut rows = Vec::new();
+        let mut rejected_active = false;
+        for row in list {
+            match dns_profile(row, &builtins) {
+                // Catalogues are descriptive, never copied into custom or
+                // installed over the compiled resolver definitions.
+                Some(profile) if profile.is_builtin() => {}
+                Some(profile) => rows.push(profile),
+                None => {
+                    skipped += 1;
+                    rejected_active |= selected
+                        .active_dns
+                        .is_some_and(|id| id.is_string() && row.get("id") == Some(id));
+                }
+            }
+        }
+        // An explicit [] still clears on Replace. A legacy catalogue
+        // alone can select a preset or automatic, not erase local rows.
+        if list.is_empty() || !rows.is_empty() {
+            combine(
+                &mut doc.dns.custom,
+                rows,
+                |p| p.id.clone(),
+                |p| p.id.clone(),
+                merge,
+                &mut skipped,
+            )?;
+        }
         let requested = match selected.active_dns {
+            // An invalid entry cannot select a different local resolver
+            // under its rejected id in Merge. Count that row only once.
+            _ if rejected_active => doc.dns.active_id.clone(),
             None => doc.dns.active_id.clone(),
             Some(Value::Null) => None,
             Some(Value::String(id)) if find_profile(&doc.dns.custom, id).is_some() => {
@@ -219,11 +252,40 @@ fn row_id(row: &Value, family: &str) -> Option<Uuid> {
     Some(Uuid::from_bytes(bytes))
 }
 
-fn dns_profile(row: &Value) -> Option<DnsProfile> {
+fn dns_kind(addr: &DnsAddr) -> &'static str {
+    match addr {
+        DnsAddr::Plain(_) => "plain",
+        DnsAddr::Doh { .. } => "doh",
+        DnsAddr::Dot { .. } => "dot",
+    }
+}
+
+fn export_dns(p: &DnsProfile) -> Value {
+    let kind = dns_kind(&p.primary);
+    let mut row = json!({
+        "id":p.id, "name":p.name, "primary":p.primary,
+        "secondary":p.secondary.as_ref().map(ToString::to_string).unwrap_or_default(),
+        "type":kind, "isBuiltin":p.is_builtin()
+    });
+    // The Electron reader uses the primary type as the default for
+    // *both* addresses. A mixed pair needs two independent type tags.
+    if !p.is_builtin() {
+        row["primaryType"] = Value::from(kind);
+        if let Some(address) = &p.secondary {
+            row["secondaryType"] = Value::from(dns_kind(address));
+        }
+    }
+    row
+}
+
+fn dns_profile(row: &Value, builtins: &[DnsProfile]) -> Option<DnsProfile> {
     let id = identifier(row)?;
     let name = row.get("name")?.as_str()?.trim();
-    if id.starts_with(BUILTIN_PREFIX)
-        || row.get("isBuiltin") == Some(&Value::Bool(true))
+    let builtin = row
+        .get("isBuiltin")
+        .map(Value::as_bool)
+        .unwrap_or(Some(false))?;
+    if builtin != id.starts_with(BUILTIN_PREFIX)
         || !clean(name)
         || name.chars().count() > MAX_NAME_LEN
     {
@@ -235,6 +297,23 @@ fn dns_profile(row: &Value) -> Option<DnsProfile> {
         Some(Value::String(value)) if value.trim().is_empty() => None,
         Some(value) => Some(value.as_str()?.parse::<DnsAddr>().ok()?),
     };
+    // Rust's first v2 files had no type hints. If present they must
+    // describe the parsed endpoints, not override the actual transport.
+    if ["type", "primaryType"].iter().any(|k| {
+        row.get(*k)
+            .is_some_and(|v| v.as_str() != Some(dns_kind(&primary)))
+    }) || row.get("secondaryType").is_some_and(|v| match &secondary {
+        Some(address) => v.as_str() != Some(dns_kind(address)),
+        None => !v.is_null(),
+    }) {
+        return None;
+    }
+    if builtin {
+        let known = builtins.iter().find(|p| p.id == id)?;
+        if primary != known.primary || secondary != known.secondary {
+            return None;
+        }
+    }
     Some(DnsProfile {
         id: id.to_owned(),
         name: name.to_owned(),

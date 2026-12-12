@@ -509,6 +509,16 @@ sup.start(Slot::A, ep_a.clone(), launch, &cancel).await?;
 
 Re-exports: `routing::{RulesDoc, RoutingFragments, RoutingInputs, RoutingWarning, build}`.
 
+**DNS in v2 transfers.** Full exports include the four built-ins for Electron's
+active-id lookup, plus custom profiles with the types of both resolver addresses.
+Shareable exports omit DNS. On import, a preset must agree with its compiled id
+and both typed endpoints; labels are not identities. Matched presets are never
+stored as custom profiles. A non-empty, preset-only catalogue may select a built-in
+or automatic without clearing local profiles, even in Replace. An explicit
+`"dns":[]` in Replace still clears custom profiles; Merge never clears the list.
+Omitting the DNS section leaves the selection alone. A secondary address is
+preserved for transfer, not a promise of automatic resolver failover.
+
 ```rust
 // routing::domain — patterns and rules (list order = priority)
 pub const MAX_PATTERN_LEN: usize = 253;  pub const MAX_RULES: usize = 10_000;  pub const MAX_LIST_BYTES: u64 = 4 MiB;
