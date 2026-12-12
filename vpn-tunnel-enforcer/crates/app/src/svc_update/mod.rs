@@ -109,13 +109,9 @@ impl Updates {
             backend,
             updates_dir,
             store,
-            doc,
-            inner: Mutex::new(Inner {
-                feed,
-                outcome,
-                ..Inner::default()
-            }),
+            inner: Mutex::new(Inner::from_cache(feed, outcome, doc.read(|d| d.max_seq))),
             view: watch::Sender::new(UpdatesView::default()),
+            doc,
             now: Arc::new(Notify::new()),
         });
         this.after_update();

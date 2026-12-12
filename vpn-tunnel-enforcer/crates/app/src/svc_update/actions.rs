@@ -9,7 +9,7 @@ use vpnte_update::download::{
     DownloadError, Verified, Wanted, download, open_held, parse_sha, sha256_of,
 };
 use vpnte_update::feed::{EngineEntry, FileEntry};
-use vpnte_update::pending::{self, INSTALLER_ARGS, Pending};
+use vpnte_update::pending::{self, INSTALLER_ARGS, Outcome, Pending};
 use vpnte_update::policy;
 use vpnte_update::store::InstallError;
 use vpnte_update::version::Version;
@@ -17,8 +17,28 @@ use vpnte_update::version::Version;
 use super::checks::AppCheck;
 use super::launch::{self, LaunchError};
 use super::view::{ENGINES, newer_release, rollback};
-use super::{Progress, Updates};
+use super::{Inner, Progress, Updates};
 use crate::svc_journal::Tone;
+
+impl Inner {
+    /// Retry means the exact version in the notice, including a failed rollback.
+    /// Only a still-listed installer is authoritative, never the path in the receipt.
+    pub(super) fn retry_target(&self, running: Version) -> Option<(FileEntry, Version)> {
+        let Outcome::Failed { to, .. } = self.outcome.as_ref()? else {
+            return None;
+        };
+        let feed = &self.feed.as_ref()?.feed;
+        let release = feed.app.stable.as_ref()?;
+        let file = if *to == release.version && *to > running {
+            &release.file
+        } else if rollback(feed, running) == Some(*to) {
+            release.rollback_file.as_ref()?
+        } else {
+            return None;
+        };
+        Some((file.clone(), *to))
+    }
+}
 
 impl Updates {
     /// «Обновить»: the newest release's installer.
@@ -44,6 +64,16 @@ impl Updates {
             })
         };
         let (file, to) = target.ok_or_else(|| conflict("app.update.nothingNew"))?;
+        self.run(move |this| async move { this.install_app(&file, to).await })
+    }
+
+    /// Keep the failed notice if the job cannot start or the launch fails.
+    pub(super) fn retry_installer(self: &Arc<Self>) -> AppResult<()> {
+        let (file, to) = self
+            .inner
+            .lock()
+            .retry_target(policy::app_version())
+            .ok_or_else(|| conflict("app.update.nothingToRestore"))?;
         self.run(move |this| async move { this.install_app(&file, to).await })
     }
 
@@ -134,6 +164,10 @@ impl Updates {
                 self.journal(Tone::Info, title, None);
                 let mut inner = self.inner.lock();
                 inner.held = Some(verified.file);
+                if matches!(inner.outcome, Some(Outcome::Failed { to: failed, .. }) if failed == to)
+                {
+                    inner.outcome = None;
+                }
                 // The installer now asks this app to exit; the offer has done its job.
                 inner.hidden_app = true;
                 Ok(())

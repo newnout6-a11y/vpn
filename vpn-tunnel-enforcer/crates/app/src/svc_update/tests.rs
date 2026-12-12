@@ -226,3 +226,68 @@ fn only_this_builds_check_confirms_the_service() {
     let before: LastCheck = serde_json::from_value(before).expect("an older document");
     assert_eq!(before.app, None);
 }
+
+/// Neither an absent copy nor one behind our own high-water mark can support
+/// an "up to date" result when the mirrors serve only older versions.
+#[test]
+fn older_mirrors_need_a_current_local_feed() {
+    use super::{Inner, Signed};
+
+    let here = PathBuf::from(r"C:\nonexistent-vpnte-updates");
+    let store = EngineStore::new(here.join("engines"), here.join("resources"));
+    let held = || Signed {
+        feed: feed("2.0.1", "normal", None, "1.14.5"),
+        bytes: vec![],
+        sig: String::new(),
+    };
+    for cache in [None, Some(held())] {
+        let inner = Inner::from_cache(cache, None, 4);
+        assert!(inner.feed.is_none());
+        assert_eq!(inner.seq_floor(4), 4);
+        assert_eq!(inner.found_in_held(&store), Found::Failed);
+    }
+    let mut current = held();
+    current.feed.issued = "2001-02-03T00:00:00Z".into();
+    for recorded in [0, 3] {
+        let inner = Inner::from_cache(Some(current.clone()), None, recorded);
+        assert_eq!(inner.seq_floor(recorded), 3);
+        assert_eq!(inner.found_in_held(&store), Found::Stale);
+    }
+}
+
+/// The same receipt cannot turn a failed rollback into a different upgrade.
+#[test]
+fn retry_uses_only_the_failed_version_still_listed_in_the_feed() {
+    use super::{Inner, Signed};
+    use vpnte_update::pending::Outcome;
+
+    let newer = Version(2, 0, 1);
+    let failed = |to| Outcome::Failed {
+        to,
+        installer: PathBuf::from("not-the-installer.exe"),
+    };
+    let held = |version| Signed {
+        feed: feed(version, "normal", None, "1.14.5"),
+        bytes: vec![],
+        sig: String::new(),
+    };
+    let mut inner = Inner::from_cache(Some(held("2.0.1")), Some(failed(newer)), 3);
+    let (file, to) = inner.retry_target(RUNNING).unwrap();
+    assert_eq!(to, newer);
+    assert_eq!(file.name, "VPN-Tunnel-Enforcer-Setup.exe");
+    inner.outcome = Some(failed(RUNNING));
+    let (file, to) = inner.retry_target(newer).unwrap();
+    assert_eq!(to, RUNNING);
+    assert_eq!(file.name, "old.exe");
+
+    inner.feed = Some(held("2.0.2"));
+    assert!(inner.retry_target(newer).is_none());
+    inner.outcome = Some(failed(newer));
+    assert!(inner.retry_target(RUNNING).is_none());
+    inner.feed = None;
+    assert!(inner.retry_target(RUNNING).is_none());
+    assert_eq!(inner.outcome, Some(failed(newer)));
+    inner.feed = Some(held("2.0.1"));
+    inner.outcome = None;
+    assert!(inner.retry_target(RUNNING).is_none());
+}

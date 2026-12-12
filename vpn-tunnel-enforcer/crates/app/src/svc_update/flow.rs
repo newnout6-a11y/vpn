@@ -10,11 +10,13 @@ use vpnte_update::check::{self, Trigger};
 use vpnte_update::feed::{FEED_FILE, SIG_FILE};
 use vpnte_update::fetch::{FetchError, Fetched, Freshness, fetch_feed, freshness};
 use vpnte_update::net::Way;
+use vpnte_update::pending::Outcome;
 use vpnte_update::policy;
+use vpnte_update::store::EngineStore;
 
 use super::doc::{Found, LastCheck};
 use super::view::{engine_offers, newer_release};
-use super::{Signed, Updates, ways};
+use super::{Inner, Signed, Updates, ways};
 use crate::svc_journal::Tone;
 
 /// Starts the checker under the app's shutdown token.
@@ -28,6 +30,46 @@ pub(super) fn spawn_checker(u: &Arc<Updates>) {
     ));
 }
 
+impl Inner {
+    // A signed cache and the remembered sequence are stored separately. Never
+    // restore an older pair over a later check (e.g. after an interrupted save).
+    pub(super) fn from_cache(
+        feed: Option<Signed>,
+        outcome: Option<Outcome>,
+        remembered: u64,
+    ) -> Self {
+        Self {
+            feed: feed.filter(|s| s.feed.seq >= remembered),
+            outcome,
+            ..Self::default()
+        }
+    }
+
+    // Conversely the document write may have failed after the feed was accepted.
+    pub(super) fn seq_floor(&self, remembered: u64) -> u64 {
+        self.feed
+            .as_ref()
+            .map_or(remembered, |s| remembered.max(s.feed.seq))
+    }
+
+    /// Newer versions in the held feed? A stale held feed never reads as "up to date".
+    pub(super) fn found_in_held(&self, store: &EngineStore) -> Found {
+        let Some(signed) = self.feed.as_ref() else {
+            return Found::Failed;
+        };
+        let running = policy::app_version();
+        if freshness(&signed.feed, 0, jiff::Timestamp::now()) == Freshness::Stale {
+            Found::Stale
+        } else if newer_release(&signed.feed, running).is_some()
+            || !engine_offers(&signed.feed, store, running).is_empty()
+        {
+            Found::Newer
+        } else {
+            Found::UpToDate
+        }
+    }
+}
+
 impl Updates {
     /// One check; `false` = it failed (the schedule retries sooner).
     pub(super) async fn check(self: Arc<Self>, trigger: Trigger) -> bool {
@@ -36,7 +78,8 @@ impl Updates {
         }
         self.inner.lock().checking = true;
         self.refresh();
-        let max_seq = self.doc.read(|d| d.max_seq);
+        let remembered = self.doc.read(|d| d.max_seq);
+        let max_seq = self.inner.lock().seq_floor(remembered);
         let ways = self.ways();
         let result = fetch_feed(&policy::FEED_BASES, &ways, policy::trusted_keys(), max_seq).await;
         let ok = match result {
@@ -44,10 +87,11 @@ impl Updates {
                 self.accept(fetched);
                 true
             }
-            // Every mirror is behind the feed we already hold: nothing new, the held one stands.
+            // Older mirrors prove nothing without a usable local copy.
             Err(FetchError::Older) => {
-                self.record(None, self.found_in_held());
-                true
+                let found = self.inner.lock().found_in_held(&self.store);
+                self.record(None, found);
+                found != Found::Failed
             }
             Err(err) => {
                 tracing::warn!(%err, "update check failed");
@@ -97,7 +141,7 @@ impl Updates {
         let found = if stale {
             Found::Stale
         } else {
-            self.found_in_held()
+            self.inner.lock().found_in_held(&self.store)
         };
         if let Err(err) = self.doc.update(|d| d.max_seq = d.max_seq.max(seq)) {
             tracing::warn!(%err, "update seq not stored");
@@ -106,24 +150,6 @@ impl Updates {
         self.record(Some(source), found);
         self.tell_security();
         self.tell_offer();
-    }
-
-    /// Newer versions in the held feed? A stale held feed never reads as "up to date".
-    fn found_in_held(&self) -> Found {
-        let inner = self.inner.lock();
-        let Some(signed) = inner.feed.as_ref() else {
-            return Found::UpToDate;
-        };
-        let running = policy::app_version();
-        if freshness(&signed.feed, 0, jiff::Timestamp::now()) == Freshness::Stale {
-            Found::Stale
-        } else if newer_release(&signed.feed, running).is_some()
-            || !engine_offers(&signed.feed, &self.store, running).is_empty()
-        {
-            Found::Newer
-        } else {
-            Found::UpToDate
-        }
     }
 
     fn record(&self, source: Option<vpnte_update::fetch::Source>, result: Found) {

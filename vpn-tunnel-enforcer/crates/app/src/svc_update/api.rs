@@ -4,7 +4,6 @@ use std::sync::Arc;
 use tokio::sync::watch;
 use vpnte_base::{AppError, AppResult, Msg};
 use vpnte_ui::updates::{UpdatesApi, UpdatesView};
-use vpnte_update::pending::Outcome;
 use vpnte_update::policy;
 
 use super::Updates;
@@ -118,11 +117,7 @@ impl UpdatesApi for Handle {
     }
 
     async fn retry_installer(&self) -> AppResult<()> {
-        // The kept installer is reused when it still matches the feed's SHA-256.
-        if matches!(self.0.inner.lock().outcome, Some(Outcome::Failed { .. })) {
-            self.0.inner.lock().outcome = None;
-        }
-        self.0.update_app()
+        self.0.retry_installer()
     }
 
     async fn dismiss(&self) -> AppResult<()> {
