@@ -199,6 +199,35 @@ impl Servers {
         self.store.mode()
     }
 
+    /// Reserve the server list in a multi-store config import. No state or
+    /// event is published by staging; a dropped, stale or failed batch is quiet.
+    pub fn stage_transfer<'a>(
+        &'a self,
+        batch: &mut vpnte_core::store::Batch<'a>,
+        expected: &ServersDoc,
+        next: &ServersDoc,
+    ) -> AppResult<()> {
+        batch.stage(&self.store, expected, next)?;
+        if expected != next {
+            let active = (expected.active_profile_id != next.active_profile_id)
+                .then(|| next.active_profile_id.clone());
+            // The running session may be using an implicit fallback, not the
+            // stored selection. Supersede its lookups for any key replacement,
+            // while the same writer lock as record_country is still reserved.
+            let changed_keys = active.is_some() || expected.profiles != next.profiles;
+            batch.on_commit(move || {
+                if changed_keys {
+                    self.geo_generation.fetch_add(1, Ordering::SeqCst);
+                }
+                self.emit(ServersEvent::Changed);
+                if let Some(id) = active {
+                    self.emit(ServersEvent::ActiveChanged(id));
+                }
+            });
+        }
+        Ok(())
+    }
+
     /// Banner text for a read-only or set-aside `profiles.json`.
     pub fn notice(&self) -> Option<Msg> {
         self.store.notice()

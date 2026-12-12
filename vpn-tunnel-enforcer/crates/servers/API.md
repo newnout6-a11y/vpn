@@ -521,6 +521,8 @@ pub fn plan(before: &ServersDoc, profiles: Option<&[Value]>, groups: Option<&[Va
             merge: bool, redacted: bool) -> AppResult<(ServersDoc, u32)>;
 impl Servers {
     pub fn replace_if_current(&self, expected: &ServersDoc, new: &ServersDoc) -> AppResult<()>;
+    pub fn stage_transfer<'a>(&'a self, batch: &mut vpnte_core::store::Batch<'a>,
+        expected: &ServersDoc, next: &ServersDoc) -> AppResult<()>;
 }
 ```
 
@@ -543,6 +545,10 @@ not key identity. A non-empty, fully applicable Replace may remove omitted ordin
 rows; an empty, redacted, damaged or partial list never does. Same-ID edits with valid keys
 can still apply in a partial list. Commit only against the exact previewed document; a stale
 preview fails without overwriting a newer edit.
+For a multi-document operation use `stage_transfer` instead of `replace_if_current`.
+Staging also protects an unchanged server list that the selected schedules depend on.
+On successful batch commit the server owner invalidates stale exit lookups and notifies
+list listeners; dropping an uncommitted batch has no observable effect on the list.
 
 ## Errors and i18n keys
 

@@ -1,4 +1,6 @@
 //! Interchange tests: no subscription fetcher, app state or network access.
+mod batch;
+
 use super::*;
 use crate::model::tests::{TempDir, UUID_A, UUID_B, UUID_C, vless};
 use crate::model::{ArchiveReason, Archived, FetchNote};
