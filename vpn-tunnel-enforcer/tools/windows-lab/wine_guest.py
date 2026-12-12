@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "lab"))
@@ -24,7 +25,7 @@ from vm import KERNEL
 WINE = "usr/lib/x86_64-linux-gnu/wine"
 WINE_PINS = json.loads((HERE / "wine-pins.json").read_text())
 CASES = json.loads((HERE / "wine-cases.json").read_text())
-PACKETS = {"sink", "vpnte-probes", "vpnte-update"}
+PACKETS = {"sink", "vpnte-probes", "vpnte-update", "vpnte-engine", "vpnte-proxies"}
 VM_PINS = {name: pin for name, pin in deps.PINS.items()
            if name not in {"iproute2.deb", "tcpdump.deb"}}
 ENV = {"PATH": os.defpath, "LC_ALL": "C"}
@@ -147,7 +148,7 @@ def collect_artifacts(packages, output, root):
 def build(packages):
     for package in packages:
         selectors(package)
-        require(package.startswith("vpnte-"), "use --pe for the standalone sink")
+        require(package.startswith("vpnte-"), "standalone Rust tests require --pe")
     require(len(packages) == len(set(packages)), "duplicate build selector")
     workspace = HERE.parents[1]
     target = (workspace / os.environ.get("CARGO_TARGET_DIR", "target")).resolve()
@@ -178,14 +179,35 @@ def webview_loader():
     return data
 
 
-def prepare(arc, binaries):
+def pe_bytes(path):
+    require(path.is_file() and path.suffix.lower() == ".exe", "expected PE")
+    data = path.read_bytes()
+    nt = int.from_bytes(data[60:64], "little")
+    require(data[:2] == b"MZ" and data[nt:nt+6] == b"PE\0\0d\x86", "expected AMD64 PE")
+    return data
+
+
+def product_version():
+    with (HERE.parents[1] / "Cargo.toml").open("rb") as f:
+        version = tomllib.load(f)["workspace"]["package"]["version"]
+    require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?", version),
+            "invalid workspace version")
+    return version
+
+
+def prepare(arc, binaries, product=None):
     script = (HERE / "wine-user.sh").read_text() + "\n"
+    if product:
+        require(not binaries, "run the product entry point separately")
+        data = pe_bytes(product)
+        print("PE vpn-tunnel-enforcer", hashlib.sha256(data).hexdigest(),
+              "expected version", product_version(), flush=True)
+        arc.add("lab/WebView2Loader.dll", webview_loader())
+        arc.add("lab/vpn-tunnel-enforcer.exe", data, 0o755)
+        script += "version_only\n"
     for package, path in binaries.items():
         names = selectors(package)
-        require(path.is_file() and path.suffix.lower() == ".exe", "expected test PE")
-        data = path.read_bytes()
-        nt = int.from_bytes(data[60:64], "little")
-        require(data[:2] == b"MZ" and data[nt:nt+6] == b"PE\0\0d\x86", "expected AMD64 PE")
+        data = pe_bytes(path)
         print("PE", package, hashlib.sha256(data).hexdigest(), len(names), flush=True)
         if package == "vpnte-app":
             arc.add("lab/WebView2Loader.dll", webview_loader())
@@ -194,7 +216,7 @@ def prepare(arc, binaries):
     arc.add("cases", (script + 'exit "$failed"\n').encode())
 
 
-def image(cache, local, target, binaries):
+def image(cache, local, target, binaries, product=None):
     for name in (VM_PINS | WINE_PINS):
         if name != "libwine.deb":
             subprocess.run(["dpkg-deb", "-x", cache / name, local], check=True, env=ENV)
@@ -216,7 +238,7 @@ def image(cache, local, target, binaries):
         wine_files(arc, local, cache / "libwine.deb")
         linux_libs(arc, local)
         arc.add("init", (HERE / "wine-init.sh").read_bytes(), 0o755)
-        prepare(arc, binaries)
+        prepare(arc, binaries, product)
 
 
 def run(local, target, log):
@@ -233,6 +255,17 @@ def run(local, target, log):
         subprocess.run(command, env=ENV | {"LD_LIBRARY_PATH": str(local / "usr/lib/x86_64-linux-gnu")},
                        stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                        timeout=720, check=True)
+
+
+def verify_version(text, version):
+    lines = text.splitlines()
+    marks = [line for line in lines if line.startswith("LAB_")]
+    require(any(line.startswith("wine-11.0 ") for line in lines), "Wine 11 not confirmed")
+    require(marks == ["LAB_NETWORK_BEFORE=lo", "LAB_UID=1000", "LAB_READY", "LAB_VERSION_BEGIN",
+                      "LAB_VERSION_DONE=0", "LAB_NETWORK_AFTER=lo", "LAB_EXIT=0"],
+            "version command failed or incomplete")
+    require(lines[lines.index("LAB_VERSION_BEGIN")+1:lines.index("LAB_VERSION_DONE=0")] == [version],
+            "version output does not match the workspace")
 
 
 def verify(text, packages):
@@ -287,17 +320,19 @@ def main():
     arg.add_argument("--fetch", action="store_true", help="fetch pinned Debian packages only, then exit")
     arg.add_argument("--build", action="append", default=[], metavar="SUITE",
                      help="build this workspace test PE with offline Cargo (repeatable)")
+    arg.add_argument("--app-version", type=Path, metavar="PRODUCT.EXE",
+                     help="run only the desktop binary's --version and require the workspace version")
     arg.add_argument("--pe", action="append", default=[], metavar="SUITE=TEST.EXE")
     arg.add_argument("--log", type=Path, help="new serial capture file (always keep it on failures)")
     opt = arg.parse_args()
     require(sys.platform == "linux" and os.uname().machine == "x86_64" and os.geteuid() != 0,
             "requires a non-root Linux x86_64 user")
     if opt.fetch:
-        require(not opt.pe and not opt.build and opt.log is None, "--fetch is a separate, preparation-only step")
+        require(not opt.pe and not opt.build and not opt.app_version and opt.log is None, "--fetch is a separate, preparation-only step")
         dependencies(opt.cache, True)
         return
-    require(opt.log and not opt.log.exists() and (opt.pe or opt.build),
-            "need --build or --pe and a new --log path")
+    require(opt.log and not opt.log.exists() and bool(opt.pe or opt.build) != bool(opt.app_version),
+            "need either unit tests or --app-version, and a new --log path")
     bins = {}
     for pair in opt.pe:
         package, _, path = pair.partition("=")
@@ -308,13 +343,20 @@ def main():
     dependencies(opt.cache, False)
     if opt.build:
         bins.update(build(opt.build))
-    require(sum(p.stat().st_size for p in bins.values()) <= 380 << 20, "split into smaller batches")
+    inputs = [opt.app_version] if opt.app_version else bins.values()
+    require(sum(p.stat().st_size for p in inputs) <= 380 << 20, "split into smaller batches")
     with tempfile.TemporaryDirectory() as temp:
         local = Path(temp) / "local"
         target = Path(temp) / "guest.cpio.gz"
-        image(opt.cache, local, target, bins)
+        image(opt.cache, local, target, bins, opt.app_version)
         run(local, target, opt.log)
-    passed = verify(opt.log.read_text(errors="replace"), bins)
+    serial = opt.log.read_text(errors="replace")
+    if opt.app_version:
+        version = product_version()
+        verify_version(serial, version)
+        print("EXACTLY one --version verified:", version, "under Wine, not native Windows.")
+        return
+    passed = verify(serial, bins)
     print(f"EXACTLY {passed} cases verified under Wine, not native Windows.")
 
 

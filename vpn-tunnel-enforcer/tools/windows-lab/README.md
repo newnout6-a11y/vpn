@@ -179,3 +179,45 @@ python3 "$lab/wine_guest.py" "$cache" --build vpnte-app \
 
 Ни Wine, ни факт линковки PE не доказывают работу драйвера, системной службы,
 фильтров BFE, NTFS ACL, UAC, интерфейса или изоляции настоящих учётных записей.
+
+Для полного **разрешённого списка** из `wine-cases.json` дополнить предыдущие
+команды (один и тот же чистый коммит, каждый раз новый файл журнала):
+
+```bash
+rustc --edition 2024 --target x86_64-pc-windows-gnu --test xtask/src/smoke_process.rs -o "$out/smoke-process.exe"
+python3 "$lab/wine_guest.py" "$cache" --pe smoke-process="$out/smoke-process.exe" \
+  --build vpnte-cleanup --build vpnte-winnet --log "$out/recovery.log" | tee "$out/recovery.sha"
+python3 "$lab/wine_guest.py" "$cache" --build vpnte-engine --build vpnte-proxies \
+  --build vpnte-automation --log "$out/engine.log" | tee "$out/engine.sha"
+python3 "$lab/wine_guest.py" "$cache" --build vpnte-service --build vpnte-tunnel \
+  --log "$out/service.log" | tee "$out/service.sha"
+```
+
+Сценарии WFP и захвата сетевого адаптера здесь используют модели состояний,
+а не драйверы. Проверка `legacy::firewall::tests::long_path_spelling` осталась
+обязательной в `hosted.ps1`, но не входит в набор Wine. На Wine 11 реальный
+первичный прогон показал отличие регистра имён от ожидаемой семантики NTFS.
+Это не успех теста и не основание ослаблять проверку Windows. Отдельная
+проверка `smoke-process` запускает только дочерние тестовые процессы,
+не установщик: проверяются задержка, большой вывод, изоляция папок и удаление
+собственных временных данных.
+
+Отдельный прогон **обычного исполняемого файла**, не тестового PE, по
+точке входа `vpn-tunnel-enforcer.exe --version`:
+
+```bash
+cargo build --locked --offline --target x86_64-pc-windows-gnu -p vpnte-app --bin vpn-tunnel-enforcer -j1
+exe="${CARGO_TARGET_DIR:-target}/x86_64-pc-windows-gnu/debug/vpn-tunnel-enforcer.exe"
+python3 "$lab/wine_guest.py" "$cache" --app-version "$exe" \
+  --log "$out/version.log" | tee "$out/version.sha"
+```
+
+Эта команда не передаёт произвольные аргументы и не запускает GUI или
+установку. Успех требует ровно одной строки с версией из Cargo.toml, пустого
+stderr, кода выхода 0 и подтверждения изоляции до и после. Для проверки
+синтетических экспортов диагностики дополнительно выполнить:
+
+```bash
+python3 "$lab/wine_guest.py" "$cache" --build vpnte-forensics \
+  --log "$out/forensics.log" | tee "$out/forensics.sha"
+```

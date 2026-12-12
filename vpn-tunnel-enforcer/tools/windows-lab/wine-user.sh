@@ -28,3 +28,17 @@ run() {
     echo "LAB_DONE=$label/$rc"
     if [ "$rc" -ne 0 ]; then failed=1; fi
 }
+
+# This route cannot accept arbitrary product arguments or activate the service.
+version_only() {
+    echo LAB_VERSION_BEGIN
+    rc=0
+    timeout 90 "$wine" /lab/vpn-tunnel-enforcer.exe --version >/tmp/version 2>/tmp/errors || rc=$?
+    cat /tmp/version
+    if [ -s /tmp/errors ]; then
+        cat /tmp/errors
+        rc=1
+    fi
+    echo "LAB_VERSION_DONE=$rc"
+    if [ "$rc" -ne 0 ]; then failed=1; fi
+}

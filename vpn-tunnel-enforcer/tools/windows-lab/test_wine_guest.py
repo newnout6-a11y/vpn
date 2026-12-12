@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from wine_guest import CASES, TARGET, collect_artifacts, prepare, selectors, verify
+from wine_guest import CASES, TARGET, collect_artifacts, prepare, selectors, verify, verify_version
 
 OK = """LAB_NETWORK_BEFORE=lo
 LAB_UID=1000
@@ -55,6 +55,16 @@ class TestReceipts(unittest.TestCase):
                         (obj | {"executable": str(elsewhere)}, finish)]:
                 with self.assertRaises(ValueError):
                     collect(*bad)
+
+    def test_version_requires_a_clean_named_receipt(self):
+        serial = (OK.split("LAB_BEGIN=")[0] + "LAB_VERSION_BEGIN\n2.0.0\nLAB_VERSION_DONE=0\n"
+                  "LAB_NETWORK_AFTER=lo\nLAB_EXIT=0\n")
+        verify_version(serial.replace("\n", "\r\n"), "2.0.0")
+        for bad in [OK, "", serial + serial, serial.replace("2.0.0", "2.1.0"),
+                    serial.replace("2.0.0", "2.0.0\nwarning"), serial.replace("=lo", "=eth0"),
+                    serial.replace("LAB_VERSION_DONE=0", "LAB_VERSION_DONE=1")]:
+            with self.assertRaises(ValueError):
+                verify_version(bad, "2.0.0")
 
     def test_exact_cases(self):
         self.assertEqual(verify(OK.replace("\n", "\r\n"), ["sink"]), 2)
