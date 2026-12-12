@@ -140,38 +140,71 @@ impl Host for Windows {
             Err(err) => return Outcome::Failed(hresult(&err)),
         };
         let started = Instant::now();
-        let code = loop {
-            if progress.cancelled() {
-                return Outcome::Cancelled;
-            }
-            match child.try_wait() {
+        wait_for_install(
+            || {
                 // The exit code is an HRESULT: keep its bits.
-                Ok(Some(status)) => break status.code().map_or(0x8000_4005, |c| c as u32),
-                Ok(None) if started.elapsed() > RUN_LIMIT => return Outcome::Pending,
-                Ok(None) => std::thread::sleep(POLL),
-                Err(err) => return Outcome::Failed(hresult(&err)),
-            }
-        };
-        if code == 0 {
-            let settled = Instant::now() + SETTLE;
-            while !self.runtime() && Instant::now() < settled {
-                if progress.cancelled() {
-                    return Outcome::Cancelled;
-                }
-                std::thread::sleep(POLL);
-            }
-        }
-        if self.runtime() {
-            Outcome::Ready
-        } else {
-            classify(code)
-        }
+                child
+                    .try_wait()
+                    .map(|status| status.map(|s| s.code().map_or(0x8000_4005, |c| c as u32)))
+            },
+            || self.runtime(),
+            || progress.cancelled(),
+            || started.elapsed(),
+            std::thread::sleep,
+        )
     }
 
     fn tell(&self, lines: &[Msg]) {
         use windows::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION;
         super::message_box(lines, self.lang, MB_ICONINFORMATION);
     }
+}
+
+/// Runtime registration and bootstrapper exit are independent. Poll the
+/// process and cancellation promptly, check the runtime at most once a second
+/// during a download, and always recheck at exit or timeout. As on Cancel,
+/// leaving early only ends our wait; it does not kill the installer.
+fn wait_for_install(
+    mut status: impl FnMut() -> std::io::Result<Option<u32>>,
+    runtime: impl Fn() -> bool,
+    cancelled: impl Fn() -> bool,
+    elapsed: impl Fn() -> Duration,
+    pause: impl Fn(Duration),
+) -> Outcome {
+    let mut next_check = Duration::ZERO;
+    loop {
+        if cancelled() {
+            return Outcome::Cancelled;
+        }
+        let result = status();
+        let now = elapsed();
+        if !matches!(result, Ok(None)) || now >= next_check || now >= RUN_LIMIT {
+            if runtime() {
+                return Outcome::Ready;
+            }
+            next_check = now.saturating_add(Duration::from_secs(1));
+        }
+        match result {
+            Ok(Some(0)) => break,
+            Ok(Some(code)) => return classify(code),
+            Ok(None) if now >= RUN_LIMIT => return Outcome::Pending,
+            Ok(None) => pause(POLL),
+            Err(err) => return Outcome::Failed(hresult(&err)),
+        }
+    }
+
+    // A successful bootstrapper can exit before Windows registers WebView2.
+    let deadline = elapsed().saturating_add(SETTLE);
+    while elapsed() < deadline {
+        pause(POLL);
+        if cancelled() {
+            return Outcome::Cancelled;
+        }
+        if runtime() {
+            return Outcome::Ready;
+        }
+    }
+    Outcome::Pending
 }
 
 #[cfg(test)]

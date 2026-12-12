@@ -213,3 +213,96 @@ fn real_detection_sees_a_registered_runtime() {
     let host = super::Windows { lang: Lang::En };
     assert!(host.runtime(), "registered {version}, but no runtime found");
 }
+
+/// A virtual clock and in-memory replies only. No WebView, child process,
+/// registry query, sleep or message box.
+#[test]
+fn registration_while_the_installer_runs_beats_the_timeout() {
+    use super::{Outcome::*, POLL, RUN_LIMIT, wait_for_install};
+    use std::{cell::Cell, time::Duration};
+
+    for (ready, stop, want) in [
+        (Duration::from_secs(2), Duration::from_secs(2) + POLL, Ready),
+        (RUN_LIMIT, RUN_LIMIT, Ready),
+        (RUN_LIMIT + POLL, RUN_LIMIT, Pending),
+    ] {
+        // Start off the one-second polling grid to force a final read.
+        let time = Cell::new(POLL);
+        let result = wait_for_install(
+            || Ok(None),
+            || time.get() >= ready,
+            || false,
+            || time.get(),
+            |by| {
+                assert!(time.get() < RUN_LIMIT);
+                time.set(time.get() + by);
+            },
+        );
+        assert_eq!(result, want);
+        assert_eq!(time.get(), stop);
+    }
+}
+
+#[test]
+fn successful_exit_settles_without_polling_the_child_again() {
+    use super::{Outcome::*, POLL, SETTLE, wait_for_install};
+    use std::{cell::Cell, time::Duration};
+
+    for (ready, cancel, want) in [
+        (SETTLE, None, Ready),
+        (SETTLE + POLL, None, Pending),
+        (POLL, Some(POLL), Cancelled),
+    ] {
+        let time = Cell::new(Duration::ZERO);
+        let mut finished = false;
+        let result = wait_for_install(
+            || {
+                assert!(!finished);
+                finished = true;
+                Ok(Some(0))
+            },
+            || time.get() >= ready,
+            || Some(time.get()) == cancel,
+            || time.get(),
+            |by| {
+                assert!(time.get() < SETTLE);
+                time.set(time.get() + by);
+            },
+        );
+        assert_eq!(result, want);
+        assert_eq!(time.get(), cancel.unwrap_or(SETTLE));
+    }
+}
+
+#[test]
+fn installer_errors_keep_their_codes_and_cancel_stays_quiet() {
+    use super::{Outcome::*, wait_for_install};
+    use std::time::Duration;
+
+    let run = |status, ready| {
+        let mut reply = Some(status);
+        wait_for_install(
+            || reply.take().expect("single status poll"),
+            || ready,
+            || false,
+            || Duration::ZERO,
+            |_| panic!("already finished"),
+        )
+    };
+    assert_eq!(run(Ok(Some(0x8007_2EFD)), false), Offline);
+    assert_eq!(run(Ok(Some(1)), true), Ready);
+    assert_eq!(
+        run(Err(std::io::Error::from_raw_os_error(5)), false),
+        Failed(0x8007_0005)
+    );
+    assert_eq!(
+        wait_for_install(
+            || panic!("cancelled"),
+            || panic!("cancelled"),
+            || true,
+            || Duration::ZERO,
+            |_| panic!("cancelled"),
+        ),
+        Cancelled
+    );
+}
