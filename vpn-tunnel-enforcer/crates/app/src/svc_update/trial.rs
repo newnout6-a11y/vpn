@@ -37,35 +37,39 @@ pub(super) fn spawn(u: &Arc<Updates>) {
 /// Each time the tunnel settles, the engine files its runtime started since the last settle
 /// count: for «подключено», or against it after an error. A start the user cancelled or
 /// stopped says nothing about the engine.
-async fn watch_starts(
+fn watch_starts(
     mut snapshot: watch::Receiver<TunnelSnapshot>,
     mut starts: watch::Receiver<EngineStarts>,
     count: impl Fn(&'static str, &Path, bool),
     cancel: CancellationToken,
-) {
+) -> impl Future<Output = ()> {
+    // Capture the baseline before spawning: an attempt can finish before the
+    // runtime first polls this task. Counting it as our baseline loses it.
     let mut seen = starts.borrow_and_update().clone();
-    loop {
-        tokio::select! {
-            changed = snapshot.changed() => if changed.is_err() { return },
-            () = cancel.cancelled() => return,
-        }
-        let (transition, state) = {
-            let snap = snapshot.borrow_and_update();
-            (snap.transition, snap.state)
-        };
-        if transition.is_some() {
-            continue;
-        }
-        let now = starts.borrow_and_update().clone();
-        let ran = ran_since(&seen, &now);
-        seen = now;
-        let ok = match state {
-            TunnelState::Connected => true,
-            TunnelState::Error => false,
-            _ => continue,
-        };
-        for (id, exe) in &ran {
-            count(id, exe, ok);
+    async move {
+        loop {
+            tokio::select! {
+                changed = snapshot.changed() => if changed.is_err() { return },
+                () = cancel.cancelled() => return,
+            }
+            let (transition, state) = {
+                let snap = snapshot.borrow_and_update();
+                (snap.transition, snap.state)
+            };
+            if transition.is_some() {
+                continue;
+            }
+            let now = starts.borrow_and_update().clone();
+            let ran = ran_since(&seen, &now);
+            seen = now;
+            let ok = match state {
+                TunnelState::Connected => true,
+                TunnelState::Error => false,
+                _ => continue,
+            };
+            for (id, exe) in &ran {
+                count(id, exe, ok);
+            }
         }
     }
 }
@@ -194,6 +198,24 @@ mod tests {
     /// every task waits).
     async fn settle() {
         tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    /// A fast failure can settle after subscription but before the task first runs.
+    /// The next snapshot without another attempt must not count it twice.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_before_the_first_poll_still_counts_once() {
+        let t = tunnel();
+        let file = PathBuf::from(r"C:\engines\sing-box\1.14.5\sing-box.exe");
+        t.starts.send_modify(|s| {
+            s.singbox.count += 1;
+            s.singbox.exe = Some(file.clone());
+        });
+        t.snapshot.send_modify(|s| s.state = TunnelState::Error);
+        settle().await;
+        assert_eq!(t.take(), [(SINGBOX, file, false)]);
+        t.snapshot.send_modify(|s| s.state = TunnelState::Connected);
+        settle().await;
+        assert!(t.take().is_empty());
     }
 
     /// pfollow-b1 / a2: a start counts for an engine only when the runtime started that
