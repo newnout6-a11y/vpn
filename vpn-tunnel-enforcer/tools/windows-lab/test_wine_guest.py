@@ -3,9 +3,9 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from wine_guest import CASES, TARGET, collect_artifacts, prepare, selectors, verify, verify_version
+from wine_guest import CASES, TARGET, collect_artifacts, prepare, reviewed_subset, selectors, verify, verify_version
 
 OK = """LAB_NETWORK_BEFORE=lo
 LAB_UID=1000
@@ -55,6 +55,31 @@ class TestReceipts(unittest.TestCase):
                         (obj | {"executable": str(elsewhere)}, finish)]:
                 with self.assertRaises(ValueError):
                     collect(*bad)
+
+    def test_reviewed_subset_can_only_narrow_selected_suites(self):
+        name = CASES["vpnte-app"][0]
+        seed = {"vpnte-app": [name]}
+        self.assertEqual(reviewed_subset(json.dumps(seed), seed), seed)
+        for bad in [{}, [], {"vpnte-app": []}, {"vpnte-app": [1]}, {"vpnte-app": name},
+                    {"vpnte-app": [name, name]}, {"vpnte-app": ["other::case"]},
+                    {"vpnte-app": [CASES["vpnte-ui"][0]]}, {"vpnte-app": [name], "sink": []}]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                reviewed_subset(json.dumps(bad), seed)
+        with self.assertRaises(ValueError):
+            reviewed_subset('{"vpnte-app": [], ' + json.dumps(seed)[1:], seed)
+        with self.assertRaises(ValueError):
+            reviewed_subset(json.dumps(seed), [*seed, "sink"])
+
+    def test_ui_loader_is_added_once_even_for_a_joint_guest(self):
+        for suites in [("vpnte-ui",), ("vpnte-app",), ("vpnte-app", "vpnte-ui")]:
+            arc = Mock()
+            with self.subTest(suites=suites), patch.dict(CASES, {"vpnte-ui": ["tray::tests::ask"]}), \
+                    patch("wine_guest.pe_bytes", return_value=b"fixture"), \
+                    patch("wine_guest.webview_loader", return_value=b"import") as load:
+                prepare(arc, dict.fromkeys(suites))
+                load.assert_called_once_with()
+                self.assertEqual([c.args for c in arc.add.call_args_list
+                                  if c.args[0].endswith(".dll")], [("lab/WebView2Loader.dll", b"import")])
 
     def test_version_requires_a_clean_named_receipt(self):
         serial = (OK.split("LAB_BEGIN=")[0] + "LAB_VERSION_BEGIN\n2.0.0\nLAB_VERSION_DONE=0\n"

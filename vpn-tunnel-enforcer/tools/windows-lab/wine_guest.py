@@ -119,6 +119,23 @@ def selectors(package):
     return cases
 
 
+def reviewed_subset(data, packages):
+    """An evidence file may narrow a run, never introduce new suite names or cases."""
+    def distinct(pairs):
+        require(len(dict(pairs)) == len(pairs), "duplicate suite selector")
+        return dict(pairs)
+
+    subset = json.loads(data, object_pairs_hook=distinct)
+    require(isinstance(subset, dict) and subset and set(subset) == set(packages),
+            "subset must specify every and only the selected suites")
+    for package, names in subset.items():
+        allowed = set(selectors(package))
+        require(isinstance(names, list) and names and
+                all(isinstance(name, str) and name in allowed for name in names) and
+                len(names) == len(set(names)), f"{package}: expected unique reviewed cases")
+    return subset
+
+
 TARGET = "x86_64-pc-windows-gnu"
 
 
@@ -205,12 +222,12 @@ def prepare(arc, binaries, product=None):
         arc.add("lab/WebView2Loader.dll", webview_loader())
         arc.add("lab/vpn-tunnel-enforcer.exe", data, 0o755)
         script += "version_only\n"
+    if {"vpnte-app", "vpnte-ui"}.intersection(binaries):
+        arc.add("lab/WebView2Loader.dll", webview_loader())
     for package, path in binaries.items():
         names = selectors(package)
         data = pe_bytes(path)
         print("PE", package, hashlib.sha256(data).hexdigest(), len(names), flush=True)
-        if package == "vpnte-app":
-            arc.add("lab/WebView2Loader.dll", webview_loader())
         arc.add("lab/" + package + ".exe", data, 0o755)
         script += "run " + package + " " + " ".join(names) + "\n"
     arc.add("cases", (script + 'exit "$failed"\n').encode())
@@ -323,12 +340,15 @@ def main():
     arg.add_argument("--app-version", type=Path, metavar="PRODUCT.EXE",
                      help="run only the desktop binary's --version and require the workspace version")
     arg.add_argument("--pe", action="append", default=[], metavar="SUITE=TEST.EXE")
+    arg.add_argument("--subset", type=Path, metavar="REVIEWED.JSON",
+                     help="narrow tests to exact names already allowlisted, for all selected suites")
     arg.add_argument("--log", type=Path, help="new serial capture file (always keep it on failures)")
     opt = arg.parse_args()
     require(sys.platform == "linux" and os.uname().machine == "x86_64" and os.geteuid() != 0,
             "requires a non-root Linux x86_64 user")
     if opt.fetch:
-        require(not opt.pe and not opt.build and not opt.app_version and opt.log is None, "--fetch is a separate, preparation-only step")
+        require(not opt.pe and not opt.build and not opt.app_version and not opt.subset
+                and opt.log is None, "--fetch is a separate, preparation-only step")
         dependencies(opt.cache, True)
         return
     require(opt.log and not opt.log.exists() and bool(opt.pe or opt.build) != bool(opt.app_version),
@@ -340,6 +360,13 @@ def main():
         require(package not in bins, "repeated suite")
         bins[package] = Path(path)
     require(not set(bins).intersection(opt.build), "suite provided twice")
+    if opt.subset:
+        require(not opt.app_version and opt.subset.is_file(), "expected a test subset file")
+        with opt.subset.open("rb") as f:
+            data = f.read((1 << 20) + 1)
+        require(len(data) <= 1 << 20, "oversize subset")
+        CASES.update(reviewed_subset(data, [*bins, *opt.build]))
+        print("Reviewed subset SHA256:", hashlib.sha256(data).hexdigest(), flush=True)
     dependencies(opt.cache, False)
     if opt.build:
         bins.update(build(opt.build))

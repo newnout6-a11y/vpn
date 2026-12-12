@@ -13,7 +13,7 @@ $PSNativeCommandUseErrorActionPreference = $true
 if (-not $IsWindows -or -not $DisposableIsolatedGuest -or
     -not $ReviewedCommit -or -not $InstallerSha256 -or $env:GITHUB_ACTIONS -or
     $env:COMPUTERNAME -cne 'VPNTE-LAB' -or $env:CI -cne 'true' -or
-    $env:VPNTE_LAN_TESTS -or $env:VPNTE_WINDOWS_LAB) {
+    $env:VPNTE_LAN_TESTS -or $env:VPNTE_WINDOWS_LAB -or $env:VPNTE_EXPORT_TEST_DISPOSABLE) {
     throw 'Only the prepared, disposable, offline Windows 11 guest is supported'
 }
 $os = Get-CimInstance Win32_OperatingSystem
@@ -76,6 +76,8 @@ $xtask = @('run','--quiet','--offline','--locked','--manifest-path','xtask/Cargo
            '--target-dir',(Join-Path $work 'xtask'),'--')
 & cargo @xtask verify
 $binary = (Build-LabTests -Packages @('vpnte-service') -Test 'windows_lab')['windows_lab']
+$exportTest = 'config_export::tests::ntfs_publishes_privately_without_overwriting_or_leaving_cancelled_bytes'
+$export = (Build-LabTests -Packages @('vpnte-winnet'))['vpnte_winnet']
 $sink = Join-Path $work 'vpnte-lab-sink.exe'
 rustc --edition 2024 -D warnings --target x86_64-pc-windows-msvc -C target-feature=+crt-static "$PSScriptRoot/sink.rs" -o $sink
 Write-Host "SINK SHA256=$((Get-FileHash -LiteralPath $sink).Hash)"
@@ -86,6 +88,14 @@ Assert-Pristine
 $before = Get-NetworkFingerprint
 Write-Host "BEFORE routes/dns/firewall-profiles=$before"
 try {
+    # Verify the real NTFS private-file contract before any service action.
+    Assert-LabBinary $export
+    try {
+        $env:VPNTE_EXPORT_TEST_DISPOSABLE = '1'
+        Invoke-LabCase $export.Path $exportTest $work $true
+    } finally {
+        $env:VPNTE_EXPORT_TEST_DISPOSABLE = $null
+    }
     $env:VPNTE_WINDOWS_LAB = $nonce
     Invoke-LabCase $binary.Path 'isolated_windows_guest' $work $true 570000
     $env:VPNTE_WINDOWS_LAB = $null
@@ -103,4 +113,4 @@ try {
     Assert-IsolatedNic
     if ($before -cne $after) { throw 'Network snapshot changed' }
 }
-Write-Host 'PASS service, two payload cycles, same-version upgrade, removal. Discard guest now.'
+Write-Host 'PASS private NTFS export, service, two payload cycles, same-version upgrade, removal. Discard guest now.'
