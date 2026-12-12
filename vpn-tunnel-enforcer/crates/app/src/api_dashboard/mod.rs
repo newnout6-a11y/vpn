@@ -124,6 +124,8 @@ struct Local {
     exit_facts: Option<project::ExitFacts>,
     /// Bumped by every transition: a check that started before it does not land.
     epoch: u64,
+    /// Cancel checks when the existing dashboard adapter watch sees a change.
+    route_network: CancellationToken,
     /// Last seen `(state, transition)` of the snapshot.
     phase: Option<(TunnelState, Option<Transition>)>,
     /// Country of an exit address, looked up for that address.

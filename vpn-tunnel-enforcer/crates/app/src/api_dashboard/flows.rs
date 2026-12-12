@@ -112,6 +112,7 @@ pub(super) struct FakeTunnel {
     /// What the next disconnect / leak check / shutdown answer.
     pub disconnect_warnings: Vec<Msg>,
     pub leak: Mutex<Option<CheckReport>>,
+    before_check_returns: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub shutdown: Mutex<ShutdownReport>,
     prepared: std::sync::atomic::AtomicUsize,
     finished: std::sync::atomic::AtomicUsize,
@@ -132,6 +133,7 @@ impl FakeTunnel {
             gate: Mutex::new(CancellationToken::new()),
             disconnect_warnings: vec![Msg::new("w.one"), Msg::new("w.two")],
             leak: Mutex::new(None),
+            before_check_returns: Mutex::new(None),
             shutdown: Mutex::new(ShutdownReport::default()),
             prepared: Default::default(),
             finished: Default::default(),
@@ -235,6 +237,9 @@ impl TunnelOps for FakeTunnel {
         self.evidence.subscribe()
     }
     async fn leak_check(&self, _cancel: CancellationToken) -> AppResult<CheckReport> {
+        if let Some(change) = self.before_check_returns.lock().take() {
+            change();
+        }
         self.leak
             .lock()
             .clone()
@@ -467,6 +472,58 @@ mod cases {
         *fake.leak.lock() = None;
         assert!(within(dash.run_leak_check()).await.is_err());
         assert_eq!(dash.state().borrow().leak, Verdict::NotChecked);
+    }
+
+    /// A same-tick completion cannot lend a verdict to another session,
+    /// even when the dashboard feed saw no different final phase (A -> B -> A).
+    #[tokio::test]
+    async fn route_check_refuses_a_replaced_session_on_the_page_and_tray() {
+        let (hub, fake, _dir) = setup("route-replace");
+        let dash = Dashboard(hub.clone());
+        let tray = Tray(hub);
+        *fake.leak.lock() = Some(CheckReport {
+            ran_at: 1,
+            summary: CheckStatus::Fail,
+            headline: Msg::new("probes.leak.check.summary.fail"),
+            items: Vec::new(),
+        });
+        for from_tray in [false, true] {
+            let snapshots = fake.snapshot.clone();
+            *fake.before_check_returns.lock() = Some(Box::new(move || {
+                snapshots.send_modify(|s| s.revision += 1);
+            }));
+            let error = if from_tray {
+                within(tray.check_route()).await.unwrap_err()
+            } else {
+                within(dash.run_leak_check()).await.unwrap_err()
+            };
+            assert_eq!(error.kind, ErrorKind::Cancelled);
+            assert_eq!(dash.state().borrow().leak, Verdict::NotChecked);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_network_change_retires_both_completed_and_in_flight_route_checks() {
+        let (hub, fake, _dir) = setup("route-network");
+        let dash = Dashboard(hub.clone());
+        *fake.leak.lock() = Some(CheckReport {
+            ran_at: 1,
+            summary: CheckStatus::Warn,
+            headline: Msg::new("probes.leak.check.summary.warn"),
+            items: Vec::new(),
+        });
+        assert_eq!(within(dash.run_leak_check()).await.unwrap(), Verdict::Warn);
+        hub.route_network_changed();
+        assert_eq!(dash.state().borrow().leak, Verdict::NotChecked);
+
+        let weak = Arc::downgrade(&hub);
+        *fake.before_check_returns.lock() = Some(Box::new(move || {
+            weak.upgrade().unwrap().route_network_changed();
+        }));
+        let error = within(Tray(hub).check_route()).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Cancelled);
+        assert_eq!(dash.state().borrow().leak, Verdict::NotChecked);
+        assert_eq!(within(dash.run_leak_check()).await.unwrap(), Verdict::Warn);
     }
 
     /// Disconnect answers its first recovery warning; Smart RU is saved and published before

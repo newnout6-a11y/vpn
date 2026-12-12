@@ -205,6 +205,24 @@ async fn foreign_feed(hub: Arc<Hub>, cancel: CancellationToken) {
             () = cancel.cancelled() => return,
             change = rx.recv() => if change.is_none() { return },
         }
+        hub.route_network_changed();
+    }
+}
+
+impl Hub {
+    /// At admission a route check takes the generation of the observed adapters.
+    /// Invalidate the last verdict too; this is a diagnostic, not a reason to
+    /// disconnect, reconnect or change the firewall.
+    pub(super) fn route_network_changed(&self) {
+        let old = {
+            let mut local = self.local.lock();
+            local.epoch += 1;
+            local.leak = super::LeakFact::default();
+            std::mem::take(&mut local.route_network)
+        };
+        old.cancel();
+        self.publish_dashboard();
+        self.publish_tray();
     }
 }
 

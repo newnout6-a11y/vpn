@@ -237,7 +237,10 @@ impl Hub {
         let tunnel = self.tunnel()?;
         let hub = self.clone();
         detached(async move {
-            let epoch = hub.local.lock().epoch;
+            let (epoch, network) = {
+                let local = hub.local.lock();
+                (local.epoch, local.route_network.clone())
+            };
             let opts = RunOpts {
                 source,
                 ..RunOpts::default()
@@ -248,15 +251,25 @@ impl Hub {
                 .run(FeatureKind::LeakCheck, opts, move |lease| async move {
                     let token = lease.token().clone();
                     lease
-                        .wait(async move { tunnel.leak_check(token).await })
+                        .wait(async move {
+                            crate::api_maintenance::observe_session(
+                                tunnel.as_ref(),
+                                network,
+                                &token,
+                                tunnel.leak_check(token.clone()),
+                            )
+                            .await
+                        })
                         .await?
                 })
                 .await;
             {
                 let mut local = hub.local.lock();
-                if local.epoch == epoch {
-                    local.leak = res.as_ref().map_or_else(|_| LeakFact::default(), LeakFact::of);
+                if local.epoch != epoch {
+                    // Do not announce a stale success or leak from the tray or the log.
+                    return Err(AppError::cancelled());
                 }
+                local.leak = res.as_ref().map_or_else(|_| LeakFact::default(), LeakFact::of);
             }
             hub.publish_dashboard();
             if let Ok(report) = &res {

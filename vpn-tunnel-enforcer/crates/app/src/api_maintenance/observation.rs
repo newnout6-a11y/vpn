@@ -11,6 +11,18 @@ use super::refused;
 use crate::services::TunnelOps;
 use crate::support::changed_opt;
 
+/// The dashboard and tray share the same run observer as Maintenance. Their
+/// adapter watch has its own debounce and supplies the matching cancellation token.
+pub(crate) async fn observe_session<T>(
+    tunnel: &dyn TunnelOps,
+    network: CancellationToken,
+    cancel: &CancellationToken,
+    job: impl Future<Output = AppResult<T>>,
+) -> AppResult<T> {
+    let observed = Observation::begin(tunnel, network, cancel)?;
+    observed.during(job).await?
+}
+
 pub(super) struct Observation<'a> {
     tunnel: &'a dyn TunnelOps,
     cancel: &'a CancellationToken,

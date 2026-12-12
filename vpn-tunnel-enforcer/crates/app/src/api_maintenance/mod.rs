@@ -43,6 +43,7 @@ use crate::svc_tunnel::Built;
 use crate::svc_tunnel::scope::RunScope;
 pub(crate) use export::ExportSources;
 pub(crate) use network::network_key_now;
+pub(crate) use observation::observe_session;
 pub(crate) use repair::{RepairHost, WindowsHost};
 pub(crate) use selftest::other_vpn;
 
