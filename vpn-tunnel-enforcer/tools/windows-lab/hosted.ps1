@@ -503,6 +503,8 @@ $cases = [ordered]@{
         'setup::smoke::tests::smoke_rejects_empty_or_missing_resources'
         'setup::tests::missing_install_dir_refuses_every_command'
         'setup::tests::usage_errors_exit_2'
+        'svc_tunnel::remote::calls::tests::only_an_expected_status_is_observed_once_before_its_ticket_wakes'
+        'svc_tunnel::remote::tests::takeover::newer_push_carries_a_confirmed_run_but_cannot_recreate_it'
     )
     'vpnte-service' = @(
         'proto::wire::tests::rule_proof_is_private_opt_in_and_bound_to_a_live_owner'
@@ -575,6 +577,9 @@ $cases = [ordered]@{
         'update::sequence::tests::a_late_mirror_cannot_replace_unreadable_or_newer_receipts'
         'update::sequence::tests::missing_is_distinct_from_incomplete_unreadable_and_oversize'
         'update::sequence::tests::storage_recovery_never_lowers_an_observed_sequence'
+        'update::swap::tests::a_staged_release_obeys_the_mirror_expiry_boundary'
+        'update::swap::tests::a_waiting_release_needs_a_current_signed_listing'
+        'update::swap::tests::only_a_verified_newer_exe_is_ready'
     )
     'vpnte-cleanup' = @(
         'legacy::files::tests::unavailable_manifest_check_is_retried_without_erasing_the_journal'
