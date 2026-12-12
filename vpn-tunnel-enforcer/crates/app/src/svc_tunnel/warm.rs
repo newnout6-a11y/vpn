@@ -37,14 +37,20 @@ use crate::svc_auto::likely_picks;
 const NET_SETTLE: Duration = Duration::from_millis(1500);
 /// How many names of the selected server's group are resolved ahead besides its own (lab L11-4).
 const LIKELY: usize = 4;
+/// Bound background-only memory and work during large imports. At capacity
+/// a normal connect still resolves independently, as on any other cache miss.
+const MAX_WARM_NAMES: usize = 1024;
 /// How long a Tunnel start waits for lookups ahead still in flight at the click (lab L12-5: the
 /// service's own cold lookup of a graph's names took 951 ms).
 const JOIN: Duration = Duration::from_secs(1);
 
-/// Server names resolved ahead (the selected server's and its likely picks'), with when.
+/// A slot is reserved before asking: an empty vector remembers only the
+/// attempt, not a DNS answer. This includes unsuccessful lookups.
+type Attempts = HashMap<String, (Vec<IpAddr>, Instant)>;
+
 #[derive(Default)]
 pub(crate) struct Ahead {
-    answers: Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>,
+    answers: Mutex<Attempts>,
 }
 
 impl Ahead {
@@ -53,7 +59,7 @@ impl Ahead {
         let name = name.trim().to_ascii_lowercase();
         let answers = self.answers.lock();
         let (addrs, at) = answers.get(&name)?;
-        (at.elapsed() < resolve::RECENT_FOR).then(|| hint_of(name, addrs))
+        (!addrs.is_empty() && at.elapsed() < resolve::RECENT_FOR).then(|| hint_of(name, addrs))
     }
 
     /// The hints for `names` (at most [`MAX_HINT_NAMES`]): each answer of at most 10 min ago,
@@ -104,7 +110,7 @@ impl Ahead {
 
     /// One name ahead unless it was within 10 min (`resolve_ahead` remembers the answer).
     async fn ahead(&self, name: String, selected: bool) {
-        if self.hint(&name).is_some() {
+        if !self.reserve(&name) {
             return;
         }
         let asked = std::time::Instant::now();
@@ -116,10 +122,40 @@ impl Ahead {
                 } else {
                     tracing::info!(ms, "likely server resolved ahead");
                 }
-                self.answers.lock().insert(name, (addrs, Instant::now()));
+                // A failed start may have forgotten the hint while we were
+                // waiting. Do not put that obsolete answer back.
+                if let Some(slot) = self.answers.lock().get_mut(&name) {
+                    *slot = (addrs, Instant::now());
+                }
             }
             Err(err) => tracing::debug!(%err, "server not resolved ahead"),
         }
+    }
+
+    fn unexpired(&self) -> parking_lot::MutexGuard<'_, Attempts> {
+        let mut answers = self.answers.lock();
+        let now = Instant::now();
+        answers.retain(|_, (_, at)| *at + resolve::RECENT_FOR > now);
+        answers
+    }
+
+    /// Suppress repeat background queries on failure too. This reservation
+    /// is not a negative DNS response: a foreground request can still proceed.
+    fn reserve(&self, name: &str) -> bool {
+        let mut answers = self.unexpired();
+        if answers.contains_key(name) || answers.len() >= MAX_WARM_NAMES {
+            return false;
+        }
+        answers.insert(name.to_owned(), (Vec::new(), Instant::now()));
+        true
+    }
+
+    /// Forget retired rows even if the user never changes selections again.
+    fn expire_and_next(&self) -> Option<Instant> {
+        self.unexpired()
+            .values()
+            .map(|(_, at)| *at + resolve::RECENT_FOR)
+            .min()
     }
 }
 
@@ -214,6 +250,7 @@ pub(crate) fn spawn(ahead: Arc<Ahead>, servers: Arc<Servers>, cancel: Cancellati
                 },
                 Some(_) = next_change(&mut changes) => true,
                 () = until(settled) => true,
+                () = until(ahead.expire_and_next()) => false,
             };
             if again {
                 settled = None;
@@ -234,6 +271,42 @@ async fn next_change(changes: &mut Option<mpsc::Receiver<NetChange>>) -> Option<
     match changes {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_attempts_throttle_only_background_lookups_and_expire() {
+        let ahead = Ahead::default();
+        let name = "empty.warm.test";
+        let now = Instant::now();
+        assert!(ahead.reserve(name));
+        assert!(!ahead.reserve(name));
+        assert!(ahead.hint(name).is_none(), "a failed lookup is not a hint");
+        assert_eq!(ahead.expire_and_next(), Some(now + resolve::RECENT_FOR));
+        tokio::time::advance(resolve::RECENT_FOR - Duration::from_secs(1)).await;
+        assert!(!ahead.reserve(name));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(ahead.expire_and_next(), None);
+        assert!(ahead.answers.lock().is_empty());
+        assert!(ahead.reserve(name));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_background_cache_never_evicts_an_active_reservation() {
+        let ahead = Ahead::default();
+        for i in 0..MAX_WARM_NAMES {
+            assert!(ahead.reserve(&format!("row-{i}.test")));
+        }
+        assert!(!ahead.reserve("new.test"));
+        assert!(!ahead.reserve("row-0.test"));
+        assert!(ahead.hint("new.test").is_none());
+        tokio::time::advance(resolve::RECENT_FOR).await;
+        assert!(ahead.reserve("new.test"));
+        assert_eq!(ahead.answers.lock().len(), 1);
     }
 }
 
