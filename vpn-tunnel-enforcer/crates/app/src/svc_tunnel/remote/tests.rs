@@ -33,6 +33,7 @@ use crate::api_settings::test_support::TempDir;
 use crate::svc_core::docs::ProtectionDoc;
 
 mod fresh;
+mod guard_store;
 mod handover;
 mod hints;
 mod lost;

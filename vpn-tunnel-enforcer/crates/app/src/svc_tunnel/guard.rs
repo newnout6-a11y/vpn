@@ -32,8 +32,15 @@ fn needs_service() -> AppError {
     )
 }
 
-/// The kill-switch owner: keeps `protection.json` and `Settings::kill_switch` in step.
+fn sync_failed(source: AppError) -> AppError {
+    AppError::conflict(Msg::new("app.tunnel.protectionSyncFailed")).with_source(source)
+}
+
+/// The kill-switch owner: keeps the protection and settings stores in step.
 pub(super) struct Guard {
+    // Covers the whole read / service / local-save sequence, also for
+    // exception edits from outside the settings page.
+    changes: parking_lot::Mutex<()>,
     pub wfp: Option<Arc<Protection>>,
     settings: Arc<Store<Settings>>,
     doc: Arc<Store<ProtectionDoc>>,
@@ -83,6 +90,7 @@ impl Guard {
             None
         };
         Self {
+            changes: parking_lot::Mutex::new(()),
             wfp,
             settings,
             doc,
@@ -111,16 +119,83 @@ impl Guard {
         (self.wfp.is_none() && self.remote.installed()).then_some(&self.remote)
     }
 
-    /// Applies `next` where the filters live (the service) and saves it.
-    fn apply_remote(&self, remote: &Remote, next: &ProtectionSettings) -> AppResult<()> {
-        remote.apply_protection(next.clone())?;
-        self.persist(next)
+    /// Do not apply a known unsaveable change. A repair which needs only
+    /// one document is not blocked by an unrelated read-only mirror.
+    fn preflight(&self, next: &ProtectionSettings) -> AppResult<()> {
+        if self.doc.read(|d| &d.settings != next) {
+            self.doc.require_writable()?;
+        }
+        if self.settings.read(|s| s.kill_switch != next.level) {
+            self.settings.require_writable()?;
+        }
+        Ok(())
     }
 
-    /// Writes what the protection decided into both stores (runs under the protection lock).
-    fn persist(&self, s: &ProtectionSettings) -> AppResult<()> {
-        self.doc.update(|d| d.settings = s.clone())?;
-        self.settings.update(|x| x.kill_switch = s.level)
+    fn apply_remote(&self, remote: &Remote, next: &ProtectionSettings) -> AppResult<()> {
+        let prev = self.doc.read(|d| d.settings.clone());
+        self.preflight(next)?;
+        // A controller slot belongs to this link only. Never replay an old
+        // policy into a replacement service, or undo a newly accepted Always.
+        let link = remote.losses();
+        let retain = next.level == KillSwitchLevel::Strict && prev.level != next.level;
+        let matched = !retain
+            && prev != *next
+            && remote
+                .protection_status()
+                .is_ok_and(|s| s.level == prev.level);
+        remote.apply_protection(next.clone())?;
+        if let Err(err) = self.save_pair(next, !retain) {
+            if prev == *next {
+                return Err(err);
+            }
+            if !matched
+                || !remote
+                    .protection_status()
+                    .is_ok_and(|s| s.level == next.level)
+                || !matches!(link.has_changed(), Ok(false))
+                || remote.apply_protection(prev).is_err()
+            {
+                return Err(sync_failed(err));
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// For an in-process protection owner, a failed save makes it restore
+    /// the previous filters; the authoritative document must agree.
+    fn persist(&self, next: &ProtectionSettings) -> AppResult<()> {
+        self.save_pair(next, true)
+    }
+
+    fn save_pair(&self, next: &ProtectionSettings, undo: bool) -> AppResult<()> {
+        self.preflight(next)?;
+        let before = if self.doc.read(|d| &d.settings != next) {
+            Some(
+                self.doc
+                    .update(|d| std::mem::replace(&mut d.settings, next.clone()))?,
+            )
+        } else {
+            None
+        };
+        if self.settings.read(|s| s.kill_switch != next.level)
+            && let Err(err) = self.settings.update(|s| s.kill_switch = next.level)
+        {
+            if undo && let Some(previous) = before {
+                let restored = self.doc.update(|d| {
+                    if d.settings != *next {
+                        return false;
+                    }
+                    d.settings = previous;
+                    true
+                });
+                if !matches!(restored, Ok(true)) {
+                    return Err(sync_failed(err));
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn wfp(&self) -> AppResult<&Arc<Protection>> {
@@ -162,6 +237,7 @@ impl Guard {
     /// service); without WFP the other levels act through the system proxy (proxy mode). A
     /// refused level puts the saved one back into the settings (the caller may have written it).
     pub fn set_level(&self, level: KillSwitchLevel) -> AppResult<()> {
+        let _change = self.changes.lock();
         let result = match &self.wfp {
             _ if level == KillSwitchLevel::Strict && !self.always_available() => {
                 Err(needs_service())
@@ -182,7 +258,13 @@ impl Guard {
         };
         if result.is_err() {
             let saved = self.doc.read(|d| d.settings.level);
-            if let Err(e) = self.settings.update(|s| s.kill_switch = saved) {
+            if self.settings.read(|s| s.kill_switch != saved)
+                && let Err(e) = self.settings.update(|s| {
+                    if s.kill_switch == level {
+                        s.kill_switch = saved;
+                    }
+                })
+            {
                 tracing::warn!(error = %e, "kill-switch level not restored in settings");
             }
         }
@@ -192,23 +274,20 @@ impl Guard {
     /// Applies and persists the protection switches; `true` when leak protection changed (the
     /// TUN form follows it, so a running TUN session must restart).
     pub fn set_toggles(&self, toggles: Toggles) -> AppResult<bool> {
-        let before = self.doc.read(|d| d.settings.leak_protection);
+        let _change = self.changes.lock();
+        let mut next = self.doc.read(|d| d.settings.clone());
+        let changed = next.leak_protection != toggles.leak_protection;
+        next.leak_protection = toggles.leak_protection;
+        next.public_wifi_compat = toggles.public_wifi_compat;
+        next.allow_lan = toggles.allow_lan;
         if let Some(remote) = self.service() {
-            let mut next = self.doc.read(|d| d.settings.clone());
-            next.leak_protection = toggles.leak_protection;
-            next.public_wifi_compat = toggles.public_wifi_compat;
-            next.allow_lan = toggles.allow_lan;
             self.apply_remote(remote, &next)?;
-            return Ok(before != toggles.leak_protection);
+        } else {
+            let p = self.wfp()?;
+            self.preflight(&next)?;
+            p.apply_settings(next, &|s| self.persist(s))?;
         }
-        let p = self.wfp()?;
-        p.update_settings(toggles)?;
-        self.doc.update(|d| {
-            d.settings.leak_protection = toggles.leak_protection;
-            d.settings.public_wifi_compat = toggles.public_wifi_compat;
-            d.settings.allow_lan = toggles.allow_lan;
-        })?;
-        Ok(before != toggles.leak_protection)
+        Ok(changed)
     }
 
     /// Validates, applies and persists a new exception with a fresh id. A broad network is no
@@ -219,6 +298,7 @@ impl Guard {
         value: &str,
         label: &str,
     ) -> AppResult<KillSwitchException> {
+        let _change = self.changes.lock();
         let remote = self.service();
         let local = match remote {
             Some(_) => None,
@@ -244,6 +324,7 @@ impl Guard {
 
     /// Removes the exception `id`, applies and persists the list.
     pub fn remove_exception(&self, id: &str) -> AppResult<()> {
+        let _change = self.changes.lock();
         if let Some(remote) = self.service() {
             let mut next = self.doc.read(|d| d.settings.clone());
             next.exceptions.retain(|e| e.id != id);
@@ -256,13 +337,15 @@ impl Guard {
     /// Removes every filter of ours (outside a session: `Conflict` during one). An "Always" in
     /// force goes off with its filters; the saved level follows what now holds.
     pub fn release(&self) -> AppResult<RemoveReport> {
+        let _change = self.changes.lock();
         if let Some(remote) = self.service() {
             let report = remote.cleanup()?;
             let level = remote.protection_status()?.level;
             if self.doc.read(|d| d.settings.level) != level {
                 let mut next = self.doc.read(|d| d.settings.clone());
                 next.level = level;
-                self.persist(&next)?;
+                // Explicit cleanup already succeeded: never roll it back.
+                self.save_pair(&next, false).map_err(sync_failed)?;
             }
             return Ok(report);
         }
