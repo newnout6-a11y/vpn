@@ -15,6 +15,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vpnte_base::types::UnixMs;
+use vpnte_core::net::Host;
 use vpnte_core::store::Document;
 
 mod history;
@@ -115,6 +116,11 @@ impl DomainsDoc {
     /// not be recorded today are skipped; the newest [`MAX_DOMAINS`] are kept.
     pub fn from_legacy(old: &Value) -> Self {
         let num = |v: &Value, key: &str| v.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+        let bytes = |v: &Value, key: &str| {
+            v.get(key)
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| num(v, key) as u64)
+        };
         let mut records: Vec<DomainRecord> = old
             .get("domains")
             .and_then(Value::as_object)
@@ -128,17 +134,27 @@ impl DomainsDoc {
                     first_seen: first_seen.min(last_seen),
                     last_seen,
                     connections: num(rec, "count").max(0.0).min(u32::MAX as f64) as u32,
-                    bytes_up: num(rec, "bytesUp").max(0.0) as u64,
-                    bytes_down: num(rec, "bytesDown").max(0.0) as u64,
+                    bytes_up: bytes(rec, "bytesUp"),
+                    bytes_down: bytes(rec, "bytesDown"),
                     ..DomainRecord::new(&domain, 0)
                 })
             })
             .collect();
-        records.sort_by_key(|r| std::cmp::Reverse(r.last_seen));
-        records.truncate(MAX_DOMAINS);
-        Self {
-            domains: records.into_iter().map(|r| (r.domain.clone(), r)).collect(),
+        records.sort_by(|a, b| {
+            b.last_seen
+                .cmp(&a.last_seen)
+                .then_with(|| a.domain.cmp(&b.domain))
+        });
+        // Aliases must not consume the retention budget, nor let an old
+        // spelling overwrite a newer visit to the same normalized host.
+        let mut domains = BTreeMap::new();
+        for rec in records {
+            domains.entry(rec.domain.clone()).or_insert(rec);
+            if domains.len() == MAX_DOMAINS {
+                break;
+            }
         }
+        Self { domains }
     }
 }
 
@@ -163,8 +179,21 @@ pub fn normalize_host(raw: &str) -> Option<String> {
 }
 
 static LOCAL_HOST: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^localhost$|\.local$|\.internal$|\.lan$|\.home$|\.arpa$").expect("valid regex")
+    Regex::new(r"(?i)(^|\.)localhost$|\.local$|\.internal$|\.lan$|\.home$|\.arpa$")
+        .expect("valid regex")
 });
+
+/// Preserve display spelling but compare configured servers in the same
+/// ASCII representation that the resolver and the engines can report.
+fn ascii_alias(host: &str) -> Option<String> {
+    if host.is_ascii() {
+        return None;
+    }
+    match Host::parse(host).ok()? {
+        Host::Name(name) => Some(name),
+        Host::Ip(_) => None,
+    }
+}
 
 /// The normalised host if it is a site worth recording; `None` for IP literals, single labels,
 /// local / reverse / service-discovery names, DoH resolvers, `infra` (configured servers) and
@@ -181,7 +210,8 @@ pub fn should_record(raw: &str, infra: &HashSet<String>) -> Option<String> {
         || host.starts_with('_')
         || host.contains("._")
         || DOH_INFRA_HOSTS.contains(&host.as_str())
-        || infra.contains(&host);
+        || infra.contains(&host)
+        || (!infra.is_empty() && ascii_alias(&host).is_some_and(|ascii| infra.contains(&ascii)));
     (!noise).then_some(host)
 }
 

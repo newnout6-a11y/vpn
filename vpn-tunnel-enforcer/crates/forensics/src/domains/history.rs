@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use vpnte_base::types::UnixMs;
 
-use super::{DomainRecord, DomainsDoc, MAX_DOMAINS, normalize_host, should_record};
+use super::{DomainRecord, DomainsDoc, MAX_DOMAINS, ascii_alias, normalize_host, should_record};
 use crate::connections::ClashSnapshot;
 
 /// Bound of the CNAME alias map and of the IP → name map.
@@ -120,6 +120,9 @@ pub(super) struct Seen {
     host: String,
     up: u64,
     down: u64,
+    /// False after the record ages out. Preserve the byte high-water marks
+    /// and do not revive an idle flow simply because it is still open.
+    retained: bool,
 }
 
 /// In-memory history state: the records plus what the merge needs between snapshots.
@@ -141,7 +144,7 @@ pub struct History {
 impl History {
     /// State loaded from the stored document.
     pub fn new(doc: DomainsDoc) -> Self {
-        Self {
+        let mut history = Self {
             records: doc.domains.into_iter().collect(),
             seen: HashMap::new(),
             aliases: Recent::new(NAME_MAP_CAP),
@@ -149,7 +152,9 @@ impl History {
             recent: Recent::new(RECENT_CAP),
             infra: HashSet::new(),
             dirty: false,
-        }
+        };
+        history.prune(MAX_DOMAINS);
+        history
     }
 
     /// Replaces the configured server hosts; a host that becomes a server later is hidden from
@@ -158,6 +163,7 @@ impl History {
         self.infra = server_hosts
             .into_iter()
             .filter_map(|h| normalize_host(h.as_ref()))
+            .flat_map(|host| ascii_alias(&host).into_iter().chain([host]))
             .collect();
     }
 
@@ -195,6 +201,13 @@ impl History {
                 continue;
             };
             live.insert(&c.id);
+            if let Some(prev) = self.seen.get(&c.id)
+                && !prev.retained
+                && c.upload <= prev.up
+                && c.download <= prev.down
+            {
+                continue;
+            }
             let rec = self
                 .records
                 .entry(host.clone())
@@ -204,6 +217,10 @@ impl History {
                     let up = c.upload.saturating_sub(prev.up);
                     let down = c.download.saturating_sub(prev.down);
                     if up > 0 || down > 0 {
+                        if !prev.retained {
+                            rec.connections = rec.connections.saturating_add(1);
+                            prev.retained = true;
+                        }
                         rec.bytes_up = rec.bytes_up.saturating_add(up);
                         rec.bytes_down = rec.bytes_down.saturating_add(down);
                         rec.last_seen = now;
@@ -224,6 +241,7 @@ impl History {
                         host: host.clone(),
                         up: c.upload,
                         down: c.download,
+                        retained: true,
                     };
                     self.seen.insert(c.id.clone(), seen);
                     new_hosts.push(host.clone());
@@ -236,6 +254,7 @@ impl History {
                 rec.outbound = Some(outbound.clone());
                 changed = true;
             }
+            self.limit_pending();
         }
         self.seen.retain(|id, _| live.contains(id.as_str()));
         self.dirty |= changed;
@@ -277,6 +296,7 @@ impl History {
         rec.lookups = rec.lookups.saturating_add(1);
         rec.first_seen = rec.first_seen.min(now);
         rec.last_seen = now;
+        self.limit_pending();
         self.dirty = true;
         true
     }
@@ -294,6 +314,7 @@ impl History {
                 .cmp(&a.last_seen)
                 .then_with(|| a.domain.cmp(&b.domain))
         });
+        out.truncate(MAX_DOMAINS);
         out
     }
 
@@ -327,20 +348,30 @@ impl History {
         Some(DomainsDoc { domains })
     }
 
-    /// Keeps the `max` most recently seen records.
+    // Amortize eviction during a burst between writes. Reads and persisted
+    // documents still have the exact same MAX_DOMAINS limit and tie-breaker.
+    fn limit_pending(&mut self) {
+        if self.records.len() > MAX_DOMAINS * 2 {
+            self.prune(MAX_DOMAINS);
+        }
+    }
+
+    /// Keep the same newest rows as the list, including tied timestamps.
     pub(super) fn prune(&mut self, max: usize) {
         if self.records.len() <= max {
             return;
         }
-        let mut by_age: Vec<(UnixMs, String)> = self
+        let mut by_age: Vec<_> = self
             .records
-            .values()
-            .map(|r| (r.last_seen, r.domain.clone()))
+            .iter()
+            .map(|(key, r)| (std::cmp::Reverse(r.last_seen), key.clone()))
             .collect();
-        by_age.sort();
-        let excess = self.records.len() - max;
-        for (_, domain) in by_age.into_iter().take(excess) {
+        by_age.select_nth_unstable(max);
+        for (_, domain) in by_age.into_iter().skip(max) {
             self.records.remove(&domain);
+        }
+        for flow in self.seen.values_mut() {
+            flow.retained &= self.records.contains_key(&flow.host);
         }
     }
 }

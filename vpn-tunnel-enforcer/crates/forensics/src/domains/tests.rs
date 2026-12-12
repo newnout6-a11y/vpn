@@ -276,6 +276,74 @@ fn prune_keeps_the_newest() {
     assert_eq!(kept, ["d9.com", "d8.com", "d7.com"]);
 }
 
+#[test]
+fn idle_open_connections_do_not_undo_a_prune_or_count_twice() {
+    let mut h = empty();
+    let flow = |a, b| {
+        snapshot(vec![
+            conn("a", "first.example", a, 10),
+            conn("b", "first.example", b, 20),
+        ])
+    };
+    let mut hosts = Vec::new();
+    assert!(h.merge_snapshot(&flow(5, 10), 1, &mut hosts));
+    h.prune(0);
+    hosts.clear();
+    assert!(!h.merge_snapshot(&flow(5, 10), 2, &mut hosts));
+    assert!(h.list().is_empty(), "a pruned idle flow is not a new visit");
+    assert!(h.merge_snapshot(&flow(7, 13), 3, &mut hosts));
+    let r = record(&h, "first.example");
+    assert_eq!((r.connections, r.bytes_up, r.bytes_down), (2, 5, 0));
+    assert_eq!((r.first_seen, r.last_seen), (3, 3));
+    assert!(hosts.is_empty(), "a live id did not start a second time");
+}
+
+#[test]
+fn history_list_uses_its_persisted_limit_and_stable_ties_before_flush() {
+    let mut h = empty();
+    let flows = (0..MAX_DOMAINS + 5)
+        .map(|n| conn(&format!("c{n}"), &format!("site{n:04}.example"), 1, 0))
+        .collect();
+    merge(&mut h, flows, 10);
+    let before = h.list();
+    assert_eq!(before.len(), MAX_DOMAINS);
+    assert_eq!(before[0].domain, "site0000.example");
+    let doc = h.take_doc().unwrap();
+    assert_eq!(before, h.list());
+    assert_eq!(before, History::new(doc).list());
+}
+
+#[test]
+fn legacy_history_keeps_the_latest_case_alias_and_precise_byte_totals() {
+    let doc = DomainsDoc::from_legacy(&json!({"domains":{
+        "site.example":{"lastSeen":1,"count":2,"bytesUp":17},
+        "Site.EXAMPLE.":{"lastSeen":3,"count":8,"bytesUp":9007199254740993u64}
+    }}));
+    let entry = &doc.domains["site.example"];
+    assert_eq!((entry.last_seen, entry.connections), (3, 8));
+    assert_eq!(entry.bytes_up, 9_007_199_254_740_993);
+}
+
+#[test]
+fn infrastructure_is_hidden_across_idn_spellings() {
+    for (configured, observed) in [
+        ("пример.рф", "xn--e1afmkfd.xn--p1ai"),
+        ("xn--e1afmkfd.xn--p1ai", "пример.рф"),
+    ] {
+        let mut h = empty();
+        h.set_infra([configured]);
+        assert!(!merge(&mut h, vec![conn("c", observed, 1, 0)], 1));
+        assert!(h.list().is_empty());
+        h.set_infra::<&str>([]);
+        assert!(merge(&mut h, vec![conn("c", observed, 2, 1)], 2));
+        assert_eq!(
+            h.list()[0].domain,
+            observed,
+            "preserve the display spelling"
+        );
+    }
+}
+
 /// NEW: the route-selected outbound is the last element of the reversed chain.
 #[test]
 fn outbound_is_the_last_chain_element() {
