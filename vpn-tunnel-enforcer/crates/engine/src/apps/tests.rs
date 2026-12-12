@@ -47,6 +47,26 @@ fn display_names() {
     assert_eq!(sanitize_name("1.2.3", r"C:\Apps\Thing\thing.exe"), "Thing");
 }
 
+#[test]
+fn fallback_labels_use_windows_components_on_every_host() {
+    for (path, label) in [
+        (r"C:\Apps\Odd\odd.exe", "Odd"),
+        (r"C:\Apps/Почта\app.exe", "Почта"),
+        (r"D:/Tools\Suite//launcher.exe", "Suite"),
+        (r"C:\Apps\Product\bin\widget.gui.exe", "widget.gui"),
+        (r"D:\app.exe", "app"),
+        (r"z:/Проводник.exe", "Проводник"),
+        (r"\\example.invalid\share\tool.exe", "tool"),
+        (r"\\example.invalid\share\套件\run.exe", "套件"),
+        ("simple.exe", "simple"),
+    ] {
+        // Pure labels only: no filesystem access, including for UNC spelling.
+        assert_eq!(fallback_name(path), label, "{path}");
+        assert_eq!(sanitize_name("", path), label, "{path}");
+        assert_eq!(sanitize_name("Explicit", path), "Explicit");
+    }
+}
+
 /// A fake executable at `rel` under `t`.
 fn exe(t: &TempDir, rel: &str) -> PathBuf {
     let p = t.path().join(rel);

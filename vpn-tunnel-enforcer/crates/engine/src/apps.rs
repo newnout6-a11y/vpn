@@ -100,24 +100,39 @@ fn generic_container(v: &str) -> bool {
 
 /// `fallbackAppNameFromPath`: the parent folder or the file stem, whichever reads as a name.
 pub fn fallback_name(path: &str) -> String {
-    let p = Path::new(path);
-    let stem = p
-        .file_stem()
-        .map(|s| s.to_string_lossy().trim().to_owned())
-        .unwrap_or_default();
-    let parent = p
-        .parent()
-        .and_then(Path::file_name)
-        .map(|s| s.to_string_lossy().trim().to_owned())
-        .unwrap_or_default();
-    let picked = [&parent, &stem]
-        .into_iter()
-        .find(|c| !c.is_empty() && !looks_corrupt(c) && !mostly_numeric(c) && !generic_container(c))
-        .cloned();
+    // These are Windows display paths even when reading a backup on Linux.
+    // Split only for the label. Keep the stored path untouched and never
+    // take a drive or either UNC prefix component for a product name.
+    let mut parts = path
+        .split(['\\', '/'])
+        .filter(|s| !s.is_empty() && *s != ".");
+    match path.as_bytes() {
+        [b'\\' | b'/', b'\\' | b'/', ..] => {
+            let _ = parts.nth(1); // server, share
+        }
+        [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic() => {
+            let _ = parts.next();
+        }
+        _ => {}
+    }
+    let stem = parts
+        .next_back()
+        .and_then(|leaf| Path::new(leaf).file_stem())
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .trim();
+    let parent = parts
+        .next_back()
+        .filter(|s| *s != "..")
+        .unwrap_or_default()
+        .trim();
+    let picked = [parent, stem].into_iter().find(|c| {
+        !c.is_empty() && !looks_corrupt(c) && !mostly_numeric(c) && !generic_container(c)
+    });
     match picked {
-        Some(name) => name,
+        Some(name) => name.to_owned(),
         None if stem.is_empty() => path.to_owned(),
-        None => stem,
+        None => stem.to_owned(),
     }
 }
 
