@@ -205,9 +205,12 @@ fn a_failed_restore_reports_an_unknown_state() {
     };
     let err = set_checked(&os, false, true, disk_full).unwrap_err();
     let text = err.to_string();
-    for needle in ["Autostart state is unknown", "Disk full", "delete refused"] {
-        assert!(text.contains(needle), "{needle:?} missing in {text}");
-    }
+    assert_eq!(*os.applied.borrow(), [true, false], "the delete was tried");
+    assert_eq!(
+        os.state.get(),
+        PRESENT,
+        "the refused delete changed nothing"
+    );
     let AutostartError::Unknown {
         cause: Step::Persist(cause),
         restore: Step::Os(restore),
@@ -217,6 +220,15 @@ fn a_failed_restore_reports_an_unknown_state() {
     };
     assert!(cause.to_string().contains("Disk full"));
     assert_eq!(restore.code(), E_ACCESSDENIED);
+    // The OS may format this HRESULT with its own localized message rather
+    // than the optional description passed to Error::new. Require the full
+    // rendered rollback cause *and* the write failure, not a language.
+    assert_eq!(
+        text,
+        format!(
+            "Autostart state is unknown: saving the setting: {cause}; restoring the previous state failed: registry: {restore}"
+        )
+    );
     let app: AppError = err.into();
     assert_eq!(app.user_msg().key, "winnet.autostart.stateUnknown");
 }
