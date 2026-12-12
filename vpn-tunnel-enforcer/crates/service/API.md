@@ -187,6 +187,10 @@ the "sing-box only" shape reads as none), `KillSwitchState`, `ProtectionWire::to
 `StatusWire` also carries `last_exit` / `recent_fault`, for the session's own user only, and
 `self_test: Option<vpnte_probes::leak::SelfTestResult>` (protocol 2): the service's latest leak
 self-test, to the session's own user while his TUN session runs; a new result is pushed at once.
+Internally `Host::report_self_tests` receives `host::SessionTest` (result, cancellation token,
+and `NativeSession`). Only the result goes on the wire. Its local start and committed upstream
+must still match, including after draining earlier events. A missing stamp, a cancelled watch
+or an older run yields no result, even if the PID, address and clock readings still match.
 The app passes each new run (`at`) to its leak forwarder: a leak marks the session and is a toast,
 and the leak check card shows the run, as for runs of its own.
 `steps: Option<vpnte_tunnel::api::OpSteps>` (p-connect-live): the runtime's last operation steps
@@ -342,7 +346,12 @@ is dropped when it comes. A per-user uninstaller sends `ForgetMe` as its first f
   15.11.2026, an older install's folder that users could read is repaired in place at install and
   at every service start, its files with it; a user reads his own session's current
   `<stem>.log` through `EngineLog`: `logs::engine_for`, only the SID whose session the engines
-  run or ran last, never `.1.log`) and its
+  run or ran last, never `.1.log`). A SID alone is insufficient: the service must also have
+  observed this specific engine file opened fresh under that owner. A previous user's unused
+  Xray slot, an uncertain rotation or a permit invalidated while the request waited returns an
+  empty log. This applies both to one-shot requests and to an attached controller. The reader
+  rechecks both tokens after file I/O and before dispatch; file I/O holds no ownership lock.
+  The same data folder also contains its
   private part `service\` (`PRIVATE_DIR_SDDL`: SYSTEM / Administrators only, nothing inherited:
   `users.json`, `protection.json`, `session.json`, `service.log` rotated at 1 MiB into
   `service.1.log`), each re-created when it is missing or user-writable. The service log reaches
@@ -372,7 +381,10 @@ is dropped when it comes. A per-user uninstaller sends `ForgetMe` as its first f
   3 s later the leak self-test (curl.exe bound to each physical adapter: the filters do not
   permit it, so it measures what any program sees). The self-test also runs every 30 s while a
   TUN session runs with the kill switch on (level in force not Off); a leak is logged and runs
-  the filter check at once. Results go to the status (above). In the service, not the app: with
+  the filter check at once. A held block can survive a restart or a server change; the old
+  observer and its outstanding probe do not. Each new native TUN session or committed switch
+  gets an independent tester. Rechecks compare the session again after a blocking filter
+  check before publishing to the status (above). In the service, not the app: with
   "Always" the session runs before any app does. The DNS canary stays in the app (a plain lookup).
 - Its own updates (p-svc-update; owner answer 7: our own minisign key, no code signing): one key
   set with the app, `vpnte_update::policy::trusted_keys()` (`feed::verify`); without keys the

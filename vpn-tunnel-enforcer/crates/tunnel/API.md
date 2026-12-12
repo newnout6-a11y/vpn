@@ -49,7 +49,9 @@ impl StopReceipt { pub fn confirms_cleanup(&self) -> bool }        // ok && stop
 pub struct RestartOptions { pub release_timeout: Duration /* 5 s */, pub cancel: CancellationToken } // Default
 pub struct ExitInfo { pub at: UnixMs, pub code: Option<i32>, pub stderr_tail: String /* redacted */,
     pub user_initiated: bool, pub graceful: bool /* ended by itself after our CTRL_BREAK */ }
-pub struct TunStatus { pub running: bool, pub mode: Option<ModeKind>, pub proxy_addr: Option<String>,
+pub struct NativeSession { pub start: std::num::NonZeroU64, pub switch: u64 }
+pub struct TunStatus { pub running: bool, pub native_session: Option<NativeSession> /* local only */,
+    pub mode: Option<ModeKind>, pub proxy_addr: Option<String>,
     pub proxy_type: Option<ProxyKind>, pub profile_name: Option<String>, pub protocol: Option<String>,
     pub pid: Option<u32>, pub warning: Option<Msg>, pub proxy_reachable: bool /* Default true */,
     pub started_at: Option<UnixMs>, pub restart_attempt: u8,
@@ -114,7 +116,10 @@ impl TunError { pub fn new(kind: ErrorKind, msg: Msg) -> Self; pub fn kind(&self
     pub fn leaves_ours(&self) -> bool }                              // its message or a warning names_leftover
 pub fn names_leftover(msg: &Msg) -> bool;  // tunnel.runtime.cleanup.*, stopIncomplete, previousNotStopped:
                                            // something of ours stayed (unproven exit, unreleased protection)
-impl TunStatus { pub fn holds_ours(&self) -> bool }                 // the idle status's warning names_leftover
+impl TunStatus {
+    pub fn native_tun(&self) -> Option<NativeSession>                // only a running local TUN
+    pub fn holds_ours(&self) -> bool                                // the idle status's warning names_leftover
+}
 pub enum Slot { A, B }  impl Slot { pub fn other(self) -> Slot }
 pub enum SwitchOutcome { Success, Cancelled, Failed }
 pub enum SwitchPhase { Stage, Probe, Select, Confirm, Commit, Restore, ConfirmPrevious, StopCandidate,
@@ -151,7 +156,10 @@ Event contract (relied on by the lifecycle, checked by `lifecycle/tests/joint.rs
 watch is updated before the matching `Status` event; every event of an operation is sent before
 the call returns; native generations strictly increase per start (lane or crash restart), one
 `StartFinished` per `StartBegan`, `StopFinished.generation` = the run it ended; the runtime sends
-no notices.
+no notices. `NativeSession::started(generation)` returns no stamp at zero. A running status
+tracks the start generation and, initially zero, the last committed in-place upstream switch
+number. Failed switches and ordinary health updates do not replace the stamp. The service uses
+this key for self-tests whose completion may outlive a run; a timestamp is not an identity.
 Engine choice (owner decision 2026-11-11, no silent engine): decided once per start, before any
 effect, by `select_engine(profile, server_pref(req.engine, profile.engine))`; a refusal is the
 start's `Validation` error with the engine's own message (forced Xray never starts sing-box). The
@@ -862,8 +870,8 @@ never self-elevate, CONTRACT §1), so an unelevated start ends like this:
   kind `Internal`), not `Permission`. Hence the app must not supply `tun` unelevated.
 
 The runtime receives `RuntimeDeps` (trait objects the host builds) and `StartRequest`.
-Its status watch, events and receipts are in-process types. `TunStatus` omits `session`
-from its own serialization. For communication with the helper use `vpnte_service::proto`:
+Its status watch, events and receipts are in-process types. `TunStatus` omits `session`,
+`native_session` and `domain_rules` from its own serialization. For communication with the helper use `vpnte_service::proto`:
 versioned requests, replies and events with explicit wire mirrors and length-prefixed JSON,
 not direct serialization of runtime types.
 
