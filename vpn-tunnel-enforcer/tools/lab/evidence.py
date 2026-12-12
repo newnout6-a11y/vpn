@@ -145,6 +145,16 @@ def analyze(log, out=None):
         "CLIENT mixed inbound released", "RESTORED proxy", "LAB PASS", "LAB EXIT 0",
     ]
     lines = text.splitlines()
+    # emit_capture stops before teardown or PCAP export on a kernel drop.
+    # Report that cause first, not a misleading missing RESTORED marker.
+    capture = None
+    for line in lines:
+        if line in ("CAPTURE lan0", "CAPTURE labtun0"):
+            capture = line.split()[1]
+        elif line.startswith(("BEGIN-PCAP ", "DEBUG ")):
+            capture = None
+        elif capture and re.fullmatch(r"[1-9]\d* packets? dropped by kernel", line):
+            raise ValueError(f"incomplete tcpdump on {capture}: {line}")
     pos = 0
     for step in sequence:
         pos = lines.index(step, pos) + 1

@@ -132,7 +132,9 @@ traffic() {
 }
 
 capture() {
-    tcpdump -p -U --immediate-mode -i "$1" -s 0 -Z root -w "/run/$1.pcap" \
+    # Two simultaneous captures on one emulated CPU. Request 32 MiB each
+    # (64 MiB of 768 MiB total), preserving full frames and the zero-loss gate.
+    tcpdump -p -U --immediate-mode -B 32768 -i "$1" -s 0 -Z root -w "/run/$1.pcap" \
         >"/run/$1.log" 2>&1 &
     cap=$!
     wait_for "/run/$1.log" 'listening on'

@@ -43,6 +43,13 @@ def check(directory):
     ]:
         rejected(verified, evidence.analyze, Log(text.replace(original, changed)), why=why)
 
+    # guest.sh aborts before client_stop when the TUN capture loses packets:
+    # do not misdiagnose the missing RESTORED marker as a teardown failure.
+    prefix = text[:text.index("BEGIN-PCAP labtun0")]
+    early_exit = prefix.replace("0 packets dropped by kernel", "4 packets dropped by kernel")
+    rejected(verified, evidence.analyze, Log(early_exit + "LAB EXIT 1\n"),
+             why="incomplete tcpdump on labtun0: 4 packets dropped by kernel")
+
     # Incomplete capture; missing token on return path, but client text intact.
     rejected(verified, evidence.outer, evidence.frames(wire[:-1], 1), marker, why="truncated capture")
     bad = tun.replace(b"confirmed:udp-recovered-", b"xxxxxxxxx:udp-recovered-")

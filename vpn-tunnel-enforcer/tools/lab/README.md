@@ -116,7 +116,11 @@ excluded. A failing assertion fails the run; no success by retry.
   and diffs guest links, addresses, rules, routes and resolver-file digest
   against the pre-connect snapshot. The host's network is never changed.
 * Guest tcpdump captures the outer wire throughout and the mixed TUN across
-  the outage. `evidence.py` verifies capture lengths and zero kernel drops,
+  the outage. Each tcpdump requests a 32 MiB guest capture buffer (`-B 32768`,
+  in KiB), at most two active requests for 64 MiB on the 768 MiB guest. The
+  full snapshot length is unchanged. Any kernel drop aborts the run before
+  that capture is exported. `evidence.py` reports the interface and loss
+  rather than blaming the next missing checkpoint; it verifies lengths and zero kernel drops,
   correlates HTTP/UDP/DNS requests and replies on the TUN, checks peer-only
   outer TCP/UDP with payload in both directions and rejects clear fixture
   markers on the wire. On the TUN, IPv6 is rejected except for a counted,
