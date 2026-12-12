@@ -495,6 +495,42 @@ impl Lifecycle {
         }
     }
 
+    /// Admit a short synchronous, non-cancellable local commit while idle.
+    /// Unlike async maintenance, a running blocking writer cannot be dropped:
+    /// doing so would release the lane while a store or policy change continued.
+    /// Check the queue deadline *before* the first side effect. Once started,
+    /// keep ownership until the commit/rollback actually drains, even when the
+    /// caller goes away. Never use this for dialogs or long network operations.
+    pub async fn commit_while_idle<T, F>(&self, apply: F) -> Result<T, ConnError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let (value_tx, value_rx) = oneshot::channel();
+        let tx = self.tx.clone();
+        let job: actor::MaintenanceJob = Box::new(move || {
+            Box::pin(async move {
+                let since = std::time::Instant::now();
+                let committed = tokio::task::spawn_blocking(move || {
+                    if since.elapsed() >= MAINTENANCE_BUDGET {
+                        return Err(ConnError::Timeout(Msg::new(key::MAINTENANCE_TIMEOUT)));
+                    }
+                    Ok(apply())
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    let _ = tx.send(actor::Cmd::Fault(FaultState::Unknown));
+                    Err(gone())
+                });
+                let _ = value_tx.send(committed);
+            })
+        });
+        let (admit, admitted) = oneshot::channel();
+        self.send(actor::Cmd::Maintenance { job, admit });
+        admitted.await.unwrap_or_else(|_| Err(gone()))?;
+        value_rx.await.unwrap_or_else(|_| Err(gone()))
+    }
+
     /// Closes the lane for good (until [`Lifecycle::reopen`]), cancels a start in flight, waits
     /// for it, then stops the tunnel as `app-quit` and rolls Soft mode back. Bounded by `budget`.
     pub async fn shutdown(&self, budget: Duration) -> ShutdownReport {

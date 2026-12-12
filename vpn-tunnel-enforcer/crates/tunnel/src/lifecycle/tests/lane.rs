@@ -765,3 +765,36 @@ async fn a_failed_start_that_leaves_ours_keeps_its_cleanup() {
     h.settle().await;
     assert_eq!(ends(&h), (TunnelState::Disconnected, false), "nothing left");
 }
+
+/// Dropping the UI request after publication starts cannot let another start
+/// overtake a blocking commit. The worker has no access to the real network.
+#[tokio::test]
+async fn an_admitted_store_commit_holds_the_lane_after_caller_drop() {
+    let h = Harness::new();
+    h.lc.connect(local(Owner::Manual)).await.unwrap();
+    assert!(matches!(
+        h.lc.commit_while_idle(|| 0).await,
+        Err(ConnError::Refused(_))
+    ));
+    h.lc.disconnect(user_stop()).await.unwrap();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let lc = h.lc.clone();
+    let job = tokio::spawn(async move {
+        lc.commit_while_idle(move || {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        })
+        .await
+    });
+    ready.await.unwrap();
+    job.abort();
+    let _ = job.await;
+    assert_eq!(
+        refused_key(h.lc.connect(local(Owner::Manual)).await),
+        "tunnel.lifecycle.lane.maintenanceBusy"
+    );
+    release.send(()).unwrap();
+    eventually("commit drained", || !h.lc.busy()).await;
+    h.lc.connect(local(Owner::Manual)).await.unwrap();
+}

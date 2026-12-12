@@ -350,6 +350,8 @@ impl Lifecycle {
     pub async fn restart_adaptive(&self, mode: AdaptiveMode, sibling: Option<String>, owner: Owner)
         -> Result<Done, ConnError>;                                  // idle = Refused(lane.notRunning)
     pub fn cancel_pending(&self);                                    // H-04: a start of owner <= Manual / a reconnect
+    // Short local commits only: the lane stays held until a started blocking writer drains.
+    pub async fn commit_while_idle<T, F>(&self, apply: F) -> Result<T, ConnError>; // F: FnOnce() -> T, both Send + 'static
     pub async fn maintenance<T, F, Fut>(&self, f: F) -> Result<T, ConnError>; // F: FnOnce() -> Fut, all Send + 'static;
                                                                      // idle lane, not connected (A-05); past the
                                                                      // 120 s budget: Timeout, state unknown

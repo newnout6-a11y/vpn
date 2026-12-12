@@ -241,7 +241,7 @@ impl TunnelOps for TunnelService {
         let changed = next != expected;
         let result = self
             .lifecycle
-            .maintenance(move || async move {
+            .commit_while_idle(move || {
                 if status.borrow().running
                     || session.borrow().is_some()
                     || pause.borrow().pause.is_some()
@@ -255,9 +255,7 @@ impl TunnelOps for TunnelService {
                         "app.settings.transfer.disconnect",
                     )));
                 }
-                tokio::task::spawn_blocking(move || guard.apply_transfer(&expected, &next, publish))
-                    .await
-                    .map_err(AppError::internal)?
+                guard.apply_transfer(&expected, &next, publish)
             })
             .await?;
         if result.is_ok() {
