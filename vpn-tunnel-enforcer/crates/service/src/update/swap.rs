@@ -14,7 +14,7 @@
 //! rollback done, the old exe (the kept marker skips the failed version from then on).
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -109,9 +109,33 @@ impl Marker {
     }
 }
 
-/// The marker, when one is there and reads.
+// Tiny service-owned JSON receipts. Bound the actual read, including growth
+// after open. Never accept a clipped prefix as a complete trial record.
+const RECEIPT_LIMIT: usize = 64 * 1024;
+
+fn read_record<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(RECEIPT_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > RECEIPT_LIMIT {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+/// Absence permits cleaning leftovers; a sharing error or a damaged marker does not.
+pub(crate) fn read_marker(files: &SwapFiles) -> io::Result<Option<Marker>> {
+    match read_record(&files.marker()) {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// The marker, when one is there and reads. For observations only.
 pub fn marker(files: &SwapFiles) -> Option<Marker> {
-    serde_json::from_slice(&std::fs::read(files.marker()).ok()?).ok()
+    read_marker(files).ok().flatten()
 }
 
 fn write_marker(files: &SwapFiles, marker: &Marker) -> io::Result<()> {
@@ -136,7 +160,7 @@ pub enum AtStart {
 /// The first thing at every start of the service `own`: counts the trial of a fresh exe or
 /// rolls a failed one back.
 pub fn at_start(files: &SwapFiles, own: Version) -> io::Result<AtStart> {
-    let Some(mut m) = marker(files) else {
+    let Some(mut m) = read_marker(files)? else {
         remove(&files.prev());
         remove(&files.failed());
         return Ok(AtStart::Normal);
@@ -154,7 +178,7 @@ pub fn at_start(files: &SwapFiles, own: Version) -> io::Result<AtStart> {
     // A spent trial's marker stays: it is the record that `to` failed.
     let spent = own == m.from && m.spent();
     if !spent {
-        remove(&files.marker());
+        std::fs::remove_file(files.marker())?;
     }
     // The failed exe's second name exists only right after a rollback made it.
     let after = spent && files.failed().exists();
@@ -167,10 +191,19 @@ pub fn at_start(files: &SwapFiles, own: Version) -> io::Result<AtStart> {
     })
 }
 
-/// The trial ended well: the marker and the previous exe go.
-pub fn settled(files: &SwapFiles) {
-    remove(&files.marker());
+/// A timer for an earlier start must not settle the next swap. Both this
+/// operation and swap_in run synchronously on the service's one runtime thread.
+pub fn settled(files: &SwapFiles, own: Version, start: u32) -> io::Result<bool> {
+    let Some(m) = read_marker(files)? else {
+        return Ok(false);
+    };
+    if m.to != own || m.starts != start || !(1..=TRIAL_STARTS).contains(&start) {
+        return Ok(false);
+    }
+    // Keep the rollback image as long as the trial can still be counted.
+    std::fs::remove_file(files.marker())?;
     remove(&files.prev());
+    Ok(true)
 }
 
 /// Removes the staged exes, the feed kept with them and the probe's record (a release the
@@ -201,7 +234,9 @@ pub fn forget(files: &SwapFiles) {
 /// trial leaves.
 pub fn refuse(files: &SwapFiles, from: Version, to: Version) {
     let starts = TRIAL_STARTS;
-    if let Err(err) = write_marker(files, &Marker { from, to, starts }) {
+    if let Err(err) =
+        read_marker(files).and_then(|_| write_marker(files, &Marker { from, to, starts }))
+    {
         tracing::warn!(%err, "refused service update not recorded");
     }
 }
@@ -209,7 +244,7 @@ pub fn refuse(files: &SwapFiles, from: Version, to: Version) {
 /// The fresh exe on trial cannot work here (svcupd-a8): its trial ends now, the previous exe goes
 /// back and this version is skipped from then on; the caller exits for the SCM to start it.
 pub fn give_up(files: &SwapFiles) -> io::Result<Version> {
-    let mut m = marker(files).ok_or(io::ErrorKind::NotFound)?;
+    let mut m = read_marker(files)?.ok_or(io::ErrorKind::NotFound)?;
     m.starts = TRIAL_STARTS;
     write_marker(files, &m)?;
     rollback(files)?;
@@ -224,6 +259,8 @@ pub fn failed_before(files: &SwapFiles, version: Version) -> bool {
 /// Puts the staged exe of `to` in place of the running one (`from`); the caller then exits for
 /// the SCM to start it.
 pub fn swap_in(files: &SwapFiles, staged: &Path, from: Version, to: Version) -> io::Result<()> {
+    // Do not erase recovery evidence while its owner cannot be established.
+    read_marker(files)?;
     // The new bytes reach the disk before any name points at them.
     OpenOptions::new().write(true).open(staged)?.sync_all()?;
     write_marker(
@@ -319,7 +356,7 @@ pub fn passed(
 }
 
 fn probed(files: &SwapFiles) -> Option<Probed> {
-    serde_json::from_slice(&std::fs::read(files.probed()).ok()?).ok()
+    read_record(&files.probed()).ok()
 }
 
 /// The staged exe that may go in for the service `own`: the signed feed kept next to it
@@ -355,9 +392,10 @@ fn holds(path: &Path, entry: &ServiceEntry) -> bool {
     let Ok(mut file) = open_held(path) else {
         return false;
     };
-    let size = file.metadata().map(|m| m.len()).ok();
-    let sha = sha256_of(&mut file).ok();
-    size == Some(entry.size) && sha.is_some() && sha == parse_sha(&entry.sha256)
+    if file.metadata().map(|m| m.len()).ok() != Some(entry.size) {
+        return false;
+    }
+    sha256_of(&mut file).is_ok_and(|sha| Some(sha) == parse_sha(&entry.sha256))
 }
 
 /// What is staged after the feed `bytes` / `sig` (verified, the newest accepted) was read: the

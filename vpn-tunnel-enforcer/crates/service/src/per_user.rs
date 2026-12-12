@@ -159,8 +159,10 @@ pub fn is_current(exe: &Path) -> bool {
 /// back: the release installer's install is its repair (svcupd-a9). The swap folder is readable
 /// by users; a spent trial's record is settled (the previous exe is back).
 fn same_settled(installed: &Path, ours: &Path) -> bool {
-    let on_trial = swap::marker(&SwapFiles::new(installed)).is_some_and(|m| !m.spent());
-    if on_trial {
+    // Only a confirmed absence or a spent trial can justify skipping a repair.
+    let settled =
+        swap::read_marker(&SwapFiles::new(installed)).is_ok_and(|m| m.is_none_or(|m| m.spent()));
+    if !settled {
         return false;
     }
     match (std::fs::read(installed), std::fs::read(ours)) {
@@ -304,6 +306,8 @@ mod tests {
             let json = serde_json::to_vec(&m).expect("json");
             std::fs::write(staging.join("swap.json"), json).expect("marker");
         };
+        std::fs::write(staging.join("swap.json"), b"{").expect("damaged marker");
+        assert!(!same_settled(&installed, &ours), "unknown trial state");
         mark(1);
         assert!(!same_settled(&installed, &ours), "on trial");
         mark(TRIAL_STARTS);

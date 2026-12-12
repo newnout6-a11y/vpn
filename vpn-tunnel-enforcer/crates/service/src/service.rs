@@ -298,8 +298,8 @@ async fn serve(
     });
     host.serve_updates(Arc::new(updates.clone()));
     tokio::spawn(updates.run());
-    if let Some(Ok(AtStart::Trial(_))) = at_start {
-        tokio::spawn(settle_trial(swap_files, control.stop.clone()));
+    if let Some(Ok(AtStart::Trial(n))) = at_start {
+        tokio::spawn(settle_trial(swap_files, n, control.stop.clone()));
     }
     control.running();
     tracing::info!("service running");
@@ -423,7 +423,7 @@ fn update_at_start(
         }
         Some(Ok(_)) => {}
     }
-    if found.is_none() || !policy::keys_ready() {
+    if !matches!(found, Some(Ok(_))) || !policy::keys_ready() {
         return false;
     }
     let max_seq = update::accepted_seq(record);
@@ -445,12 +445,15 @@ fn update_at_start(
 }
 
 /// A start that ran [`swap::TRIAL_RUN`] ends the trial of a fresh exe.
-async fn settle_trial(files: SwapFiles, stop: CancellationToken) {
+async fn settle_trial(files: SwapFiles, start: u32, stop: CancellationToken) {
     tokio::select! {
         () = stop.cancelled() => {}
         () = tokio::time::sleep(swap::TRIAL_RUN) => {
-            swap::settled(&files);
-            tracing::info!("fresh service version passed its trial");
+            match swap::settled(&files, policy::app_version(), start) {
+                Ok(true) => tracing::info!("fresh service version passed its trial"),
+                Ok(false) => {}
+                Err(err) => tracing::warn!(%err, "service trial not settled; rollback files kept"),
+            }
         }
     }
 }

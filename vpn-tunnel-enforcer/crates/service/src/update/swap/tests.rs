@@ -100,7 +100,7 @@ fn a_settled_trial_leaves_nothing_behind() {
     let (_dir, files) = install("settled");
     swap_in(&files, &files.staged(NEW), OLD, NEW).expect("swapped");
     assert_eq!(at_start(&files, NEW).expect("start"), AtStart::Trial(1));
-    settled(&files);
+    assert!(settled(&files, NEW, 1).unwrap());
     assert_eq!(marker(&files), None);
     assert!(!files.prev().exists());
     assert_eq!(at_start(&files, NEW).expect("next start"), AtStart::Normal);
@@ -424,4 +424,93 @@ fn matching_json_alone_does_not_prevent_signature_repair() {
         assert!(ready(&files, key.keys(), OLD, 5).is_some());
         assert!(ready(&files, key.keys(), OLD, 6).is_none());
     }
+}
+
+#[test]
+fn unreadable_trial_records_never_authorize_removing_rollback_files() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let (_dir, files) = install("damaged-record");
+    let marker = files.marker();
+    std::fs::write(files.prev(), b"rollback").unwrap();
+    std::fs::write(files.failed(), b"failed").unwrap();
+    let check = || {
+        assert!(at_start(&files, NEW).is_err());
+        assert!(settled(&files, NEW, 1).is_err());
+        assert!(swap_in(&files, &files.staged(NEW), OLD, NEW).is_err());
+        assert_eq!(read(&files.prev()), b"rollback");
+        assert_eq!(read(&files.failed()), b"failed");
+        assert_eq!(read(&files.exe), b"old exe");
+        assert_eq!(read(&files.staged(NEW)), b"new exe");
+    };
+    std::fs::write(&marker, b"{").unwrap();
+    check();
+
+    let receipt = Marker {
+        from: OLD,
+        to: NEW,
+        starts: 1,
+    };
+    let mut bytes = serde_json::to_vec(&receipt).unwrap();
+    // A valid JSON prefix followed by whitespace must not bypass the byte cap.
+    bytes.resize(RECEIPT_LIMIT + 1, b' ');
+    std::fs::write(&marker, bytes).unwrap();
+    check();
+
+    write_marker(&files, &receipt).unwrap();
+    let lock = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&marker)
+        .unwrap();
+    check();
+    drop(lock);
+    assert_eq!(read_marker(&files).unwrap(), Some(receipt));
+    assert!(settled(&files, NEW, 1).unwrap());
+}
+
+#[test]
+fn a_late_timer_cannot_settle_another_version_or_start() {
+    let (_dir, files) = install("old-timer");
+    let receipt = Marker {
+        from: OLD,
+        to: NEW,
+        starts: 2,
+    };
+    std::fs::write(files.prev(), b"rollback").unwrap();
+    write_marker(&files, &receipt).unwrap();
+    assert!(!settled(&files, OLD, 2).unwrap());
+    assert!(!settled(&files, NEW, 1).unwrap());
+    assert_eq!(read_marker(&files).unwrap(), Some(receipt));
+    assert_eq!(read(&files.prev()), b"rollback");
+    assert!(settled(&files, NEW, 2).unwrap());
+    assert!(!settled(&files, NEW, 2).unwrap());
+    assert!(!files.prev().exists());
+}
+
+#[test]
+fn failed_marker_removal_retains_the_previous_image_for_a_retry() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let (_dir, files) = install("settle-retry");
+    let receipt = Marker {
+        from: OLD,
+        to: NEW,
+        starts: TRIAL_STARTS,
+    };
+    write_marker(&files, &receipt).unwrap();
+    std::fs::write(files.prev(), b"rollback").unwrap();
+    let lock = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(files.marker())
+        .unwrap();
+    assert_eq!(read_marker(&files).unwrap(), Some(receipt));
+    assert!(settled(&files, NEW, TRIAL_STARTS).is_err());
+    assert_eq!(read(&files.prev()), b"rollback");
+    assert_eq!(read_marker(&files).unwrap(), Some(receipt));
+    drop(lock);
+    assert!(settled(&files, NEW, TRIAL_STARTS).unwrap());
+    assert!(!files.prev().exists() && !files.marker().exists());
 }
