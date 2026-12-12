@@ -41,7 +41,7 @@ pub fn feed(seq: u64, service: Option<ServiceEntry>) -> Feed {
     Feed {
         schema: SCHEMA,
         seq,
-        issued: "2026-11-13T08:00:00Z".into(),
+        issued: jiff::Timestamp::now().to_string(),
         app: AppChannels {
             stable: None,
             beta: None,

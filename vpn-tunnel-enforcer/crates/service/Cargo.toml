@@ -11,6 +11,7 @@ publish.workspace = true
 async-trait.workspace = true
 hex.workspace = true
 ipnet.workspace = true
+jiff.workspace = true
 parking_lot.workspace = true
 regex.workspace = true
 futures-util.workspace = true

@@ -21,6 +21,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use vpnte_update::download::{open_held, parse_sha, sha256_of};
 use vpnte_update::feed::{FEED_FILE, PublicKey, SIG_FILE, ServiceEntry, read_local, verify};
+use vpnte_update::fetch::{Freshness, freshness};
 use vpnte_update::version::Version;
 use windows::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
@@ -380,14 +381,30 @@ fn probed(files: &SwapFiles) -> Option<Probed> {
 }
 
 /// The staged exe that may go in for the service `own`: the signed feed kept next to it
-/// verifies with `keys`, is not older than the newest one accepted (`max_seq`: a release the
+/// verifies with `keys`, has not expired and is at least as recent as `max_seq` (a release the
 /// owner withdrew stays out, svcupd-a3) and lists a service above `own` that did not fail its
 /// trial here, the file has that entry's size and SHA-256 and passed its start probe here
 /// ([`Probed`]), and neither it nor the folder admits writes by users (it will run as SYSTEM).
 pub fn ready(files: &SwapFiles, keys: &[PublicKey], own: Version, max_seq: u64) -> Option<Staged> {
+    ready_at(files, keys, own, max_seq, jiff::Timestamp::now())
+}
+
+fn ready_at(
+    files: &SwapFiles,
+    keys: &[PublicKey],
+    own: Version,
+    max_seq: u64,
+    now: jiff::Timestamp,
+) -> Option<Staged> {
     let (bytes, sig) = read_local(&files.staging).ok()?;
     let feed = verify(&bytes, std::str::from_utf8(&sig).ok()?, keys).ok()?;
-    let entry = feed.service.as_ref().filter(|_| feed.seq >= max_seq)?;
+    // A release may have waited on disk since the original check. Use the
+    // same age and sequence policy as a live mirror; never replace the
+    // installed service from expired metadata.
+    if freshness(&feed, max_seq, now) != Freshness::Fresh {
+        return None;
+    }
+    let entry = feed.service.as_ref()?;
     if entry.version <= own || failed_before(files, entry.version) {
         return None;
     }

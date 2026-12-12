@@ -222,6 +222,55 @@ fn a_staged_release_from_an_older_feed_is_not_ready() {
     assert!(!files.staged(NEW).exists() && !files.staging.join(FEED_FILE).exists());
 }
 
+#[test]
+fn a_staged_release_obeys_the_mirror_expiry_boundary() {
+    let (_dir, files) = install("expiry");
+    let key = TestKey::new();
+    let keys = key.keys();
+    stage_signed(&files, &key, |path, bytes| std::fs::write(path, bytes));
+    let (bytes, sig) = read_local(&files.staging).unwrap();
+    let listing = verify(&bytes, std::str::from_utf8(&sig).unwrap(), keys).unwrap();
+    let issued = listing.issued.parse::<jiff::Timestamp>().unwrap();
+    let deadline = issued
+        .checked_add(vpnte_update::policy::MAX_FEED_AGE)
+        .unwrap();
+    let tick = Duration::from_nanos(1);
+    let ready = |at| ready_at(&files, keys, OLD, listing.seq, at).is_some();
+    assert!(ready(deadline.checked_sub(tick).unwrap()));
+    assert!(ready(deadline));
+    assert!(!ready(deadline.checked_add(tick).unwrap()));
+    assert!(ready_at(&files, keys, OLD, listing.seq + 1, deadline).is_none());
+}
+
+/// Even a correctly signed receipt can expire while the release waits for
+/// the next service start. A new signed listing can still confirm its bytes.
+#[test]
+fn a_waiting_release_needs_a_current_signed_listing() {
+    let (_dir, files) = install("issued");
+    let key = TestKey::new();
+    let keys = key.keys();
+    stage_signed(&files, &key, |path, bytes| std::fs::write(path, bytes));
+    let current = || staged_at(&files, keys, OLD, 5);
+    assert!(current().is_some());
+    let entry = service_entry(NEW, b"new exe");
+    let mut listing = feed(6, Some(entry.clone()));
+    for issued in ["2001-02-03T00:00:00Z", "unreadable"] {
+        listing.issued = issued.to_owned();
+        let bytes = serde_json::to_vec(&listing).unwrap();
+        std::fs::write(files.staging.join(FEED_FILE), &bytes).unwrap();
+        std::fs::write(files.staging.join(SIG_FILE), key.sign(&bytes)).unwrap();
+        assert!(current().is_none());
+        assert_eq!(read(&files.exe), b"old exe");
+        assert_eq!(read(&files.staged(NEW)), b"new exe");
+    }
+    let fresh = serde_json::to_vec(&feed(7, Some(entry.clone()))).unwrap();
+    keep_listed(&files, OLD, Some(&entry), &fresh, &key.sign(&fresh));
+    assert_eq!(
+        staged_at(&files, keys, OLD, 7),
+        Some((files.staged(NEW), NEW))
+    );
+}
+
 /// svcfix-b3: a newer feed that still lists the staged exe byte for byte keeps it (with that
 /// feed, so the newer `max_seq` still takes it) and drops any other staged exe; a feed that
 /// lists other bytes, another version or no service drops what is staged.

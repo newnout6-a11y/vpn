@@ -5838,6 +5838,7 @@ dependencies = [
  "futures-util",
  "hex",
  "ipnet",
+ "jiff",
  "minisign",
  "parking_lot 0.13.0",
  "regex",
