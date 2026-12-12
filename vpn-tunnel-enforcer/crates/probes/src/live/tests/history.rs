@@ -253,3 +253,55 @@ fn legacy_import() {
     let newer = json!({"schemaVersion": 2, "profile:p1": [fresh("a", Some("p1"))]});
     assert!(LiveHistory::from_legacy(&newer).targets.is_empty());
 }
+
+#[test]
+fn baseline_skips_a_reused_profile_id_with_another_host() {
+    let root = Root::new();
+    let store = open(&root.0);
+    store.add(row("original", Some("same"), 10_000)).unwrap();
+    let mut newer = row("replacement", Some("same"), 2000);
+    newer.host = "new.example.org".into();
+    store.add(newer).unwrap();
+    let baseline = |host| store.baseline(Some("same"), host, 443).map(|r| r.id);
+    assert_eq!(baseline("VPN.Example.com.").as_deref(), Some("original"));
+    assert_eq!(baseline("new.example.org").as_deref(), Some("replacement"));
+    assert_eq!(baseline("unrelated.example.org"), None);
+    assert!(
+        store
+            .baseline(Some("same"), "new.example.org", 8443)
+            .is_none()
+    );
+    assert_eq!(store.list(Some("same"), None).len(), 2);
+}
+
+#[test]
+fn receipts_follow_the_profile_endpoint_not_just_the_id() {
+    let root = Root::new();
+    let store = open(&root.0);
+    for (id, profile, host, port, age) in [
+        ("old", "a", "пример.рф", 443, 9000),
+        ("other-port", "a", "пример.рф", 8443, 8000),
+        ("other-id", "b", "пример.рф", 443, 7000),
+        ("v6", "a", "[2001:db8:0:0:0:0:0:1]", 443, 6000),
+        ("latest", "a", "xn--e1afmkfd.xn--p1ai", 443, 5000),
+    ] {
+        let mut check = row(id, Some(profile), age);
+        check.host = host.into();
+        check.port = port;
+        store.add(check).unwrap();
+    }
+    let receipts = |profile, host| {
+        store
+            .for_profile_endpoint(profile, host, 443)
+            .into_iter()
+            .map(|r| r.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(receipts("a", "ПРИМЕР.РФ."), ["latest", "old"]);
+    assert_eq!(receipts("a", "2001:db8::1"), ["v6"]);
+    assert_eq!(receipts("b", "пример.рф"), ["other-id"]);
+    assert!(receipts("", "пример.рф").is_empty());
+    assert!(receipts("a", "other.example").is_empty());
+    assert!(receipts("a", "a%2eb.example").is_empty());
+    assert_eq!(store.list(Some("a"), None).len(), 4);
+}

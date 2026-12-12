@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use vpnte_base::i18n::Lang;
 use vpnte_base::{AppError, AppResult};
 use vpnte_probes::live::{
-    CheckMode, CheckRequest, CheckTarget, HISTORY_PER_TARGET, ItemProgress, ItemState, JobOutcome,
+    CheckMode, CheckRequest, CheckTarget, HistoryStore, ItemProgress, ItemState, JobOutcome,
     JobRequest, LiveCheckService, ProgressSnapshot, ProgressStatus, StageId,
 };
 use vpnte_ui::servers as ui;
@@ -71,13 +71,17 @@ pub(super) async fn single(
     }
 }
 
-/// Stored receipts of server `id`, newest first.
-pub(super) fn history(service: &LiveCheckService, id: &str, lang: Lang) -> Vec<ui::LiveCheck> {
-    service
-        .history()
-        .list(Some(id), None)
+/// Stored receipts of this server's current endpoint, newest first.
+pub(super) fn history(
+    store: &HistoryStore,
+    id: &str,
+    host: &str,
+    port: u16,
+    lang: Lang,
+) -> Vec<ui::LiveCheck> {
+    store
+        .for_profile_endpoint(id, host, port)
         .iter()
-        .take(HISTORY_PER_TARGET)
         .map(|c| live_view::check(c, lang))
         .collect()
 }

@@ -455,7 +455,23 @@ impl ServersApi for ServersBackend {
 
     async fn live_history(&self, id: &str) -> AppResult<Vec<LiveCheck>> {
         let service = self.live()?;
-        Ok(live::history(&service, id, self.shared.backend.lang()))
+        let backend = &self.shared.backend;
+        // A refresh can replace the host or port without changing the row ID.
+        // Only read the endpoint; do not open or copy the sealed profile.
+        let endpoint = backend.servers.read(|doc| {
+            doc.row(&ProfileId::from(id))
+                .map(|row| (row.server.clone(), row.port))
+        });
+        let Some((host, port)) = endpoint else {
+            return Ok(Vec::new());
+        };
+        Ok(live::history(
+            service.history(),
+            id,
+            &host,
+            port,
+            backend.lang(),
+        ))
     }
 
     async fn live_batch(

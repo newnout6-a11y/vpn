@@ -313,6 +313,22 @@ async fn unknown_servers_are_answered_without_a_check() {
     assert!(done.results.is_empty() && !done.cancelled);
     let failed: Vec<&str> = done.errors.iter().map(|(id, _)| id.as_str()).collect();
     assert_eq!(failed, ["gone-1", "gone-2"]);
-    assert!(history(&service, "gone-1", Lang::En).is_empty());
+    assert!(history(service.history(), "gone-1", "absent.example", 443, Lang::En).is_empty());
     service.shutdown().await;
+}
+
+#[test]
+fn reopening_live_history_after_an_endpoint_change_omits_old_receipts() {
+    let dir = TempDir::new("live-endpoint");
+    let store = HistoryStore::open(&dir.0);
+    let mut receipt = stored();
+    receipt.finished_at = vpnte_base::types::now_ms();
+    receipt.started_at = receipt.finished_at - 5_000;
+    store.add(receipt).expect("store fixture");
+
+    let page = |host, port| history(&store, "srv-1", host, port, Lang::En);
+    assert_eq!(page("203.0.113.20", 443).len(), 1);
+    assert!(page("203.0.113.21", 443).is_empty());
+    assert!(page("203.0.113.20", 8443).is_empty());
+    assert_eq!(store.list(Some("srv-1"), None).len(), 1, "not deleted");
 }

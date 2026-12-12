@@ -11,6 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use vpnte_base::types::{UnixMs, now_ms};
 use vpnte_base::{AppError, AppResult, Msg};
+use vpnte_core::net::HostPort;
 use vpnte_core::store::{Document, Store};
 
 use super::HISTORY_PER_TARGET;
@@ -91,6 +92,19 @@ fn lenient_targets<'de, D: Deserializer<'de>>(
 }
 
 impl LiveHistory {
+    /// A provider can reuse a profile ID for a different endpoint. Narrow its
+    /// history at read time, keeping the original receipts and the on-disk keys.
+    /// HostPort compares normalized DNS/IDNA names and parsed IP literals.
+    fn endpoint_rows(&self, key: &str, endpoint: HostPort) -> impl Iterator<Item = &LiveCheck> {
+        self.targets
+            .get(key)
+            .into_iter()
+            .flatten()
+            .filter(move |row| {
+                HostPort::new(&row.host, row.port).is_ok_and(|addr| addr == endpoint)
+            })
+    }
+
     /// Applies the caps: 180 days, 20 per target (newest first), 500 rows in all.
     fn enforce_caps(&mut self, now: UnixMs) {
         for rows in self.targets.values_mut() {
@@ -187,15 +201,32 @@ impl HistoryStore {
         })
     }
 
-    /// The comparison baseline: the newest row of the target on the same port whose server
-    /// answered (B-18).
+    /// Receipts for this profile's current host and port, newest first. Unlike
+    /// `list`, this never falls back to other profiles or global rows.
+    pub fn for_profile_endpoint(&self, id: &str, host: &str, port: u16) -> Vec<LiveCheck> {
+        let Ok(endpoint) = HostPort::new(host, port) else {
+            return Vec::new();
+        };
+        if id.trim().is_empty() {
+            return Vec::new();
+        }
+        let key = target_key(Some(id), host);
+        self.store.read(|doc| {
+            doc.endpoint_rows(&key, endpoint)
+                .take(HISTORY_PER_TARGET)
+                .cloned()
+                .collect()
+        })
+    }
+
+    /// The comparison baseline: the newest row of this target on the same
+    /// host and port whose server answered (B-18).
     pub fn baseline(&self, profile_id: Option<&str>, host: &str, port: u16) -> Option<LiveCheck> {
+        let endpoint = HostPort::new(host, port).ok()?;
         let key = target_key(profile_id, host);
         self.store.read(|doc| {
-            doc.targets
-                .get(&key)?
-                .iter()
-                .find(|r| is_baseline(r, Some(port)))
+            doc.endpoint_rows(&key, endpoint)
+                .find(|r| is_baseline(r, None))
                 .cloned()
         })
     }

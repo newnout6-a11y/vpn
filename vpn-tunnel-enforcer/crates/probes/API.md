@@ -730,7 +730,9 @@ impl HistoryStore {
     pub fn open(root: &Path) -> Self;  pub fn store(&self) -> &Store<LiveHistory>;   // subscribe / replace / notice
     pub fn add(&self, check: LiveCheck) -> AppResult<()>;   // sanitises; blocking I/O; caps 20 / 180 d / 500
     pub fn list(&self, profile_id: Option<&str>, host: Option<&str>) -> Vec<LiveCheck>;   // newest first, copies
-    pub fn baseline(&self, profile_id: Option<&str>, host: &str, port: u16) -> Option<LiveCheck>;
+    // Same profile ID and normalized host + port. A subscription may reuse an ID.
+    pub fn for_profile_endpoint(&self, id: &str, host: &str, port: u16) -> Vec<LiveCheck>;
+    pub fn baseline(&self, profile_id: Option<&str>, host: &str, port: u16) -> Option<LiveCheck>;   // same endpoint, answering rows only
     pub fn clear(&self) -> AppResult<()>;  pub fn export_json(&self) -> String;
     pub fn prune(&self, live_profiles: &HashSet<String>) -> AppResult<usize>;       // at startup
 }
