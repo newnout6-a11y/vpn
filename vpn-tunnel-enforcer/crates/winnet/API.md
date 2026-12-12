@@ -5,7 +5,7 @@ counters, ICMP, the WFP kill switch and leak protection, registry, user environm
 system proxy, elevation, autostart (per-user `Run` value), single instance, secret clipboard,
 power / session / theme events, toasts and the Start-menu shortcut. Depends only on `vpnte-base`.
 Paths: `vpnte_winnet::{adapters, process, counters, icmp, wfp, registry, env, sysproxy, autostart,
-clipboard, elevation, single_instance, shell, toast, power, url_scheme}` plus `vpnte_winnet::LOCALES`. Shared types used below come from `vpnte_base`
+clipboard, config_export, elevation, single_instance, shell, toast, power, url_scheme}` plus `vpnte_winnet::LOCALES`. Shared types used below come from `vpnte_base`
 (`AppError`, `AppResult`, `ErrorKind`, `Msg`, `Notice`, `types::{KillSwitchLevel, UnixMs}`),
 `ipnet` (`IpNet`, `Ipv4Net`, `Ipv6Net`), `windows::core::{GUID, Error, Result}`,
 `tokio_util::sync::CancellationToken`.
@@ -49,6 +49,7 @@ vpnte_ui::lang::init_locales(&layers);
 | Keys | Arguments | Emitted by |
 | --- | --- | --- |
 | `winnet.adapters.{tunTimeout,aliasExhausted,foreignTunConflict}` | — | `TunAdapterError`, `AliasError`, `foreign_tun::refuse_on_conflict` |
+| `winnet.configExport.{chooseAnother,unsafePath,writeFailed,tooLarge}` | — | `config_export::save` |
 | `winnet.process.{unsafeDir,listUnreadable}` | — | `SweepError` |
 | `winnet.process.sweep.{stopped,survived,unknown}` | `count` | `SweepReport::summary` |
 | `winnet.icmp.{invalid,failed}` | — | `IcmpError` |
@@ -70,6 +71,26 @@ vpnte_ui::lang::init_locales(&layers);
 Tests pin that every fragment is valid JSON with equal ru / en keys and placeholders, that every
 key literal in the code exists and every fragment key is named by the code, and that `LOCALES`
 equals the files.
+
+## `config_export` — private desktop backup (blocking, unelevated)
+
+```rust
+pub fn save(path: &Path, data: &[u8], with_secrets: bool, cancelled: impl Fn() -> bool) -> AppResult<()>;
+```
+
+The caller supplies a nonempty, serialized v2 document (at most 16 MiB), a path
+selected in the desktop dialog, and explicit consent before including secrets.
+This is not encryption. Redacted and full exports have the same protected DACL
+(current user and SYSTEM) from creation. Only a **new** name on a fixed local
+NTFS volume is accepted. Directory handles are retained without delete sharing;
+reparse points, streams, untrusted directories and remote devices are rejected.
+The new file is written, flushed, rechecked and renamed by its original handle.
+An existing target is never overwritten: offer a new name on `Conflict`. The
+last cancellation check precedes that rename; a successful commit wins a race
+with cancellation. No path, private content or OS error text goes into a message.
+The disposable-guest test `config_export::tests::ntfs_publishes_privately_without_overwriting_or_leaving_cancelled_bytes`
+requires native Windows and `VPNTE_EXPORT_TEST_DISPOSABLE=1`; it is ignored
+by default. Synthetic descriptor parsing under Wine is not an NTFS test.
 
 ## `adapters` — inventory, routes, our TUN, foreign tunnels, change watch (read-only, unelevated)
 ```rust

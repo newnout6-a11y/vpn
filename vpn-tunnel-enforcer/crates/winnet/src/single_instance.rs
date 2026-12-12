@@ -45,6 +45,8 @@ use crate::win;
 
 mod security;
 
+pub(crate) use security::user_sid;
+
 use security::{Peer, PipeSecurity};
 
 /// Mutex of the installed app, in the caller's session namespace.

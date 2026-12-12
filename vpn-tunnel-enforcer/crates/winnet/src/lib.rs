@@ -16,6 +16,10 @@ pub const LOCALES: &[(&str, &str)] = &[
         include_str!("../locales/winnet-adapters.en.json"),
     ),
     (
+        include_str!("../locales/winnet-config-export.ru.json"),
+        include_str!("../locales/winnet-config-export.en.json"),
+    ),
+    (
         include_str!("../locales/winnet-process.ru.json"),
         include_str!("../locales/winnet-process.en.json"),
     ),
@@ -36,6 +40,7 @@ pub const LOCALES: &[(&str, &str)] = &[
 pub mod adapters;
 pub mod autostart;
 pub mod clipboard;
+pub mod config_export;
 pub mod counters;
 pub mod elevation;
 pub mod env;
