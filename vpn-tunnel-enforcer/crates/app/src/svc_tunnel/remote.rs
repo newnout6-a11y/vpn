@@ -560,9 +560,32 @@ impl Remote {
     }
 
     async fn send(&self, link: &Link, request: Request) -> Result<Reply, CallError> {
+        self.send_unless_cancelled(link, request, None).await
+    }
+
+    /// A superseded start or switch may be cancelled while acquiring a link or
+    /// while waiting its turn to write. The last check is inside the writer.
+    async fn call_unless_cancelled(
+        &self,
+        request: Request,
+        cancel: &CancellationToken,
+    ) -> Result<Reply, CallError> {
+        let link = self.link().await?;
+        self.send_unless_cancelled(&link, request, Some(cancel))
+            .await
+    }
+
+    async fn send_unless_cancelled(
+        &self,
+        link: &Link,
+        request: Request,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Reply, CallError> {
         let id = link.requests.id();
         let ticket = link.calls.register(id).ok_or_else(lost)?;
-        link.requests.send(id, request).await?;
+        link.requests
+            .send_unless_cancelled(id, request, cancel)
+            .await?;
         match ticket.receive().await {
             Some(Ok(reply)) => Ok(reply),
             Some(Err(wire)) => Err(CallError::Service(wire)),

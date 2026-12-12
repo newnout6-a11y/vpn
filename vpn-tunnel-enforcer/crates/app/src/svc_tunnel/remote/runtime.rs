@@ -41,7 +41,11 @@ impl Remote {
         req: &StartRequest,
         cancel: &CancellationToken,
     ) -> Result<(TunnelStart, Vec<Msg>), TunError> {
-        let inputs = self.0.inputs.snapshot().await?;
+        let inputs = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(AppError::cancelled().into()),
+            result = self.0.inputs.snapshot() => result?,
+        };
         let protection = self.0.protection.read(|d| d.settings.clone());
         let notes = start::inactive_warnings(&inputs, self.protocol());
         let mut start = start::tunnel_start(req, &inputs, protection)?;
@@ -108,8 +112,9 @@ impl Remote {
         notes: Vec<Msg>,
     ) -> Result<Option<StartReceipt>, TunError> {
         let reply = tokio::select! {
+            biased;
             () = cancel.cancelled() => return Err(AppError::cancelled().into()),
-            reply = self.call(request) => reply.map_err(tun_error)?,
+            reply = self.call_unless_cancelled(request, cancel) => reply.map_err(tun_error)?,
         };
         match reply {
             Reply::Started(receipt) => Ok(receipt.map(|wire| {
@@ -185,8 +190,15 @@ impl Runtime for Remote {
         cancel: CancellationToken,
     ) -> Result<StartReceipt, TunError> {
         // A new connection parks a session the service kept for this user (a crashed window).
-        self.link().await.map_err(tun_error)?;
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(AppError::cancelled().into()),
+            result = self.link() => result.map_err(tun_error)?,
+        };
         let (start, notes) = self.tunnel_start(&req, &cancel).await?;
+        if cancel.is_cancelled() {
+            return Err(AppError::cancelled().into());
+        }
         let kept = self.0.state.lock().kept.clone();
         let hinted = hinted(&start);
         let request = match kept {
@@ -280,8 +292,9 @@ impl Runtime for Remote {
         }
         let hinted = hinted(&start);
         let reply = tokio::select! {
+            biased;
             () = cancel.cancelled() => return None,
-            reply = self.call(Request::Switch(Box::new(start))) => reply,
+            reply = self.call_unless_cancelled(Request::Switch(Box::new(start)), &cancel) => reply,
         };
         match reply {
             Ok(Reply::Switched(receipt)) => receipt.map(|wire| {
