@@ -244,7 +244,10 @@ Request -> runtime call: `Start` = `start`, `Restart` = `restart_protected`, `Re
 `RestartAdaptive`, `Switch` = `switch_upstream` (owner = this connection alive), `Stop` = `stop`.
 Every start-like request first validates, applies its kill-switch settings (`Protection` level,
 toggles, exceptions; saved in `service\protection.json` through a temp file synced before the
-rename, so `strict` holds from boot; a missing file is Off, a damaged one strict, logged) and
+rename, so `strict` holds from boot; first lookup missing is Off). At startup, a temporary
+sharing or byte-range lock gets two short retries (25 ms, 75 ms) before any filter change.
+Damage, a persistent error, disappearance after a sharing error, and a policy over 16 MiB
+remain logged as strict. The same size limit applies on save. A start request also
 replaces the routing inputs. The capture is always `Tun`. State changes (kill-switch settings,
 routing inputs, cleanup) run one at a time in arrival order, each to its end even when its
 request is dropped. A `Stop` cancels every start-like request sent before it, also one still

@@ -1,8 +1,10 @@
 //! The kill switch as the host uses it: a seam over winnet's WFP `Protection` (blocking BFE work
 //! on the blocking pool) so the pipe logic is testable without WFP. The settings are persisted in
 //! the service's data folder: `strict` must hold from the next boot on, before any app runs.
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::broadcast;
@@ -51,12 +53,54 @@ impl WfpKillSwitch {
 /// but cannot be read whole (a power loss mid-write, damage) fails closed: level `strict`, so the
 /// start-up never lifts a block because of it (review service-a9).
 pub fn load_settings(store: &Path) -> ProtectionSettings {
-    let bytes = match std::fs::read(store) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ProtectionSettings::default(),
-        Err(e) => return unreadable(store, &e),
-    };
-    serde_json::from_slice(&bytes).unwrap_or_else(|e| unreadable(store, &e))
+    load_with_retry(store, || read_policy(store), std::thread::sleep)
+}
+
+// The request is at most one frame. Leave ample room for the pretty-printed
+// store, and reject an oversized file rather than trusting a clipped prefix.
+const POLICY_LIMIT: usize = 4 * crate::proto::frame::MAX_FRAME;
+
+fn read_policy(store: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    vpnte_core::paths::open_plain_input(store)?
+        .take(POLICY_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > POLICY_LIMIT {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
+}
+
+// Startup runs before any filters are changed. Do not replace a known setting
+// because an updater still has a short-lived sharing or byte-range lock.
+// Never downgrade a previously locked, now missing file to the fresh-install case.
+fn load_with_retry(
+    store: &Path,
+    mut read: impl FnMut() -> io::Result<Vec<u8>>,
+    mut pause: impl FnMut(Duration),
+) -> ProtectionSettings {
+    let mut delays = [25, 75].into_iter();
+    let mut retrying = false;
+    loop {
+        match read() {
+            Ok(bytes) => {
+                return serde_json::from_slice(&bytes).unwrap_or_else(|e| unreadable(store, &e));
+            }
+            Err(e) if !retrying && e.kind() == io::ErrorKind::NotFound => {
+                return ProtectionSettings::default();
+            }
+            // Win32 ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION. Do not
+            // retry malformed data or actual access denials.
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => {
+                let Some(ms) = delays.next() else {
+                    return unreadable(store, &e);
+                };
+                retrying = true;
+                pause(Duration::from_millis(ms));
+            }
+            Err(e) => return unreadable(store, &e),
+        }
+    }
 }
 
 fn unreadable(store: &Path, error: &dyn std::fmt::Display) -> ProtectionSettings {
@@ -71,6 +115,11 @@ fn unreadable(store: &Path, error: &dyn std::fmt::Display) -> ProtectionSettings
 /// caller runs under the host's state lock).
 fn save_settings(store: &Path, settings: &ProtectionSettings) -> AppResult<()> {
     let bytes = serde_json::to_vec_pretty(settings).map_err(AppError::internal)?;
+    if bytes.len() > POLICY_LIMIT {
+        return Err(AppError::internal(io::Error::from(
+            io::ErrorKind::InvalidData,
+        )));
+    }
     crate::paths::write_synced(store, &bytes).map_err(AppError::internal)
 }
 
@@ -138,6 +187,94 @@ impl KillSwitch for WfpKillSwitch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture(tag: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "vpnte-ks-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        path.join("protection.json")
+    }
+
+    #[test]
+    fn sharing_retry_restores_the_saved_choice() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let store = fixture("sharing");
+        let saved = ProtectionSettings {
+            level: KillSwitchLevel::Standard,
+            allow_lan: false,
+            ..ProtectionSettings::default()
+        };
+        save_settings(&store, &saved).unwrap();
+        let mut owner = Some(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&store)
+                .unwrap(),
+        );
+        let observed = load_with_retry(
+            &store,
+            || read_policy(&store),
+            |delay| {
+                assert_eq!(delay, Duration::from_millis(25));
+                drop(owner.take().unwrap());
+            },
+        );
+        assert!(owner.is_none());
+        assert_eq!(observed, saved);
+        std::fs::remove_file(&store).unwrap();
+        std::fs::remove_dir(store.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn sharing_retry_is_bounded_and_never_turns_loss_into_off() {
+        let store = Path::new("in-memory-only");
+        for codes in [&[32, 33, 32][..], &[33, 2], &[5]] {
+            let mut attempts = codes.iter();
+            let mut delays = Vec::new();
+            let observed = load_with_retry(
+                store,
+                || Err(io::Error::from_raw_os_error(*attempts.next().unwrap())),
+                |d| delays.push(d.as_millis()),
+            );
+            assert_eq!(observed.level, KillSwitchLevel::Strict);
+            assert_eq!(attempts.len(), 0);
+            assert_eq!(delays, &[25, 75][..codes.len() - 1]);
+        }
+        let mut attempts = [
+            Err(io::Error::from_raw_os_error(33)),
+            Ok(br#"{"level":"strict"}"#.to_vec()),
+        ]
+        .into_iter();
+        let observed = load_with_retry(store, || attempts.next().unwrap(), |_| {});
+        assert_eq!(attempts.len(), 0);
+        assert_eq!(observed.level, KillSwitchLevel::Strict);
+    }
+
+    #[test]
+    fn oversized_policy_is_not_a_valid_prefix() {
+        let store = fixture("ceiling");
+        let mut bytes = br#"{"level":"off"}"#.to_vec();
+        bytes.resize(POLICY_LIMIT + 1, b' ');
+        std::fs::write(&store, &bytes).unwrap();
+        assert_eq!(
+            read_policy(&store).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(load_settings(&store).level, KillSwitchLevel::Strict);
+        assert_eq!(
+            std::fs::metadata(&store).unwrap().len(),
+            (POLICY_LIMIT + 1) as u64
+        );
+        std::fs::remove_file(&store).unwrap();
+        std::fs::remove_dir(store.parent().unwrap()).unwrap();
+    }
 
     /// Review service-a9: no file is "off", a damaged one is "strict", a saved one reads back.
     #[test]
