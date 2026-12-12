@@ -8,7 +8,8 @@ use vpnte_profiles::countries::Iso2;
 
 use super::{HealthUpdate, Servers, ServersEvent, VerdictUpdate};
 use crate::model::{
-    ArchiveReason, CountrySource, Ping, ProfileId, ServerRow, VerdictRecord, VerifiedCountry,
+    ArchiveReason, CountrySource, HealthRecord, Ping, ProfileId, ServerRow, VerdictRecord,
+    VerifiedCountry,
 };
 
 /// Rows keep their ID across subscription endpoint changes. Ping measures the transport,
@@ -43,19 +44,25 @@ impl Servers {
                 let Some(row) = doc.row_mut(&update.id) else {
                     continue;
                 };
-                if row.archived_for(ArchiveReason::User)
-                    || row.identity() != Some(update.identity)
-                    || row.health.is_some_and(|h| h.at > update.record.at)
-                {
-                    continue;
-                }
-                row.health = Some(update.record);
-                if let Some(country) = update.country {
-                    set_country(row, country);
-                }
-                applied += 1;
+                applied += usize::from(set_health(row, update));
             }
             Ok(applied)
+        })
+    }
+
+    /// Apply one probe only if the health record observed when starting it is
+    /// still current. Check under the same writer lock as the update; another
+    /// result may have arrived even within the same millisecond. A stale
+    /// result must not update the country or notify listeners either.
+    pub fn record_health_if_unchanged(
+        &self,
+        update: HealthUpdate,
+        previous: Option<HealthRecord>,
+    ) -> AppResult<bool> {
+        self.update(|doc| {
+            Ok(doc
+                .row_mut(&update.id)
+                .is_some_and(|row| row.health == previous && set_health(row, &update)))
         })
     }
 
@@ -177,6 +184,20 @@ impl Servers {
         }
         accepted
     }
+}
+
+fn set_health(row: &mut ServerRow, update: &HealthUpdate) -> bool {
+    if row.archived_for(ArchiveReason::User)
+        || row.identity() != Some(update.identity)
+        || row.health.is_some_and(|h| h.at > update.record.at)
+    {
+        return false;
+    }
+    row.health = Some(update.record);
+    if let Some(country) = update.country {
+        set_country(row, country);
+    }
+    true
 }
 
 fn set_country(row: &mut ServerRow, country: VerifiedCountry) -> bool {

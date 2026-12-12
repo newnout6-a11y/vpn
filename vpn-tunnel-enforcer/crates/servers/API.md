@@ -240,6 +240,8 @@ impl Servers {
     pub fn set_tls_tricks(&self, &ProfileId, Option<RowTricks>) -> AppResult<()>;  // any row; kept by refreshes
     // probe results
     pub fn record_health(&self, Vec<HealthUpdate>) -> AppResult<usize>;  // skips rows deleted / re-keyed meanwhile
+    pub fn record_health_if_unchanged(&self, HealthUpdate, Option<HealthRecord>) -> AppResult<bool>;
+        // same guards and the full previous record must still match under the writer lock
     pub fn record_verdicts(&self, Vec<VerdictUpdate>) -> AppResult<usize>;  // same guards; an older verdict never wins
     pub fn verdicts(&self) -> HashMap<ProfileId, VerdictRecord>;         // rows that have one (page, automation)
     pub fn record_country(&self, &ProfileId, VerifiedCountry, expected_generation: u64) -> AppResult<bool>;

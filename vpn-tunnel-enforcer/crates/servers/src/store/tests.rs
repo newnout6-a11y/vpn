@@ -685,6 +685,73 @@ fn an_older_health_record_never_replaces_a_newer_one() {
     assert_eq!(s.record_health(vec![at(90, false)]).unwrap(), 1);
 }
 
+#[test]
+fn concurrent_health_result_does_not_revert_success_in_same_millisecond() {
+    let (_dir, s) = open();
+    let id = s.add(three(), keys(ClientDevice::Pc)).unwrap().added[0].clone();
+    let success = HealthUpdate {
+        id: id.clone(),
+        identity: s.get(&id).unwrap().identity().unwrap(),
+        record: record(true),
+        country: None,
+    };
+    let failure = HealthUpdate {
+        record: record(false),
+        country: Some(country("FR", crate::model::CountrySource::HealthTrace)),
+        ..success.clone()
+    };
+    let mut events = s.subscribe();
+    assert!(s.record_health_if_unchanged(success.clone(), None).unwrap());
+    assert_eq!(events.try_recv().unwrap(), ServersEvent::Changed);
+    assert!(!s.record_health_if_unchanged(failure.clone(), None).unwrap());
+    assert!(
+        !s.record_health_if_unchanged(failure.clone(), Some(record(false)))
+            .unwrap()
+    );
+    assert!(events.try_recv().is_err());
+    let row = s.get(&id).unwrap();
+    assert_eq!(row.health, Some(record(true)));
+    assert_eq!(row.country, None);
+    assert!(s.record_health_if_unchanged(failure, row.health).unwrap());
+    assert_eq!(s.get(&id).unwrap().country.unwrap().iso2.as_str(), "FR");
+}
+
+#[test]
+fn guarded_health_still_requires_live_key_and_current_timestamp() {
+    let (_dir, s) = open();
+    let id = s.add(three(), keys(ClientDevice::Pc)).unwrap().added[0].clone();
+    let mut update = HealthUpdate {
+        id: id.clone(),
+        identity: s.get(&id).unwrap().identity().unwrap(),
+        record: record(true),
+        country: None,
+    };
+    assert_eq!(s.record_health(vec![update.clone()]).unwrap(), 1);
+    let previous = Some(update.record);
+    update.record = HealthRecord {
+        at: 6,
+        ..record(false)
+    };
+    assert!(
+        !s.record_health_if_unchanged(update.clone(), previous)
+            .unwrap()
+    );
+    update.record.at = 8;
+    update.identity[0] ^= 1;
+    assert!(
+        !s.record_health_if_unchanged(update.clone(), previous)
+            .unwrap()
+    );
+    update.identity[0] ^= 1;
+    s.remove(&id).unwrap();
+    assert!(
+        !s.record_health_if_unchanged(update.clone(), s.get(&id).unwrap().health)
+            .unwrap()
+    );
+    s.purge(&id).unwrap();
+    assert!(!s.record_health_if_unchanged(update, None).unwrap());
+}
+
 /// Servers spec §3.9 / S-12: an exit lookup started before a selection is discarded, an
 /// entry-IP lookup is not (it does not depend on the selection) but never replaces exit evidence.
 #[test]
