@@ -280,3 +280,45 @@ fn unverified_writer_is_not_treated_as_an_exit() {
         assert_eq!(place.proxy.read().unwrap(), proxy);
     }
 }
+
+#[test]
+fn startup_retires_a_logon_retry_only_after_a_confirmed_rollback() {
+    let place = Place::new();
+    place.logon.set().unwrap();
+    assert!(retire_idle(&place.dir, &place.logon).unwrap());
+    assert!(place.logon_command().is_none());
+    assert!(!place.dir.exists());
+
+    place.session();
+    place.writer_gone();
+    place.logon.set().unwrap();
+    let expected = place.logon_command().unwrap();
+    let check = || {
+        assert_eq!(place.logon_command().as_deref(), Some(expected.as_str()));
+        assert_ne!(place.proxy.read().unwrap(), users_proxy());
+    };
+    assert!(!retire_idle(&place.dir, &place.logon).unwrap());
+    check();
+    let held = CheckedJournal::open(&place.dir, hardening::admit)
+        .unwrap()
+        .unwrap();
+    assert!(retire_idle(&place.dir, &place.logon).is_err());
+    check();
+    drop(held);
+    let path = place.dir.join(TweakDoc::FILE);
+    let saved = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"{").unwrap();
+    assert!(retire_idle(&place.dir, &place.logon).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"{");
+    check();
+    std::fs::write(path, saved).unwrap();
+    assert!(
+        roll_back_orphaned(&place.dir, place.system())
+            .unwrap()
+            .unwrap()
+            .is_complete()
+    );
+    assert!(retire_idle(&place.dir, &place.logon).unwrap());
+    assert!(place.logon_command().is_none());
+    assert_eq!(place.proxy.read().unwrap(), users_proxy());
+}

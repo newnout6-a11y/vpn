@@ -10,7 +10,7 @@
 //! - a hidden window rolls back at `WM_ENDSESSION` while the app still runs ([`at_start`]).
 //!
 //! The value goes on every complete rollback (Windows deletes it itself before it starts the
-//! restore) and at a normal start ([`at_start`]); every process on an overridden data dir leaves
+//! restore) and at a normal start only if no Soft obligation remains. An overridden data dir leaves
 //! it alone ([`LogonValue::current`]).
 use std::io;
 use std::path::{Path, PathBuf};
@@ -50,11 +50,29 @@ pub fn run() -> ExitCode {
     }
 }
 
-/// A normal start (the primary instance, before the start-up recovery): an earlier run's value
-/// is stale (the recovery rolls back what that run left; a new session registers its own), and
-/// this run gets its end-session rollback of the journal under `root`.
+/// An ordinary start is not proof of recovery. Until the startup rollback
+/// has committed the previous session's obligations, leave its retry in place.
+/// Avoid a normal Store open here: malformed input must remain unchanged.
+fn retire_idle(root: &Path, value: &LogonValue) -> io::Result<bool> {
+    let checked = CheckedJournal::open(root, hardening::admit)?;
+    if checked.as_ref().is_some_and(|j| j.holds(&SOFT_FEATURES)) {
+        return Ok(false);
+    }
+    // Retire while still holding the checked journal lock. If no file exists
+    // the caller already owns the profile and has not started any session.
+    let cleared = value.clear()?;
+    drop(checked);
+    Ok(cleared)
+}
+
+/// Primary instance, before recovery: keep a pending retry and start this
+/// process's end-session handler.
 pub fn at_start(root: PathBuf) {
-    disarm();
+    if let Some(value) = LogonValue::current()
+        && let Err(e) = retire_idle(&root, &value)
+    {
+        tracing::warn!(error = %e, "startup: logon retry not retired");
+    }
     let started = session_end::start(move || {
         // Everything is ending: nobody needs the environment broadcast, and Explorer reads the
         // variables again at the next sign-in.
