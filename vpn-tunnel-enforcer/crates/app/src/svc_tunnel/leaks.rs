@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use vpnte_base::Msg;
-use vpnte_base::types::{KillSwitchLevel, Level, Notice, UnixMs};
+use vpnte_base::types::{KillSwitchLevel, Level, Notice};
 use vpnte_core::settings::Settings;
 use vpnte_core::store::Store;
 use vpnte_probes::leak::{
@@ -111,15 +111,17 @@ impl Leaks {
         protection: Option<Arc<Protection>>,
         cancel: CancellationToken,
     ) {
+        let mut service = self.service.clone();
+        service.mark_changed(); // A take-over may have published its first result already.
         let results = Results {
             own: self.watch.subscribe(),
-            service: Some(self.service.clone()),
-            seen: None,
+            service: Some(service),
+            latest: self.latest.clone(),
+            displayed_service: None,
             listed_only: self.listed_only.clone(),
         };
         tokio::spawn(forward(
             results,
-            self.latest.clone(),
             lifecycle,
             notifier.clone(),
             cancel.clone(),
@@ -146,12 +148,23 @@ struct Results {
     own: broadcast::Receiver<LeakEvent>,
     /// `None` once the service's channel closed.
     service: Option<watch::Receiver<Option<SelfTestResult>>>,
-    /// The time of the service's last run passed on (it resends its latest with every status).
-    seen: Option<UnixMs>,
+    latest: Arc<Mutex<Option<SelfTestResult>>>,
+    /// Which service sample, if any, this forwarder put on the card. The
+    /// timestamp alone cannot distinguish a replacement session or a local run.
+    displayed_service: Option<SelfTestResult>,
     listed_only: ListedOnly,
 }
 
 impl Results {
+    fn clear_service(&mut self) {
+        if let Some(previous) = self.displayed_service.take() {
+            let mut shown = self.latest.lock();
+            if shown.as_ref() == Some(&previous) {
+                *shown = None;
+            }
+        }
+    }
+
     /// The next finished run; `None` once this process's watch is gone (shutdown).
     async fn next(&mut self) -> Option<LeakEvent> {
         loop {
@@ -159,6 +172,8 @@ impl Results {
                 event = self.own.recv() => match event {
                     Ok(event) => {
                         let result = event.result.with_scope((self.listed_only)());
+                        self.displayed_service = None;
+                        *self.latest.lock() = Some(result.clone());
                         let verdict = verdict(&result);
                         return Some(LeakEvent { verdict, result, ..event });
                     }
@@ -166,10 +181,15 @@ impl Results {
                     Err(broadcast::error::RecvError::Closed) => return None,
                 },
                 result = next_service(&mut self.service) => {
-                    if self.seen == Some(result.at) {
+                    let Some(result) = result else {
+                        self.clear_service();
+                        continue;
+                    };
+                    if self.displayed_service.as_ref() == Some(&result) {
                         continue;
                     }
-                    self.seen = Some(result.at);
+                    self.displayed_service = Some(result.clone());
+                    *self.latest.lock() = Some(result.clone());
                     let verdict = verdict(&result);
                     return Some(LeakEvent { reason: "service", verdict, result });
                 }
@@ -178,24 +198,23 @@ impl Results {
     }
 }
 
-/// The service's next result as the remote passes it on; pends once its channel closed.
-async fn next_service(rx: &mut Option<watch::Receiver<Option<SelfTestResult>>>) -> SelfTestResult {
-    while let Some(r) = rx.as_mut() {
-        match r.changed().await {
-            Ok(()) => {
-                if let Some(result) = r.borrow_and_update().clone() {
-                    return result;
-                }
-            }
-            Err(_) => *rx = None,
-        }
+/// A missing result or a closed channel clears only the service's card.
+/// Once closed, pend until a local result or shutdown.
+async fn next_service(
+    rx: &mut Option<watch::Receiver<Option<SelfTestResult>>>,
+) -> Option<SelfTestResult> {
+    let Some(r) = rx.as_mut() else {
+        return std::future::pending().await;
+    };
+    if r.changed().await.is_err() {
+        *rx = None;
+        return None;
     }
-    std::future::pending().await
+    r.borrow_and_update().clone()
 }
 
 async fn forward(
     mut results: Results,
-    latest: Arc<Mutex<Option<SelfTestResult>>>,
     lifecycle: Lifecycle,
     notifier: Arc<Notifier>,
     cancel: CancellationToken,
@@ -218,7 +237,6 @@ async fn forward(
                 .body(report(&event.result).headline);
             notifier.notify(notice, Some(NoticeCategory::LeakDetected));
         }
-        *latest.lock() = Some(event.result);
     }
 }
 
@@ -428,6 +446,7 @@ mod canary_tests {
 
 #[cfg(test)]
 mod tests {
+    use vpnte_base::types::UnixMs;
     use vpnte_probes::leak::{AddrProbe, Reach};
 
     use super::*;
@@ -471,7 +490,8 @@ mod tests {
         let mut results = Results {
             own: own_rx,
             service: Some(service.subscribe()),
-            seen: None,
+            displayed_service: None,
+            latest: Arc::new(Mutex::new(None)),
             listed_only: Arc::new(|| false),
         };
         service.send_replace(Some(run(1, true)));
@@ -496,6 +516,78 @@ mod tests {
         assert_eq!(next(&mut results).await, local);
     }
 
+    fn consume_clear(results: &mut Results) {
+        use std::task::{Context, Waker};
+        let mut pending = Box::pin(results.next());
+        assert!(
+            pending
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    }
+
+    #[tokio::test]
+    async fn service_clear_cannot_erase_local_or_newer_evidence() {
+        let (own, own_rx) = broadcast::channel(4);
+        let service = watch::channel(None).0;
+        let mut results = Results {
+            own: own_rx,
+            service: Some(service.subscribe()),
+            displayed_service: None,
+            latest: Arc::new(Mutex::new(None)),
+            listed_only: Arc::new(|| false),
+        };
+        service.send_replace(Some(run(1, false)));
+        let local = next(&mut results).await.result;
+        own.send(LeakEvent {
+            reason: "periodic",
+            verdict: SelfTestVerdict::Ok,
+            result: local.clone(),
+        })
+        .unwrap();
+        assert_eq!(next(&mut results).await.reason, "periodic");
+        service.send_replace(None);
+        consume_clear(&mut results);
+        assert_eq!(
+            *results.latest.lock(),
+            Some(local),
+            "even identical local data belongs to the local source"
+        );
+        service.send_replace(Some(run(2, false)));
+        next(&mut results).await;
+        *results.latest.lock() = Some(run(3, false));
+        drop(service);
+        consume_clear(&mut results);
+        assert_eq!(*results.latest.lock(), Some(run(3, false)));
+        assert!(results.service.is_none());
+    }
+
+    #[tokio::test]
+    async fn missing_service_test_clears_the_card_and_a_same_time_replacement_is_visible() {
+        let (_own, own_rx) = broadcast::channel(4);
+        let service = watch::channel(None).0;
+        let mut results = Results {
+            own: own_rx,
+            service: Some(service.subscribe()),
+            displayed_service: None,
+            latest: Arc::new(Mutex::new(None)),
+            listed_only: Arc::new(|| false),
+        };
+        service.send_replace(Some(run(5, false)));
+        assert_eq!(next(&mut results).await.verdict, SelfTestVerdict::Ok);
+        service.send_replace(Some(run(5, true)));
+        assert_eq!(next(&mut results).await.verdict, SelfTestVerdict::Leak);
+        service.send_replace(None);
+        consume_clear(&mut results);
+        assert!(results.latest.lock().is_none());
+        service.send_replace(Some(run(5, true)));
+        assert_eq!(next(&mut results).await.result, run(5, true));
+        drop(service);
+        consume_clear(&mut results);
+        assert!(results.latest.lock().is_none());
+    }
+
     /// p-app-split (a): with only the listed apps on this process's VPN, an own run's
     /// default-route read went around it: the run names that address as the direct one, never
     /// as the tunnel's.
@@ -505,7 +597,8 @@ mod tests {
         let mut results = Results {
             own: own_rx,
             service: None,
-            seen: None,
+            displayed_service: None,
+            latest: Arc::new(Mutex::new(None)),
             listed_only: Arc::new(|| true),
         };
         let local = LeakEvent {
@@ -539,7 +632,8 @@ mod tests {
         let mut results = Results {
             own: own_rx,
             service: Some(service.subscribe()),
-            seen: None,
+            displayed_service: None,
+            latest: Arc::new(Mutex::new(None)),
             listed_only: Arc::new(|| false),
         };
         drop(service);

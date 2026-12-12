@@ -188,25 +188,40 @@ impl Remote {
     /// its status shown, and the start events the lifecycle expects of a run it started (or of
     /// one the runtime brought back by itself: [`Remote::adopt`]).
     pub(super) async fn take_over(&self) -> Result<StartReceipt, TunError> {
-        let reply = self.refresh().await.map_err(tun_error)?;
-        let Some(kept) = reply.kept else {
-            self.unpark();
-            return Err(AppError::msg(
+        let expected = self.0.state.lock().kept.clone();
+        let (link, reply) = self.refresh_link().await.map_err(tun_error)?;
+        let mut st = self.0.state.lock();
+        if !link.live() {
+            return Err(tun_error(super::lost()));
+        }
+        let not_running = || {
+            AppError::msg(
                 vpnte_base::ErrorKind::Conflict,
                 Msg::new("tunnel.runtime.notRunning"),
             )
-            .into());
         };
-        let generation = {
-            let mut st = self.0.state.lock();
+        // A concurrent Stop or a different parked upstream must win. A
+        // restarted generation of the same kept session is still eligible.
+        let expected = expected.ok_or_else(not_running)?;
+        if st.kept.as_ref() != Some(&expected) {
+            return Err(not_running().into());
+        }
+        let Some(kept) = reply.kept.filter(|_| reply.tunnel.running) else {
             st.kept = None;
             st.parked = None;
-            st.gens.native(kept.receipt.generation)
+            self.0.show_test(None);
+            return Err(not_running().into());
         };
+        if expected.server_id != kept.server_id || expected.local_proxy != kept.local_proxy {
+            return Err(not_running().into());
+        }
+        st.kept = None;
+        st.parked = None;
+        let generation = st.gens.native(kept.receipt.generation);
         tracing::info!(generation, "kept session taken over");
         let events = &self.0.events;
         let _ = events.send(TunnelEvent::StartBegan { generation });
-        self.0.status.send_replace(reply.tunnel.into());
+        super::Snapshot::from(reply.tunnel).show(&self.0);
         let _ = events.send(TunnelEvent::Status(TunStatusKind::Running));
         let _ = events.send(TunnelEvent::StartFinished {
             generation,

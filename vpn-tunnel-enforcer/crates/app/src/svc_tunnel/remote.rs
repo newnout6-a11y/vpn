@@ -27,7 +27,9 @@ use vpnte_service::proto::{
     ErrorCode, Event, KeptSession, KillSwitchStateWire, PROTOCOL, Reply, Request, RuleSetsWire,
     StatusReply, StatusWire, TunnelEventWire, WireError,
 };
-use vpnte_tunnel::api::{ExitInfo, TunError, TunStatus, TunStatusKind, TunWarning, TunnelEvent};
+use vpnte_tunnel::api::{
+    CaptureKind, ExitInfo, TunError, TunStatus, TunStatusKind, TunWarning, TunnelEvent,
+};
 use vpnte_tunnel::runtime::InputsSource;
 
 use crate::boot::service::Presence;
@@ -144,7 +146,7 @@ struct State {
     recent_fault: Option<OutboundFault>,
     /// A session the service kept for this user, not taken over yet; its status waits here.
     kept: Option<KeptSession>,
-    parked: Option<TunStatus>,
+    parked: Option<Snapshot>,
     /// A new connection whose first view is not in yet: nothing is shown meanwhile.
     attaching: bool,
     /// Re-attached after a lost link: what the restarted service starts by itself (the session
@@ -153,6 +155,52 @@ struct State {
     gens: gens::Gens,
     /// The Smart RU lists the service's last start ran (protocol 4, psmart-b2).
     rule_sets: Option<RuleSetsWire>,
+}
+
+/// The sample is evidence for this status, not a cache across sessions.
+struct Snapshot {
+    status: TunStatus,
+    sample: Option<SelfTestResult>,
+}
+
+impl From<StatusWire> for Snapshot {
+    fn from(mut wire: StatusWire) -> Self {
+        let sample = if wire.running && wire.capture == Some(CaptureKind::Tun) {
+            wire.self_test.take()
+        } else {
+            None
+        };
+        Self {
+            status: wire.into(),
+            sample,
+        }
+    }
+}
+
+impl Snapshot {
+    fn show(self, inner: &Inner) {
+        // Frequent pushes of unchanged status must not wake the dashboard.
+        inner.status.send_if_modified(|shown| {
+            if *shown == self.status {
+                return false;
+            }
+            *shown = self.status;
+            true
+        });
+        inner.show_test(self.sample);
+    }
+}
+
+impl Inner {
+    fn show_test(&self, sample: Option<SelfTestResult>) {
+        self.self_test.send_if_modified(|shown| {
+            if *shown == sample {
+                return false;
+            }
+            *shown = sample;
+            true
+        });
+    }
 }
 
 fn lost() -> CallError {
@@ -496,6 +544,7 @@ impl Remote {
                 );
                 st.kept = reply.kept;
                 st.parked = Some(reply.tunnel.into());
+                self.0.show_test(None);
                 st.waiting = false;
                 return Ok(());
             }
@@ -503,7 +552,7 @@ impl Remote {
         if !st.waiting
             && let Some(status) = st.parked.take()
         {
-            self.0.status.send_replace(status);
+            status.show(&self.0);
         }
         Ok(())
     }
@@ -595,12 +644,22 @@ impl Remote {
 
     /// Status, last exit and fault from the service.
     async fn refresh(&self) -> Result<StatusReply, CallError> {
-        let reply = match self.call(Request::Status).await? {
+        self.refresh_link().await.map(|(_, reply)| reply)
+    }
+
+    /// Preserve the source when a caller will publish or park the reply.
+    async fn refresh_link(&self) -> Result<(Link, StatusReply), CallError> {
+        let link = self.link().await?;
+        let reply = match self.send(&link, Request::Status).await? {
             Reply::Status(reply) => *reply,
             other => return Err(unexpected(&other)),
         };
-        absorb(&mut self.0.state.lock(), &reply);
-        Ok(reply)
+        let mut st = self.0.state.lock();
+        if !link.live() {
+            return Err(lost());
+        }
+        absorb(&mut st, &reply);
+        Ok((link, reply))
     }
 
     /// Connects and learns a kept session; the session to take over, if any (start-up).
@@ -700,12 +759,16 @@ impl Remote {
             if !self.pause().await {
                 return None;
             }
-            let reply = self.refresh().await.ok()?;
+            let (link, reply) = self.refresh_link().await.ok()?;
             let mut st = self.0.state.lock();
+            if !link.live() {
+                return None;
+            }
             // Not after an operation of the app began: its own start's events must flow.
             if reply.kept.is_some() && st.waiting {
                 st.kept = reply.kept;
                 st.parked = Some(reply.tunnel.into());
+                self.0.show_test(None);
                 st.waiting = false;
             }
         }
@@ -719,9 +782,8 @@ impl Remote {
         if !std::mem::take(&mut st.waiting) || st.kept.is_some() {
             return;
         }
-        if let Some(status) = st.parked.take() {
-            drop(st);
-            self.0.status.send_replace(status);
+        if let Some(view) = st.parked.take() {
+            view.show(&self.0);
         }
     }
 
@@ -752,7 +814,12 @@ impl Remote {
 
     /// The parked session's status (local proxy kind, name) for the take-over's target.
     pub(super) fn parked(&self) -> Option<TunStatus> {
-        self.0.state.lock().parked.clone()
+        self.0
+            .state
+            .lock()
+            .parked
+            .as_ref()
+            .map(|v| v.status.clone())
     }
 
     /// The Smart RU lists the service's last start ran, as it reported them (protocol 4).
@@ -763,9 +830,10 @@ impl Remote {
     /// Shows the parked session's status while it stays parked: a stop of the lifecycle then
     /// sees the run it ends (a take-over that could not run, fixfollow-a2).
     pub(super) fn reveal_parked(&self) {
-        let status = self.0.state.lock().parked.clone();
-        if let Some(status) = status {
-            self.0.status.send_replace(status);
+        if let Some(view) = self.0.state.lock().parked.as_ref() {
+            // Exposed solely to stop it, not adopted by the lifecycle.
+            self.0.status.send_replace(view.status.clone());
+            self.0.show_test(None);
         }
     }
 
@@ -864,26 +932,13 @@ fn on_status(inner: &Inner, mut wire: StatusWire) {
     }
     st.recent_fault = wire.recent_fault.take();
     st.rule_sets = wire.rule_sets.take();
-    let self_test = wire.self_test.take();
-    let status = TunStatus::from(wire);
+    let view = Snapshot::from(wire);
     if st.attaching || st.waiting || st.kept.is_some() {
-        st.parked = Some(status);
+        st.parked = Some(view);
+        inner.show_test(None);
         return;
     }
-    drop(st);
-    // The service pushes its status with every leak self-test (30 s while the kill switch is on):
-    // an unchanged status wakes nobody.
-    inner.status.send_if_modified(|shown| {
-        let changed = *shown != status;
-        if changed {
-            *shown = status;
-        }
-        changed
-    });
-    // Every status carries the service's latest run; the leak forwarder keeps the new ones.
-    if self_test.is_some() {
-        inner.self_test.send_replace(self_test);
-    }
+    view.show(inner);
 }
 
 fn on_tunnel(inner: &Inner, wire: TunnelEventWire) {
@@ -905,6 +960,7 @@ fn on_lost(inner: &Inner) {
         st.attaching = false;
         st.kept = None;
         st.parked = None;
+        inner.show_test(None);
     }
     let running = inner.status.borrow().running;
     if running {
