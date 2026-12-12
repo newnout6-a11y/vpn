@@ -52,7 +52,7 @@ impl RepairHost for WindowsHost {
         // The local process lease does not cover the helper. Its own engines
         // (including channel updates) live under its separate known folder.
         let service = vpnte_service::paths::install_dir().map_err(AppError::internal)?;
-        if prefixes.iter().any(|dir| overlaps_service(dir, &service)) {
+        if overlaps_service_tree(prefixes, &service).map_err(AppError::internal)? {
             return Err(AppError::msg(
                 ErrorKind::Validation,
                 Msg::new("winnet.process.unsafeDir"),
@@ -72,9 +72,34 @@ fn overlaps_service(dir: &Path, service: &Path) -> bool {
     let (Some(dir), Some(service)) = (dir.to_str(), service.to_str()) else {
         return true;
     };
-    let dir = PathBuf::from(dir.to_lowercase());
-    let service = PathBuf::from(service.to_lowercase());
+    // canonicalize() can supply a verbatim drive path, while the known
+    // folder and canonical_exe() normally use ordinary drive paths.
+    // Normalize only the comparison keys, not inputs to the OS sweep.
+    let key = |p: &str| {
+        PathBuf::from(
+            p.strip_prefix(r"\\?\")
+                .unwrap_or(p)
+                .replace('\\', "/")
+                .to_lowercase(),
+        )
+    };
+    let dir = key(dir);
+    let service = key(service);
     dir.starts_with(&service) || service.starts_with(&dir)
+}
+
+/// Reserve both the configured name and the real destination (e.g. a
+/// junction). A missing helper is normal; other errors do not prove absence.
+fn overlaps_service_tree(prefixes: &[PathBuf], service: &Path) -> std::io::Result<bool> {
+    let overlaps = |path: &Path| prefixes.iter().any(|dir| overlaps_service(dir, path));
+    if overlaps(service) {
+        return Ok(true);
+    }
+    match std::fs::canonicalize(service) {
+        Ok(real) => Ok(overlaps(&real)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Runs the repair in its own task and returns the view published last. Refused unless the
@@ -343,6 +368,24 @@ pub(crate) fn engines_outcome(result: AppResult<SweepReport>) -> StepOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_and_verbatim_paths_share_the_same_service_tree() {
+        let service = Path::new(r"C:\Program Files\VPN Tunnel Enforcer Service");
+        let canonical = Path::new(r"\\?\c:\Program Files\VPN Tunnel Enforcer Service");
+        let engines = Path::new(r"\\?\C:\Program Files\VPN Tunnel Enforcer Service\engines");
+        assert!(overlaps_service(canonical, service));
+        assert!(overlaps_service(engines, service));
+        assert!(overlaps_service(Path::new(r"C:\Program Files"), canonical));
+        assert!(!overlaps_service(
+            Path::new(r"\\?\C:\Program Files\VPN Tunnel Enforcer Service2"),
+            service,
+        ));
+        assert!(!overlaps_service(
+            Path::new(r"D:\Program Files\VPN Tunnel Enforcer Service"),
+            canonical,
+        ));
+    }
 
     #[test]
     fn application_repair_never_shares_the_service_tree() {
