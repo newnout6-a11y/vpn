@@ -209,28 +209,44 @@ fn backend_is_shareable_across_threads() {
     shareable::<Notifier>();
 }
 
-/// The whole bootstrap against throw-away dirs: lock, log, stores, first-start default, paths.
-/// The only test that builds the backend (it installs the process-wide log subscriber). It passes
-/// the dirs to `build_in`: an elevated process ignores the environment overrides (p-left), and CI
-/// runners are elevated.
+/// Isolate the process-wide log subscriber and the legacy import's environment
+/// from the other tests. Both attempts must lock the same throw-away directory,
+/// including in an elevated process that ignores path overrides.
 #[test]
 fn build_bootstraps_an_empty_data_dir() {
-    let data = TempDir::new("build-data");
-    let legacy = TempDir::new("build-legacy");
-    let resources = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../resources"));
-    // SAFETY: the Windows environment block is guarded by the OS; no other test reads or
-    // writes these variables. Code that reads them directly (the import's own-install check)
-    // sees the same throw-away dirs.
-    unsafe {
-        std::env::set_var(vpnte_core::paths::ENV_DATA_DIR, &data.0);
-        std::env::set_var(vpnte_core::paths::ENV_LEGACY_DIR, &legacy.0);
-        std::env::set_var(vpnte_core::paths::ENV_RESOURCES_DIR, &resources);
+    const CHILD: &str = "VPNTE_TEST_BOOTSTRAP_CHILD";
+    const FINISHED: &str = "bootstrap-lock-conflict-verified";
+    if std::env::var_os(CHILD).is_none() {
+        let module = module_path!().split_once("::").unwrap().1;
+        let name = format!("{module}::build_bootstraps_an_empty_data_dir");
+        let legacy = TempDir::new("bootstrap-legacy");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env(vpnte_core::paths::ENV_LEGACY_DIR, &legacy.0)
+            .output()
+            .expect("spawn isolated bootstrap test");
+        // A typo in a filter runs zero tests with exit status 0.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains(FINISHED),
+            "{name}: {}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
     }
-    let dirs = DataDirs::new(data.0.clone(), legacy.0.clone(), resources);
-    let backend = build_in(&Args::default(), dirs).unwrap();
+    assert_eq!(std::env::var(CHILD).as_deref(), Ok("1"));
+    let data = TempDir::new("build-data");
+    let resources = TempDir::new("build-resources");
+    let legacy = std::env::var_os(vpnte_core::paths::ENV_LEGACY_DIR)
+        .filter(|v| !v.is_empty())
+        .expect("the parent provided an isolated legacy directory");
+    let dirs = DataDirs::new(data.0.clone(), legacy.into(), resources.0.clone());
+    let backend = build_in(&Args::default(), dirs.clone()).unwrap();
     assert_eq!(backend.dirs.root, data.0);
     assert!(backend.dirs.logs.is_dir() && backend.import.is_none());
-    let expected = if backend.elevated {
+    let expected = if backend.elevated || crate::boot::service::installed() {
         RoutingMode::Hard
     } else {
         RoutingMode::Soft
@@ -244,11 +260,13 @@ fn build_bootstraps_an_empty_data_dir() {
         backend.tunnel().is_err(),
         "no tunnel before svc_tunnel::build"
     );
-    assert!(
-        build(&Args::default()).is_err(),
-        "a second backend cannot take the data lock"
-    );
+    let refusal = build_in(&Args::default(), dirs)
+        .err()
+        .expect("a second backend cannot take the data lock");
+    assert_eq!(refusal.kind, ErrorKind::Conflict);
+    assert_eq!(refusal.user_msg().key, "core.store.dataDirLocked");
     assert!(backend.servers.view().servers.is_empty());
     drop(backend.log.lock().take());
     drop(backend);
+    println!("{FINISHED}");
 }
