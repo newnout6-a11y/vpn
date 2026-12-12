@@ -173,6 +173,7 @@
     "svc_live::tests::profile_fallback_cannot_erase_receipts_on_start",
     "svc_tunnel::leaks::canary_tests::stale_dns_answers_cannot_warn_for_a_replacement_tunnel",
     "svc_tunnel::leaks::canary_tests::tunnel_end_or_shutdown_interrupts_an_unanswered_canary",
+    "svc_tunnel::probe::tests::a_clean_tunnel_session_reads_no_leaks",
     "svc_tunnel::remote::calls::tests::cancelled_caller_drops_only_its_slot_and_never_replaces_another",
     "svc_tunnel::remote::calls::tests::lost_link_cannot_clear_or_take_over_a_reused_request_id",
     "svc_tunnel::remote::calls::tests::same_id_on_old_and_new_link_keeps_both_replies_separate",

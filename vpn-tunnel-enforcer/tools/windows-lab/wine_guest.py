@@ -26,6 +26,16 @@ WINE = "usr/lib/x86_64-linux-gnu/wine"
 WINE_PINS = json.loads((HERE / "wine-pins.json").read_text())
 CASES = json.loads((HERE / "wine-cases.json").read_text())
 PACKETS = {"sink", "vpnte-probes", "vpnte-update", "vpnte-engine", "vpnte-proxies"}
+# Mixed suites can legitimately have no traffic in a narrower, state-only
+# replay. These fixtures, however, require a real loopback request to pass.
+PACKET_CASES = {
+    "vpnte-app": {
+        "api_settings::tests::flows::wizard::an_hwid_bound_subscription_is_added_after_the_click",
+        "svc_tunnel::probe::tests::a_clean_tunnel_session_reads_no_leaks",
+        "svc_tunnel::traffic::tests::real_sampler_replaces_a_stalled_controller_without_replaying_old_totals_or_hits",
+    },
+    "vpnte-automation": {"autopilot::tests::http_probe_requires_complete_bounded_headers"},
+}
 VM_PINS = {name: pin for name, pin in deps.PINS.items()
            if name not in {"iproute2.deb", "tcpdump.deb"}}
 ENV = {"PATH": os.defpath, "LC_ALL": "C"}
@@ -322,7 +332,8 @@ def verify(text, packages):
         require(not re.search(r"\bskip(?:ped|ping)?\b|unimplemented function",
                               "\n".join(body), re.I), f"{package}: skipped or unsupported")
         packets = re.fullmatch(r"LAB_RX=" + package + r"/(\d+)", body[-1])
-        require(packets and (package not in PACKETS or int(packets[1]) > 0),
+        needs_packets = package in PACKETS or not PACKET_CASES.get(package, set()).isdisjoint(expected)
+        require(packets and (not needs_packets or int(packets[1]) > 0),
                 f"{package}: missing loopback evidence")
         required.extend([begin, body[-1], end])
         count += len(expected)

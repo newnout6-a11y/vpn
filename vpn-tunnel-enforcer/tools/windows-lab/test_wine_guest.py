@@ -5,7 +5,10 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from wine_guest import CASES, TARGET, collect_artifacts, prepare, reviewed_subset, selectors, verify, verify_version
+from wine_guest import (
+    CASES, PACKET_CASES, TARGET, collect_artifacts, prepare,
+    reviewed_subset, selectors, verify, verify_version,
+)
 
 OK = """LAB_NETWORK_BEFORE=lo
 LAB_UID=1000
@@ -95,6 +98,26 @@ class TestReceipts(unittest.TestCase):
         self.assertEqual(verify(OK.replace("\n", "\r\n"), ["sink"]), 2)
         for package in CASES:
             self.assertTrue(selectors(package))
+
+    def test_mixed_suite_requires_packets_only_for_its_network_cases(self):
+        for package, names in PACKET_CASES.items():
+            self.assertLessEqual(names, set(CASES[package]))
+            plain = sorted(set(CASES[package]) - names)[:2]
+            self.assertEqual(len(plain), 2)
+
+            def serial(first, packets):
+                return (OK.replace("sink", package)
+                        .replace("tests::empty_readiness_is_not_a_witness", first)
+                        .replace("tests::loopback_confirmation_only_after_the_right_marker", plain[1])
+                        .replace(f"LAB_RX={package}/6", f"LAB_RX={package}/{packets}"))
+
+            with patch.dict(CASES, {package: plain}):
+                self.assertEqual(verify(serial(plain[0], 0), [package]), 2)
+            for name in names:
+                with self.subTest(name=name), patch.dict(CASES, {package: [name, plain[1]]}):
+                    self.assertEqual(verify(serial(name, 7), [package]), 2)
+                    with self.assertRaisesRegex(ValueError, "missing loopback evidence"):
+                        verify(serial(name, 0), [package])
 
     def test_direct_stdout_is_not_lost(self):
         noisy = OK.replace(" ... ok", " ... ordinary output\nsecond line\nok")
