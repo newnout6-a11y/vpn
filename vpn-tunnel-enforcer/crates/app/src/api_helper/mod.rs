@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use vpnte_base::AppResult;
 use vpnte_service::proto::PROTOCOL;
 use vpnte_ui::helper::{Ability, Capability, HelperApi, Service};
@@ -118,9 +118,19 @@ pub struct HelperService(Arc<Shared>);
 struct Shared {
     backend: Arc<Backend>,
     state: watch::Sender<Capability>,
+    installed: Notify,
 }
 
 impl Shared {
+    fn after_install(&self, ready: bool) {
+        self.refresh(None);
+        if ready {
+            // A previously missing service has no active polling window. Its
+            // first protocol can arrive without a tunnel or session update.
+            self.installed.notify_one();
+        }
+    }
+
     /// Re-derives the view with the SCM's state `scm` and publishes it when it differs.
     fn refresh(&self, scm: Option<Presence>) {
         let next = derive(Facts {
@@ -140,7 +150,11 @@ impl HelperService {
     /// `backend.shutdown`.
     pub fn start(backend: Arc<Backend>) -> Self {
         let state = watch::Sender::new(capability_now(&backend));
-        let shared = Arc::new(Shared { backend, state });
+        let shared = Arc::new(Shared {
+            backend,
+            state,
+            installed: Notify::new(),
+        });
         tokio::spawn(follow(shared.clone()));
         Self(shared)
     }
@@ -166,7 +180,7 @@ impl HelperApi for HelperService {
             let installed = blocking(crate::boot::service::request_install).await?;
             let tunnel = shared.backend.tunnel().ok().cloned();
             let ready = installed && tunnel.is_some_and(|t| t.service_installed());
-            shared.refresh(None);
+            shared.after_install(ready);
             Ok(ready)
         })
         .await
@@ -208,6 +222,7 @@ async fn follow(shared: Arc<Shared>) {
             () = changed_opt(&mut snapshot) => {}
             () = changed_opt(&mut status) => {}
             () = changed_opt(&mut losses) => window = Duration::ZERO,
+            () = shared.installed.notified() => window = Duration::ZERO,
             () = tokio::time::sleep(poll.unwrap_or_default()), if poll.is_some() => {
                 window += poll.unwrap_or_default();
             }

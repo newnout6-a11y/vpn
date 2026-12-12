@@ -188,3 +188,28 @@ async fn the_view_follows_the_service() {
     until(&rx, |c| c.service == Service::Installed).await;
     backend.shutdown.cancel();
 }
+
+/// Simulate a completed install in an idle app, not the install itself. No new
+/// snapshot, status or loss follows it; the first link still has to be observed.
+#[tokio::test]
+async fn a_successful_install_restarts_the_link_watch_without_a_session_event() {
+    let dir = TempDir::new("helper-install-wake");
+    let fake = FakeTunnel::new(false);
+    let backend = backend(&dir, fake.clone());
+    let helper = HelperService::start(backend.clone());
+    let rx = helper.capability();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fake.losses.receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the idle follow task is waiting");
+    assert_eq!(rx.borrow().service, Service::Missing);
+    fake.service.store(true, Ordering::Relaxed);
+    helper.0.after_install(true);
+    assert_eq!(rx.borrow().service, Service::Installed);
+    fake.protocol.store(PROTOCOL - 1, Ordering::Relaxed);
+    until(&rx, |cap| cap.service == Service::Older).await;
+    backend.shutdown.cancel();
+}
