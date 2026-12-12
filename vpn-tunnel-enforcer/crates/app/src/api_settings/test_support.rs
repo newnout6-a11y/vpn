@@ -245,6 +245,14 @@ impl TunnelOps for FakeTunnel {
     fn snapshot(&self) -> watch::Receiver<TunnelSnapshot> {
         self.snapshot.subscribe()
     }
+    async fn repair_engines(
+        &self,
+        sweep: crate::services::SweepEngines,
+    ) -> AppResult<vpnte_winnet::process::SweepReport> {
+        // Let tests move the runtime after the initial check, before actual admission.
+        tokio::task::yield_now().await;
+        sweep()
+    }
     fn session(&self) -> watch::Receiver<Option<SessionView>> {
         self.session.subscribe()
     }

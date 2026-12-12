@@ -173,6 +173,28 @@ async fn unelevated_repair_refuses_privileged_steps_and_sweeps_engines() {
     assert_eq!(r.shared.state.borrow().repair, view);
 }
 
+/// An engine appeared after the page checked the phase but before a blocking
+/// worker was scheduled. Neither a logical session nor a runtime alone is safe.
+#[tokio::test]
+async fn queued_repair_rechecks_idle_before_sweeping() {
+    for logical in [true, false] {
+        let r = rig("repair-recheck");
+        let sweep = crate::api_maintenance::repair::engines(&r.shared);
+        tokio::pin!(sweep);
+        assert!(futures_util::poll!(&mut sweep).is_pending());
+        if logical {
+            r.tunnel.open_session(2);
+        } else {
+            r.tunnel.status.send_modify(|status| status.running = true);
+        }
+        assert_eq!(
+            sweep.await,
+            StepOutcome::blocked(Msg::new("app.maintenance.repair.disconnectFirst"))
+        );
+        assert!(r.host.sweeps.lock().is_empty());
+    }
+}
+
 /// A key health check runs probe engines from the same folder: the sweep waits for it.
 #[tokio::test]
 async fn engine_sweep_waits_for_a_server_check() {

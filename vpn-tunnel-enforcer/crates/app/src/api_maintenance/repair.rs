@@ -49,8 +49,32 @@ impl RepairHost for WindowsHost {
     }
 
     fn sweep(&self, prefixes: &[PathBuf], names: &[&str]) -> AppResult<SweepReport> {
-        Ok(vpnte_winnet::process::sweep_orphans(prefixes, names)?)
+        // The local process lease does not cover the helper. Its own engines
+        // (including channel updates) live under its separate known folder.
+        let service = vpnte_service::paths::install_dir().map_err(AppError::internal)?;
+        if prefixes.iter().any(|dir| overlaps_service(dir, &service)) {
+            return Err(AppError::msg(
+                ErrorKind::Validation,
+                Msg::new("winnet.process.unsafeDir"),
+            ));
+        }
+        let report = vpnte_engine::singbox_process::while_local_engines_idle(|| {
+            vpnte_winnet::process::sweep_orphans(prefixes, names)
+        })
+        .ok_or_else(|| refused("app.maintenance.repair.checkRunning"))?;
+        Ok(report?)
     }
+}
+
+/// Check both ancestors and descendants on component boundaries. Engine paths
+/// are canonical when present. The OS sweep separately validates every prefix.
+fn overlaps_service(dir: &Path, service: &Path) -> bool {
+    let (Some(dir), Some(service)) = (dir.to_str(), service.to_str()) else {
+        return true;
+    };
+    let dir = PathBuf::from(dir.to_lowercase());
+    let service = PathBuf::from(service.to_lowercase());
+    dir.starts_with(&service) || service.starts_with(&dir)
 }
 
 /// Runs the repair in its own task and returns the view published last. Refused unless the
@@ -238,17 +262,42 @@ fn cleanup_outcome(report: &CleanupReport) -> StepOutcome {
 /// Step 3: engines under the folders our engines run from that no session owns. Refused while
 /// a server check runs its own probe engines (they live there too); the repair already
 /// requires a tunnel without a session, so no session engine is running.
-async fn engines(shared: &Arc<Shared>) -> StepOutcome {
+pub(super) async fn engines(shared: &Arc<Shared>) -> StepOutcome {
+    let Ok(tunnel) = shared.backend.tunnel() else {
+        return StepOutcome::blocked(Msg::new("app.maintenance.tunnelBusy"));
+    };
+    let context = shared.clone();
+    let result = tunnel
+        .repair_engines(Box::new(move || sweep_idle(&context)))
+        .await;
+    match result {
+        Err(err) if err.kind == ErrorKind::Conflict => StepOutcome::blocked(err.user_msg()),
+        result => engines_outcome(result),
+    }
+}
+
+/// Re-check after admission, on the blocking thread. Keep the lane until the
+/// whole sweep has drained, not just until the caller leaves the page.
+fn sweep_idle(shared: &Shared) -> AppResult<SweepReport> {
+    idle(shared)?;
+    let tunnel = shared.backend.tunnel()?;
+    let busy = {
+        let status = tunnel.runtime_status();
+        let status = status.borrow();
+        status.running || status.pid.is_some() || status.session.is_some()
+    };
+    if busy || tunnel.kill_switch_view().borrow().pause.is_some() {
+        return Err(refused("app.maintenance.repair.disconnectFirst"));
+    }
     if probes_running(shared) {
-        return StepOutcome::blocked(Msg::new("app.maintenance.repair.checkRunning"));
+        return Err(refused("app.maintenance.repair.checkRunning"));
     }
     // The app start's folders and the live ones: after an engine update either may hold one.
     let mut dirs = engine_dirs(&shared.backend.engines);
     dirs.extend(engine_dirs(&shared.backend.live_engines()));
     dirs.sort();
     dirs.dedup();
-    let host = shared.host.clone();
-    engines_outcome(blocking(move || host.sweep(&dirs, &ENGINE_NAMES)).await)
+    shared.host.sweep(&dirs, &ENGINE_NAMES)
 }
 
 /// The folders of the bundled engines, spelled as they are launched (canonical when present):
@@ -288,5 +337,30 @@ pub(crate) fn engines_outcome(result: AppResult<SweepReport>) -> StepOutcome {
         message: Some(summary),
         warning: !report.unknown.is_empty(),
         ..StepOutcome::done(Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn application_repair_never_shares_the_service_tree() {
+        let base = Path::new("Program Files");
+        let service = base.join("VPN Tunnel Enforcer Service");
+        assert!(overlaps_service(base, &service));
+        assert!(overlaps_service(&service, &service));
+        assert!(overlaps_service(
+            &base.join("VPN TUNNEL ENFORCER SERVICE").join("engines"),
+            &service
+        ));
+        assert!(!overlaps_service(
+            &base.join("VPN Tunnel Enforcer"),
+            &service
+        ));
+        assert!(!overlaps_service(
+            &base.join("VPN Tunnel Enforcer Service2"),
+            &service
+        ));
     }
 }

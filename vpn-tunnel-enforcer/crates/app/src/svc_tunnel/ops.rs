@@ -217,6 +217,13 @@ impl TunnelOps for TunnelService {
         self.runtime.status()
     }
 
+    async fn repair_engines(
+        &self,
+        sweep: crate::services::SweepEngines,
+    ) -> AppResult<vpnte_winnet::process::SweepReport> {
+        self.lifecycle.commit_while_idle(sweep).await?
+    }
+
     async fn kill_switch(&self) -> KillSwitchStatus {
         match self.guarded(|g| Ok(g.status())).await {
             Ok(status) => status,

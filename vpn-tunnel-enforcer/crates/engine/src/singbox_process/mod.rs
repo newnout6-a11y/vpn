@@ -15,7 +15,9 @@ use tokio_util::sync::CancellationToken;
 use vpnte_base::types::{Engine, OutboundFault};
 use vpnte_base::{AppError, ErrorKind, Msg};
 
+mod activity;
 pub(crate) mod child;
+pub use activity::while_local_engines_idle;
 #[cfg(test)]
 pub(crate) mod testkit;
 #[cfg(test)]
@@ -118,6 +120,9 @@ impl From<CheckError> for AppError {
 /// Kind and message of an engine process that could not be created: an engine file that differs
 /// from its release pin (elevated only, `crate::pin`), access denied, a missing exe, a job failure.
 pub(crate) fn spawn_error(engine: &'static str, err: &io::Error) -> (ErrorKind, Msg) {
+    if activity::repair_in_progress(err) {
+        return (ErrorKind::Conflict, Msg::new("errors.conflict"));
+    }
     if let Some(refused) = err.get_ref().and_then(|e| e.downcast_ref::<NotPinned>()) {
         let key = if refused.missing {
             "engine.process.fileMissing"

@@ -135,6 +135,9 @@ pub struct KillSwitchStatus {
 /// once under the lifecycle lane and only with the policy the user approved.
 pub type PublishConfig = Box<dyn Fn(&ProtectionSettings) -> AppResult<()> + Send + Sync>;
 
+/// Only the short local orphan sweep, never a probe or an interactive operation.
+pub type SweepEngines = Box<dyn FnOnce() -> AppResult<vpnte_winnet::process::SweepReport> + Send>;
+
 /// The tunnel as the application uses it. Lane operations (connect, disconnect, switch, settings
 /// restart) go through the lifecycle actor, so admission, history and notices stay in one place.
 /// Every method may be called from any task; futures are `Send`.
@@ -169,6 +172,13 @@ pub trait TunnelOps: Send + Sync + 'static {
     /// Runtime details: restart attempt, warning, proxy reachability, profile, start time. Its
     /// `session` field holds the Clash secret and proxy passwords: never log or display it.
     fn runtime_status(&self) -> watch::Receiver<TunStatus>;
+    /// Admit the blocking sweep under the idle lifecycle lane; without a lane do not run it.
+    async fn repair_engines(
+        &self,
+        _sweep: SweepEngines,
+    ) -> AppResult<vpnte_winnet::process::SweepReport> {
+        Err(crate::support::unavailable("app.maintenance.tunnelBusy"))
+    }
     /// The kill switch now: saved settings plus, when this process hosts WFP, a fresh read-back.
     async fn kill_switch(&self) -> KillSwitchStatus;
     /// Network-affecting changes are admitted only while idle. Implementations

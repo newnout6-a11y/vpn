@@ -446,6 +446,7 @@ impl EngineChild {
 
     /// [`Self::spawn`] without the pin check (tests start stand-in programs with it).
     pub(crate) fn launch(spec: Spec<'_>) -> io::Result<Self> {
+        let lease = super::activity::starting()?;
         let job = Job::kill_on_close()?;
         let mut cmd = Command::new(spec.exe);
         cmd.args(spec.args);
@@ -489,6 +490,7 @@ impl EngineChild {
         let kill = Arc::new(Notify::new());
         tokio::spawn(wait_exit(
             child,
+            lease,
             pumps,
             out.clone(),
             state.clone(),
@@ -648,6 +650,7 @@ impl Drop for EngineChild {
 /// never reach someone else's process.
 async fn wait_exit(
     mut child: Child,
+    lease: super::activity::Lease,
     pumps: Vec<JoinHandle<()>>,
     out: Arc<Output>,
     state: Arc<AtomicU8>,
@@ -676,6 +679,9 @@ async fn wait_exit(
     };
     // Read at the exit, not after the drain: a stop requested while a crash drains stays a crash.
     let (at, stop) = (SystemTime::now(), state.load(Ordering::SeqCst));
+    // An owner may drop its Job before the OS reports exit. The waiter, not
+    // that owner or a retained log receiver, owns the lease until the reap.
+    drop(lease);
     // Dropping a Tokio JoinHandle detaches the task. Do not leave a reader behind
     // forever if another process inherited the write end of an engine pipe.
     let mut pumps = pumps;
@@ -702,6 +708,7 @@ pub(crate) async fn run_once<S: AsRef<OsStr>>(
     within: Duration,
 ) -> io::Result<std::process::Output> {
     pin::check(engine, exe)?;
+    let _lease = super::activity::starting()?;
     let mut cmd = Command::new(exe);
     cmd.args(args);
     if let Some(dir) = exe.parent().filter(|d| !d.as_os_str().is_empty()) {
