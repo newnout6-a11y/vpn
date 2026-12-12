@@ -543,6 +543,78 @@ async fn asks_share_one_check_and_an_older_feed_is_not_taken() {
     assert_eq!(s.exe(), b"running exe");
 }
 
+/// A damaged update receipt cannot be a fresh installation. Recover immediately
+/// on the next explicit ask, without changing the running tunnel or rebooting.
+#[tokio::test]
+async fn a_damaged_feed_receipt_is_retried_only_after_storage_recovers() {
+    let s = setup(true);
+    let record = &s.updates.deps.record;
+    s.tunnel(true);
+    s.publish_next(12, b"next exe");
+    std::fs::write(record, b"{").unwrap();
+    s.ask(take(NEXT), false).await;
+    assert_eq!(s.settled().await.phase, UpdatePhase::Failed);
+    assert_eq!(s.memory.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read(record).unwrap(), b"{");
+    assert!(s.updates.deps.status.borrow().running);
+    std::fs::write(record, br#"{"maxSeq":11}"#).unwrap();
+    s.ask(take(NEXT), false).await;
+    assert_eq!(s.settled().await.phase, UpdatePhase::Waiting);
+    assert_eq!(s.memory.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(crate::update::accepted_seq(record).unwrap(), 12);
+    assert_eq!(s.exe(), b"running exe");
+    assert!(!s.restarted());
+}
+
+#[tokio::test]
+async fn a_failed_feed_receipt_commit_neither_downloads_nor_latches_the_failure() {
+    let s = setup(true);
+    let record = &s.updates.deps.record;
+    let blocker = record.with_extension("json.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    std::fs::write(record, br#"{"maxSeq":7}"#).unwrap();
+    s.tunnel(true);
+    s.publish_next(10, b"next exe");
+    s.ask(take(NEXT), false).await;
+    let failed = s.settled().await;
+    assert_eq!(failed.phase, UpdatePhase::Failed);
+    assert_eq!(failed.checked_at, None);
+    assert_eq!(s.memory.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(s.memory.downloads.load(Ordering::SeqCst), 0);
+    assert_eq!(crate::update::accepted_seq(record).unwrap(), 7);
+    assert!(!s.files.staged(NEXT).exists());
+    std::fs::remove_dir(&blocker).unwrap();
+    s.ask(take(NEXT), false).await;
+    assert_eq!(s.settled().await.phase, UpdatePhase::Waiting);
+    assert_eq!(s.memory.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(crate::update::accepted_seq(record).unwrap(), 10);
+    assert_eq!(s.exe(), b"running exe");
+}
+
+#[tokio::test]
+async fn a_staged_upgrade_needs_the_receipt_at_swap_time() {
+    let s = setup(true);
+    let record = &s.updates.deps.record;
+    s.tunnel(true);
+    s.publish_next(16, b"next exe");
+    s.ask(take(NEXT), false).await;
+    assert_eq!(s.settled().await.phase, UpdatePhase::Waiting);
+    assert!(s.updates.ready().unwrap().is_some());
+    let receipt = std::fs::read(record).unwrap();
+    for invalid in [b"{}".as_slice(), br#"{"maxSeq":15}"#, br#"{"maxSeq":17}"#] {
+        std::fs::write(record, invalid).unwrap();
+        assert!(s.updates.ready().is_err());
+        assert!(!s.updates.swap_now(None));
+        assert_eq!(s.updates.phase(), UpdatePhase::Failed);
+        assert_eq!(std::fs::read(record).unwrap(), invalid);
+        assert!(s.files.staged(NEXT).exists(), "no premature cleanup");
+        assert_eq!(s.exe(), b"running exe");
+    }
+    std::fs::write(record, receipt).unwrap();
+    assert!(s.updates.ready().unwrap().is_some());
+    assert!(!s.restarted());
+}
+
 /// svcupd-a3: a release staged from a feed the owner has since replaced by one that no longer
 /// offers it is dropped, and never goes in.
 #[tokio::test]

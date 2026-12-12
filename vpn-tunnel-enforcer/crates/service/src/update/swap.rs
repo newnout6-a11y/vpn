@@ -113,9 +113,9 @@ impl Marker {
 // after open. Never accept a clipped prefix as a complete trial record.
 const RECEIPT_LIMIT: usize = 64 * 1024;
 
-fn read_record<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
+pub(super) fn read_record<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
+    vpnte_core::paths::open_plain_input(path)?
         .take(RECEIPT_LIMIT as u64 + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() > RECEIPT_LIMIT {

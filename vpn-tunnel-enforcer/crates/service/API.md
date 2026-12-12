@@ -405,6 +405,11 @@ block after a drop): the service's own program permit would pass that block (svc
 that begins during a check ends its requests at once: they run under a token of the check,
 cancelled as soon as the status or the held filters say so ("Always" read again every second
 while a check runs), and the check reports `Failed` (svcfix-a3 / b1).
+- Only a missing private receipt means a first check. The service reads at most 64 KiB
+  plus one overflow byte from the same ordinary file handle. A malformed or temporarily
+  unreadable receipt is not reset or overwritten. Unconfirmed storage prevents an automatic
+  service replacement, not VPN operation or the standalone installer. The next explicit
+  request rechecks storage and retries a pending higher sequence before using the feed.
 - Engines for Tunnel mode (`engines::ServiceEngines`): the engine store over `<install>\engines`
   with the install folder as the bundled set and `EngineStore::not_below_bundled` (after an exe
   swap the folder holds the previous release's engine files, which the new exe's pins refuse: the

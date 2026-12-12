@@ -429,7 +429,13 @@ fn update_at_start(
     if !matches!(found, Some(Ok(_))) || !policy::keys_ready() {
         return false;
     }
-    let max_seq = update::accepted_seq(record);
+    let max_seq = match update::accepted_seq(record) {
+        Ok(value) => value,
+        Err(e) => {
+            tracing::warn!(kind = ?e.kind(), "update receipt unavailable; keeping the installed service");
+            return false;
+        }
+    };
     let keys = policy::trusted_keys();
     let Some(staged) = update::staged_release(files, keys, own, max_seq, engines) else {
         return false;

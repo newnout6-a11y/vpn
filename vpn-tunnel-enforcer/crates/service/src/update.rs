@@ -23,11 +23,13 @@ pub mod checks;
 mod desk;
 pub mod engines;
 pub mod in_flight;
+mod sequence;
 pub mod source;
 pub mod swap;
 pub mod trial;
 
-pub use desk::{Updates, UpdatesDeps, accepted_seq, staged_release};
+pub use desk::{Updates, UpdatesDeps, staged_release};
+pub use sequence::accepted_seq;
 
 #[cfg(test)]
 mod testkit;

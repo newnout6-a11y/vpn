@@ -10,11 +10,9 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
-use vpnte_base::types::{UnixMs, now_ms};
 use vpnte_tunnel::api::{CaptureKind, TunStatus, TunnelEvent};
 use vpnte_update::download::Wanted;
 use vpnte_update::feed::{FEED_FILE, PublicKey, SIG_FILE, ServiceEntry};
@@ -23,6 +21,7 @@ use vpnte_update::version::Version;
 
 use super::engines::{self, ServiceEngines};
 use super::in_flight::{InFlight, Quiet};
+use super::sequence::Sequence;
 use super::source::Source;
 use super::swap::{self, Staged, SwapFiles};
 use super::{OwnSession, UpdateDesk};
@@ -94,30 +93,6 @@ struct Queue {
     trial: bool,
 }
 
-/// What the updater keeps across restarts (`service\update.json`, private): the newest feed it
-/// accepted (an older one is never taken again) and when.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-struct Record {
-    max_seq: u64,
-    checked_at: Option<UnixMs>,
-}
-
-impl Record {
-    fn read(path: &Path) -> Self {
-        std::fs::read(path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
-    }
-}
-
-/// The `seq` of the newest feed the updater accepted (`record`: `service\update.json`): a staged
-/// release from an older feed is not taken (svcupd-a3).
-pub fn accepted_seq(record: &Path) -> u64 {
-    Record::read(record).max_seq
-}
-
 /// Everything the updater uses.
 pub struct UpdatesDeps {
     /// The running service.
@@ -150,7 +125,7 @@ pub struct UpdatesDeps {
 pub struct Updates {
     deps: UpdatesDeps,
     state: Mutex<(UpdatePhase, Option<Version>)>,
-    record: Mutex<Record>,
+    record: Mutex<Sequence>,
     /// One check at a time (asks share it).
     job: tokio::sync::Mutex<()>,
     checked: Mutex<Option<Checked>>,
@@ -167,7 +142,10 @@ pub struct Updates {
 
 impl Updates {
     pub fn new(deps: UpdatesDeps) -> Arc<Self> {
-        let record = Record::read(&deps.record);
+        let mut record = Sequence::default();
+        if let Err(e) = record.refresh(&deps.record) {
+            tracing::warn!(kind = ?e.kind(), "update receipt temporarily unavailable");
+        }
         let phase = if deps.keys.is_empty() {
             UpdatePhase::Off
         } else {
@@ -269,22 +247,22 @@ impl Updates {
     }
 
     /// The staged release that may go in now ([`staged_release`]).
-    fn ready(&self) -> Option<Staged> {
-        let max_seq = self.record.lock().max_seq;
+    fn ready(&self) -> std::io::Result<Option<Staged>> {
         let d = &self.deps;
-        staged_release(&d.files, d.keys, d.own, max_seq, &d.engines)
+        let max_seq = self.record.lock().for_install(&d.record)?;
+        Ok(staged_release(&d.files, d.keys, d.own, max_seq, &d.engines))
     }
 
     /// Waiting when a verified release is staged (the idle watch looks), else Idle after a
     /// check that went through and Failed after one that did not.
     fn settle(&self, ok: bool) {
         match self.ready() {
-            Some(staged) => {
+            Ok(Some(staged)) => {
                 self.set(UpdatePhase::Waiting, Some(staged.version));
                 self.staged.notify_one();
             }
-            None if ok => self.set(UpdatePhase::Idle, None),
-            None => self.set(UpdatePhase::Failed, None),
+            Ok(None) if ok => self.set(UpdatePhase::Idle, None),
+            Ok(None) | Err(_) => self.set(UpdatePhase::Failed, None),
         }
     }
 }
@@ -382,6 +360,17 @@ impl Updates {
             return true;
         }
         let backs = self.backs.load(Ordering::SeqCst);
+        let refreshed = self.record.lock().refresh(&self.deps.record);
+        match refreshed {
+            Ok(false) => {}
+            Ok(true) => *self.checked.lock() = None,
+            Err(e) => {
+                tracing::warn!(kind = ?e.kind(), "update receipt not read; retry on the next request");
+                *self.checked.lock() = None;
+                self.set(UpdatePhase::Failed, None);
+                return false;
+            }
+        }
         let last = self.checked.lock().clone();
         let last = last.filter(|c| c.at.elapsed() < RECENT);
         let ok = match last.as_ref().and_then(|c| c.stands_in(version)) {
@@ -466,14 +455,21 @@ impl Updates {
         if cached.is_some() {
             return cached;
         }
-        let max_seq = self.record.lock().max_seq;
+        let max_seq = self.record.lock().floor()?;
         let read = tokio::select! {
             () = cut.cancelled() => return None,
             read = self.deps.source.feed(self.deps.keys, max_seq) => read,
         };
         match read {
             Ok(fetched) if !fetched.stale => {
-                self.accepted(&fetched);
+                if let Err(e) = self
+                    .record
+                    .lock()
+                    .accept(&self.deps.record, fetched.feed.seq)
+                {
+                    tracing::warn!(kind = ?e.kind(), "update receipt not saved; release not applied");
+                    return None;
+                }
                 Some(Arc::new(fetched))
             }
             // Never "up to date" from a feed that could not be confirmed (svcupd-a10).
@@ -513,18 +509,6 @@ impl Updates {
             return true;
         };
         self.stage(fetched, entry, judged, cut).await
-    }
-
-    fn accepted(&self, fetched: &Fetched) {
-        let mut record = self.record.lock();
-        record.max_seq = record.max_seq.max(fetched.feed.seq);
-        record.checked_at = Some(now_ms());
-        let saved = serde_json::to_vec(&*record)
-            .map_err(std::io::Error::other)
-            .and_then(|bytes| crate::paths::write_synced(&self.deps.record, &bytes));
-        if let Err(err) = saved {
-            tracing::warn!(%err, "update record not saved");
-        }
     }
 
     /// The feed's service entry when it is release `version` itself (the installer of that
@@ -592,7 +576,10 @@ impl Updates {
         cut: &CancellationToken,
     ) -> bool {
         let files = &self.deps.files;
-        let (keys, own, max_seq) = (self.deps.keys, self.deps.own, self.record.lock().max_seq);
+        let (keys, own) = (self.deps.keys, self.deps.own);
+        let Ok(max_seq) = self.record.lock().for_install(&self.deps.record) else {
+            return false;
+        };
         if swap::ready(files, keys, own, max_seq).is_some_and(|s| s.version == entry.version) {
             return self.passed(entry, judged);
         }
@@ -661,19 +648,23 @@ impl Updates {
     /// (`own`: the asker's, judged again then). `false` when nothing verified is staged or the
     /// swap failed.
     fn swap_now(self: &Arc<Self>, own: Option<OwnSession>) -> bool {
-        let Some(Staged {
-            exe: staged,
-            version,
-            ..
-        }) = self.ready()
-        else {
-            // Nothing verified is staged, or its engines went back meanwhile (svcfix-a1).
-            if self.phase() == UpdatePhase::Waiting {
-                self.set(UpdatePhase::Idle, None);
+        let staged = match self.ready() {
+            Ok(Some(staged)) => staged,
+            Ok(None) => {
+                // Nothing staged or its engines went back meanwhile (svcfix-a1).
+                if self.phase() == UpdatePhase::Waiting {
+                    self.set(UpdatePhase::Idle, None);
+                }
+                return false;
             }
-            return false;
+            Err(e) => {
+                tracing::warn!(kind = ?e.kind(), "service update receipt no longer confirmed");
+                self.set(UpdatePhase::Failed, None);
+                return false;
+            }
         };
-        if let Err(err) = swap::swap_in(&self.deps.files, &staged, self.deps.own, version) {
+        let version = staged.version;
+        if let Err(err) = swap::swap_in(&self.deps.files, &staged.exe, self.deps.own, version) {
             tracing::error!(%version, %err, "service update not swapped in");
             self.set(UpdatePhase::Failed, None);
             return false;
@@ -835,7 +826,7 @@ impl Updates {
         let Some(asked) = asked.filter(|a| Instant::now() < a.until) else {
             return false;
         };
-        let staged = self.ready().is_some_and(|s| s.version == asked.version);
+        let staged = matches!(self.ready(), Ok(Some(s)) if s.version == asked.version);
         let restarting = self.phase() == UpdatePhase::Restarting;
         staged && !restarting && self.free(Some(&asked.own)) && self.swap_now(Some(asked.own))
     }
@@ -847,7 +838,7 @@ impl Updates {
             version: self.deps.own.to_string(),
             phase,
             target: target.map(|v| v.to_string()),
-            checked_at: self.record.lock().checked_at,
+            checked_at: self.record.lock().checked_at(),
         }
     }
 }
