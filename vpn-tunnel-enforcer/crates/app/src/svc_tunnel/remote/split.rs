@@ -19,14 +19,22 @@ use vpnte_tunnel::api::{
 };
 use vpnte_tunnel::runtime::Failover;
 
-use super::Remote;
-use super::failover::ServiceFailover;
+use super::failover::{Attempt, Confirmed, Control, ServiceFailover};
 use super::gens::Gens;
+use super::{Link, Remote};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Host {
     Local,
     Service,
+}
+
+/// How a foreground command that still owns its turn affects recovery.
+enum Update<'a> {
+    Started(&'a StartRequest),
+    Restarted,
+    Stopped { forget: bool },
+    Unchanged,
 }
 
 /// The lifecycle's runtime.
@@ -93,16 +101,31 @@ impl Split {
         let _ = self.0.failover.set(policy);
     }
 
-    /// The service runs `req` now (or no longer anything of ours when `None`).
-    fn service_runs(&self, host: Host, req: Option<StartRequest>) {
-        if host == Host::Service {
-            *self.0.last.lock() = req;
+    /// Called before the first await, even for preserved stops and host changes.
+    fn intervene(&self) -> Control {
+        self.0.service_failover.lock().intervene()
+    }
+
+    fn finish(&self, host: Host, control: Control, update: Update<'_>) {
+        if host != Host::Service {
+            return;
+        }
+        let mut recovery = self.0.service_failover.lock();
+        let started = matches!(update, Update::Started(_) | Update::Restarted);
+        let stopping = matches!(update, Update::Stopped { .. });
+        if recovery.finish(control, started, stopping) {
+            match update {
+                Update::Started(req) => *self.0.last.lock() = Some(req.clone()),
+                Update::Stopped { forget: true } => *self.0.last.lock() = None,
+                _ => {}
+            }
         }
     }
 
     /// The lifecycle drives the helper service from now on: its stop of a session the service
     /// kept must reach the service, also when the connect that failed never got there.
     pub(in crate::svc_tunnel) fn drive_service(&self) {
+        self.intervene();
         self.activate(Host::Service);
         // At once, not through the forwarder: the lifecycle's next stop reads it.
         let now = self.0.remote.status().borrow().clone();
@@ -174,8 +197,8 @@ async fn forward(
         tokio::select! {
             biased;
             // A host whose stream closed is gone (its actor ended): nothing more to mirror.
-            e = local.recv() => if !inner.pass(Host::Local, e, local_status) { return },
-            e = remote.recv() => if !inner.pass(Host::Service, e, remote_status) { return },
+            e = local.recv() => if !inner.pass(Host::Local, e, local_status).await { return },
+            e = remote.recv() => if !inner.pass(Host::Service, e, remote_status).await { return },
             Ok(()) = local_status.changed() => inner.mirror(Host::Local, local_status),
             Ok(()) = remote_status.changed() => inner.mirror(Host::Service, remote_status),
             Some(ack) = flushes.recv() => {
@@ -187,7 +210,7 @@ async fn forward(
                             Err(TryRecvError::Lagged(n)) => Err(RecvError::Lagged(n)),
                             Err(_) => break,
                         };
-                        inner.pass(*host, e, status);
+                        inner.pass(*host, e, status).await;
                     }
                 }
                 let _ = ack.send(());
@@ -198,32 +221,59 @@ async fn forward(
 
 /// Tunnel mode's failover: the next live sibling through the service; a sibling that does not
 /// start hands the outage back to the service's own schedule for the first server.
-async fn fail_over(inner: Arc<Inner>) {
+async fn fail_over(inner: Arc<Inner>, attempt: Attempt, link: Link) {
+    // A provider may ignore its cancellation argument. Drop the whole lookup,
+    // input read, start or retry independently of the provider in that case.
+    tokio::select! {
+        biased;
+        () = link.gone.cancelled() => {},
+        () = inner.remote.0.shutdown.cancelled() => {},
+        _ = attempt.run(try_sibling(&inner, &attempt, &link)) => return,
+    }
+    let mut recovery = inner.service_failover.lock();
+    if recovery.current(&attempt) {
+        recovery.interrupt();
+    }
+}
+
+async fn try_sibling(inner: &Inner, attempt: &Attempt, link: &Link) {
     let policy = inner.failover.get().cloned();
     let last = inner.last.lock().clone();
     let (Some(policy), Some(last)) = (policy, last) else {
         return;
     };
-    let cancel = CancellationToken::new();
-    let Some(sibling) = policy.next_live_sibling(&cancel).await else {
+    let cancel = attempt.cancel();
+    let Some(sibling) = policy.next_live_sibling(cancel).await else {
         tracing::info!("tunnel failover: no live sibling; the service keeps its schedule");
         return;
     };
     let (id, name) = (sibling.id.clone(), sibling.profile.name.clone());
-    inner.service_failover.lock().begin(id, name);
     let req = StartRequest {
         mode: Mode::DirectVpn { profile: sibling },
         origin: Origin::Recovery,
         ..last
     };
-    tracing::info!("tunnel failover: the server keeps quiet; a sibling starts");
-    match inner.remote.start(req.clone(), cancel).await {
-        Ok(_) => *inner.last.lock() = Some(req),
-        Err(e) => {
-            tracing::warn!(error = %e, "tunnel failover: the sibling did not start");
-            inner.service_failover.lock().abandon();
-            let _ = inner.remote.retry_now().await;
+    let start = async {
+        let prepared = inner.remote.tunnel_start(&req, cancel).await?;
+        let Some(tx) = inner.service_failover.lock().begin(attempt, id, name) else {
+            return Ok::<_, TunError>(());
+        };
+        tracing::info!("tunnel failover: the server keeps quiet; a sibling starts");
+        let receipt = inner.remote.start_sibling(link, prepared, cancel).await?;
+        let mut active = inner.active.lock();
+        let recovery = inner.service_failover.lock();
+        if active.0 == Host::Service && link.live() && recovery.current(attempt) {
+            *inner.last.lock() = Some(req);
+            let _ = tx.send(active.1.native(receipt.generation));
         }
+        Ok(())
+    };
+    if let Err(e) = start.await {
+        if !inner.service_failover.lock().abandon(attempt) {
+            return;
+        }
+        tracing::warn!(error = %e, "tunnel failover: the sibling did not start");
+        inner.remote.retry_sibling(link, cancel).await;
     }
 }
 
@@ -240,7 +290,7 @@ impl Inner {
     }
 
     /// Passes one event of `host` on when it is the active one; `false` when its stream closed.
-    fn pass(
+    async fn pass(
         self: &Arc<Self>,
         host: Host,
         event: Result<TunnelEvent, RecvError>,
@@ -258,35 +308,76 @@ impl Inner {
         }
         match event {
             Ok(e) => {
-                let e = self.active.lock().1.event(e);
-                let _ = self.events.send(e.clone());
+                let e = {
+                    let mut active = self.active.lock();
+                    if active.0 != host {
+                        return true;
+                    }
+                    active.1.event(e)
+                };
                 if host == Host::Service {
-                    self.follow_service(&e);
+                    // Only a matched successful finish needs a receipt. The
+                    // independent reader answers; neither it nor Stop waits
+                    // on this forwarder's flush to deliver the answer.
+                    let proof = self.service_failover.lock().proof(&e);
+                    let confirmed = match proof {
+                        Some(proof) => proof.confirmed().await,
+                        None => None,
+                    };
+                    if self.is_active(host) {
+                        self.follow_service(e, confirmed);
+                    }
+                } else {
+                    let _ = self.events.send(e);
                 }
             }
-            // The lifecycle resyncs from the status, sent again.
-            Err(_) => self.mirror(host, status),
+            // Lost events mean no generation proof. Keep normal resync.
+            Err(_) => {
+                if host == Host::Service {
+                    self.service_failover.lock().interrupt();
+                }
+                self.mirror(host, status);
+            }
         }
         true
     }
 
-    /// The service's failover step after its `event` ([`ServiceFailover`]).
-    fn follow_service(self: &Arc<Self>, event: &TunnelEvent) {
-        let direct = (self.last.lock().as_ref())
-            .is_some_and(|last| matches!(last.mode, Mode::DirectVpn { .. }));
-        let available = self.failover.get().is_some();
-        let step = self
-            .service_failover
-            .lock()
-            .on_event(event, direct && available);
+    /// Emit failover evidence immediately before the matching finish, as
+    /// required by the lifecycle. The normal event is always delivered.
+    fn follow_service(self: &Arc<Self>, event: TunnelEvent, confirmed: Option<Confirmed>) {
+        let mut recovery = self.service_failover.lock();
+        let link = if matches!(event, TunnelEvent::RestartScheduled { .. }) {
+            self.remote
+                .0
+                .link
+                .try_lock()
+                .ok()
+                .and_then(|slot| slot.as_ref().filter(|l| l.live()).cloned())
+        } else {
+            None
+        };
+        let direct = link.is_some()
+            && self.failover.get().is_some()
+            && self
+                .last
+                .lock()
+                .as_ref()
+                .is_some_and(|last| matches!(last.mode, Mode::DirectVpn { .. }));
+        let step = recovery.on_event(&event, direct, confirmed);
+        if let Some(before) = step.before {
+            let _ = self.events.send(before);
+        }
+        let _ = self.events.send(event);
         for then in step.then {
             let _ = self.events.send(then);
         }
         if let (Some(id), Some(policy)) = (step.commit, self.failover.get()) {
             policy.commit(&id);
         }
-        if step.start {
-            tokio::spawn(fail_over(self.clone()));
+        if step.start
+            && let (Some(attempt), Some(link)) = (recovery.attempt(), link)
+        {
+            tokio::spawn(fail_over(self.clone(), attempt, link));
         }
     }
 }
@@ -298,22 +389,34 @@ impl Runtime for Split {
         req: StartRequest,
         cancel: CancellationToken,
     ) -> Result<StartReceipt, TunError> {
+        let control = self.intervene();
         let host = self.host_for(req.capture);
         let started = self.activate(host).start(req.clone(), cancel).await;
         self.flush().await;
-        if started.is_ok() {
-            self.service_runs(host, Some(req));
-        }
+        self.finish(
+            host,
+            control,
+            if started.is_ok() {
+                Update::Started(&req)
+            } else {
+                Update::Unchanged
+            },
+        );
         started.map(|r| self.receipt(r))
     }
 
     async fn stop(&self, opts: StopOptions) -> StopReceipt {
+        let control = self.intervene();
         let (host, keep) = (self.0.active.lock().0, opts.preserve_last);
-        let receipt = self.active().stop(opts).await;
+        let receipt = self.runtime(host).stop(opts).await;
         self.flush().await;
-        if receipt.runtime_stopped && !keep {
-            self.service_runs(host, None);
-        }
+        self.finish(
+            host,
+            control,
+            Update::Stopped {
+                forget: receipt.runtime_stopped && !keep,
+            },
+        );
         receipt
     }
 
@@ -323,21 +426,39 @@ impl Runtime for Split {
         next: StartRequest,
         opts: RestartOptions,
     ) -> Result<StartReceipt, TunError> {
+        let control = self.intervene();
         let host = self.host_for(next.capture);
         let started = self
             .activate(host)
             .restart_protected(reason, next.clone(), opts)
             .await;
         self.flush().await;
-        if started.is_ok() {
-            self.service_runs(host, Some(next));
-        }
+        self.finish(
+            host,
+            control,
+            if started.is_ok() {
+                Update::Started(&next)
+            } else {
+                Update::Unchanged
+            },
+        );
         started.map(|r| self.receipt(r))
     }
 
     async fn restart_with_last(&self, reason: String) -> Result<Option<StartReceipt>, TunError> {
-        let started = self.active().restart_with_last(reason).await;
+        let control = self.intervene();
+        let host = self.0.active.lock().0;
+        let started = self.runtime(host).restart_with_last(reason).await;
         self.flush().await;
+        self.finish(
+            host,
+            control,
+            if matches!(&started, Ok(Some(_))) {
+                Update::Restarted
+            } else {
+                Update::Unchanged
+            },
+        );
         started.map(|r| r.map(|r| self.receipt(r)))
     }
 
@@ -347,8 +468,22 @@ impl Runtime for Split {
         reason: String,
         profile: Option<VpnProfile>,
     ) -> Result<StartReceipt, TunError> {
-        let started = self.active().restart_adaptive(mode, reason, profile).await;
+        let control = self.intervene();
+        let host = self.0.active.lock().0;
+        let started = self
+            .runtime(host)
+            .restart_adaptive(mode, reason, profile)
+            .await;
         self.flush().await;
+        self.finish(
+            host,
+            control,
+            if started.is_ok() {
+                Update::Restarted
+            } else {
+                Update::Unchanged
+            },
+        );
         started.map(|r| self.receipt(r))
     }
 
@@ -358,23 +493,42 @@ impl Runtime for Split {
         cancel: CancellationToken,
         is_owner: OwnerCheck,
     ) -> Option<SwitchReceipt> {
+        let control = self.intervene();
         let host = self.0.active.lock().0;
-        let switched = (self.active())
+        let switched = self
+            .runtime(host)
             .switch_upstream(next.clone(), cancel, is_owner)
             .await;
         self.flush().await;
-        if switched
-            .as_ref()
-            .is_some_and(|r| r.committed && r.outcome == SwitchOutcome::Success)
-        {
-            self.service_runs(host, Some(next));
-        }
+        let committed = switched.as_ref().is_some_and(|r| {
+            r.committed && !r.ownership_lost && r.outcome == SwitchOutcome::Success
+        });
+        self.finish(
+            host,
+            control,
+            if committed {
+                Update::Started(&next)
+            } else {
+                Update::Unchanged
+            },
+        );
         switched
     }
 
     async fn retry_now(&self) -> bool {
-        let retried = self.active().retry_now().await;
+        let control = self.intervene();
+        let host = self.0.active.lock().0;
+        let retried = self.runtime(host).retry_now().await;
         self.flush().await;
+        self.finish(
+            host,
+            control,
+            if retried {
+                Update::Restarted
+            } else {
+                Update::Unchanged
+            },
+        );
         retried
     }
 

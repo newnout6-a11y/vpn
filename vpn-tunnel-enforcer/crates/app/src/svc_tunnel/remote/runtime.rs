@@ -15,7 +15,7 @@ use vpnte_tunnel::api::{
     StopReceipt, SwitchReceipt, TunError, TunStatus, TunStatusKind, TunnelEvent, VpnProfile,
 };
 
-use super::{Remote, start, tun_error, unexpected};
+use super::{Link, Remote, start, tun_error, unexpected};
 
 /// The names `start` carries hints for.
 fn hinted(start: &TunnelStart) -> Vec<String> {
@@ -36,7 +36,7 @@ fn same_upstream(kept: &KeptSession, upstream: &Upstream) -> bool {
 impl Remote {
     /// The service's start from `req`, with the warnings only the app can give (`cancel`: the
     /// request is called off; it goes without waiting for a hint).
-    async fn tunnel_start(
+    pub(super) async fn tunnel_start(
         &self,
         req: &StartRequest,
         cancel: &CancellationToken,
@@ -116,6 +116,14 @@ impl Remote {
             () = cancel.cancelled() => return Err(AppError::cancelled().into()),
             reply = self.call_unless_cancelled(request, cancel) => reply.map_err(tun_error)?,
         };
+        self.start_receipt(reply, notes)
+    }
+
+    fn start_receipt(
+        &self,
+        reply: Reply,
+        notes: Vec<Msg>,
+    ) -> Result<Option<StartReceipt>, TunError> {
         match reply {
             Reply::Started(receipt) => Ok(receipt.map(|wire| {
                 let mut receipt = StartReceipt::from(wire);
@@ -125,6 +133,55 @@ impl Remote {
             })),
             other => Err(tun_error(unexpected(&other))),
         }
+    }
+
+    /// Automatic recovery belongs to the link that scheduled it. Never open
+    /// another link, adopt a parked session or unpark one on its behalf.
+    pub(super) async fn start_sibling(
+        &self,
+        link: &Link,
+        (start, notes): (TunnelStart, Vec<Msg>),
+        cancel: &CancellationToken,
+    ) -> Result<StartReceipt, TunError> {
+        let names = hinted(&start);
+        let request = Request::Start(Box::new(start));
+        let reply = self
+            .send_unless_cancelled(link, request, Some(cancel))
+            .await;
+        let receipt = reply
+            .map_err(tun_error)
+            .and_then(|r| self.start_receipt(r, notes));
+        if let Err(e) = &receipt
+            && e.error.kind != vpnte_base::ErrorKind::Cancelled
+        {
+            self.failed_with(&names);
+        }
+        receipt?.ok_or_else(|| AppError::internal(std::io::Error::other("no receipt")).into())
+    }
+
+    /// Like retry_now, but the original link and ownership cover *both*
+    /// frames. A Stop while reading the inputs cannot be followed by a retry.
+    pub(super) async fn retry_sibling(&self, link: &Link, cancel: &CancellationToken) {
+        if cancel.is_cancelled() || !link.live() || self.0.status.borrow().capture.is_none() {
+            return;
+        }
+        let Ok(inputs) = self.0.inputs.snapshot().await else {
+            return;
+        };
+        let routing = Request::Inputs(Box::new(start::routing(&inputs)));
+        if self
+            .send_unless_cancelled(link, routing, Some(cancel))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let request = Request::RestartWithLast {
+            reason: "retry now".into(),
+        };
+        let _ = self
+            .send_unless_cancelled(link, request, Some(cancel))
+            .await;
     }
 
     /// Takes the kept session over: fresh numbers (it may have restarted since the connect),
