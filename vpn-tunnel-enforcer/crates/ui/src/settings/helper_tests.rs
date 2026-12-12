@@ -485,4 +485,79 @@ mod overlapping_edits {
             "only the fresh file succeeded"
         );
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_export_cannot_use_up_the_import_preview_on_a_queued_apply() {
+        let (mut dom, demo, mount) = start();
+        let pick = button(&dom, &mount, "settings.importSettings");
+        let opened = pick_file(&mut dom, pick).await;
+        let apply = button(&dom, &opened, "settings.applyImport");
+        let export = button(&dom, &mount, "settings.exportSettings");
+        click(&dom, export);
+        // Both events arrived before the disabled state reached the renderer.
+        click(&dom, apply);
+        settle(&mut dom, 3, 10).await;
+        assert!(demo.has_config_preview(), "export owns the transfer lane");
+        finish(&mut dom).await;
+        click(&dom, apply);
+        let shown = watch_transfer(&mut dom).await;
+        assert!(shown.shows(&text(&dom, "settings.importSuccess")));
+        assert!(!demo.has_config_preview());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_export_retires_the_first_success_and_gets_its_own_deadline() {
+        async fn after(dom: &mut VirtualDom, ms: u64) -> Mutations {
+            tokio::time::advance(Duration::from_millis(ms)).await;
+            let mut edits = Mutations::default();
+            for _ in 0..4 {
+                tokio::select! {
+                    () = dom.wait_for_work() => {}
+                    () = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+                dom.render_immediate(&mut edits);
+            }
+            edits
+        }
+
+        fn status(edits: &Mutations, expected: &str) -> ElementId {
+            let mut parent = None;
+            for edit in &edits.edits {
+                match edit {
+                    Mutation::LoadTemplate { id, .. } => parent = Some(*id),
+                    Mutation::CreateTextNode { value, .. } if value == expected => {
+                        return parent.expect("status line");
+                    }
+                    _ => {}
+                }
+            }
+            panic!("no success line");
+        }
+
+        fn removed(edits: &Mutations, target: ElementId) -> bool {
+            edits.edits.iter().any(|e| {
+                matches!(e,
+                    Mutation::ReplaceWith { id, .. } | Mutation::Remove { id } if *id == target
+                )
+            })
+        }
+
+        let (mut dom, _, mount) = start();
+        let export = button(&dom, &mount, "settings.exportSettings");
+        let success = text(&dom, "settings.exportSuccess");
+        click(&dom, export);
+        settle(&mut dom, 3, 10).await;
+        let first = status(&after(&mut dom, 800).await, &success);
+        click(&dom, export);
+        assert!(
+            removed(&after(&mut dom, 0).await, first),
+            "do not imply a second export has already succeeded"
+        );
+        let second = status(&after(&mut dom, 800).await, &success);
+        assert!(
+            !removed(&after(&mut dom, 2300).await, second),
+            "the first timer dismissed the second result"
+        );
+        assert!(removed(&after(&mut dom, 900).await, second));
+    }
 }

@@ -61,7 +61,7 @@ impl ImportPanel {
 /// A flash line that disappears after 3 s (the old success flash).
 #[derive(Clone, Copy, PartialEq)]
 enum Flash {
-    Exported,
+    Exported(tokio::time::Instant),
     Imported(u64),
 }
 
@@ -91,12 +91,18 @@ pub(super) fn Transfer() -> Element {
         });
     };
     let export_api = api.clone();
-    let export = move |mode: ExportMode| {
+    let mut export = move |mode: ExportMode| {
+        // Match the backend's one transfer lane, even for clicks already
+        // queued before a button's disabled state reached the webview.
+        if export_job.running() || pick_job.running() || apply_job.running() {
+            return;
+        }
+        flash.set(None);
         let api = export_api.clone();
         export_job.start(move |_| async move {
             let result = api.export_config(mode).await;
             match &result {
-                Ok(()) => show_flash(Flash::Exported),
+                Ok(()) => show_flash(Flash::Exported(tokio::time::Instant::now())),
                 Err(err) if err.kind != vpnte_base::ErrorKind::Cancelled => {
                     modal_error.set(Some((
                         "ui.settings.transfer.exportError",
@@ -108,15 +114,13 @@ pub(super) fn Transfer() -> Element {
             result
         });
     };
-    let export_secrets = export.clone();
+    let mut export_secrets = export.clone();
     let pick_api = api.clone();
     let pick = move |_| {
-        if pick_job.running() || apply_job.running() {
+        if export_job.running() || pick_job.running() || apply_job.running() {
             return;
         }
-        if matches!(*flash.peek(), Some(Flash::Imported(_))) {
-            flash.set(None);
-        }
+        flash.set(None);
         let api = pick_api.clone();
         pick_job.start(move |_| async move {
             let result = api.pick_config_import().await;
@@ -133,28 +137,29 @@ pub(super) fn Transfer() -> Element {
         });
     };
     let exporting = export_job.running();
+    let importing = pick_job.running() || apply_job.running();
     let preview_id = panel.read().as_ref().map(|p| p.preview.id);
     rsx! {
         crate::widgets::Panel { title: t!("settings.importExport"), id: "set-transfer",
             p { class: "set-hint", {t!("settings.importExportDescription")} }
             div { class: "set-form-actions",
-                Button { kind: ButtonKind::Ghost, busy: exporting, onclick: move |_| export(ExportMode::Redacted),
+                Button { kind: ButtonKind::Ghost, busy: exporting, disabled: importing, onclick: move |_| export(ExportMode::Redacted),
                     {t!("settings.exportSettings")}
                 }
-                Button { kind: ButtonKind::Ghost, disabled: exporting, onclick: move |_| export_secrets(ExportMode::WithSecrets),
+                Button { kind: ButtonKind::Ghost, disabled: exporting || importing, onclick: move |_| export_secrets(ExportMode::WithSecrets),
                     {t!("settings.exportSettingsWithSecrets")}
                 }
-                Button { kind: ButtonKind::Ghost, busy: pick_job.running(), disabled: apply_job.running(), onclick: pick,
+                Button { kind: ButtonKind::Ghost, busy: pick_job.running(), disabled: exporting || apply_job.running(), onclick: pick,
                     {t!("settings.importSettings")}
                 }
             }
             match flash() {
-                Some(Flash::Exported) => rsx! { p { class: "set-result", role: "status", {t!("settings.exportSuccess")} } },
+                Some(Flash::Exported(_)) => rsx! { p { class: "set-result", role: "status", {t!("settings.exportSuccess")} } },
                 Some(Flash::Imported(_)) => rsx! { p { class: "set-result", role: "status", {t!("settings.importSuccess")} } },
                 None => rsx! {},
             }
             for id in preview_id.iter() {
-                ImportBox { key: "{id}", panel, pick_job, apply_job, modal_error, on_applied: move |id| show_flash(Flash::Imported(id)) }
+                ImportBox { key: "{id}", panel, pick_job, apply_job, export_job, modal_error, on_applied: move |id| show_flash(Flash::Imported(id)) }
             }
             Modal {
                 open: modal_error.read().is_some(),
@@ -180,6 +185,7 @@ fn ImportBox(
     panel: Signal<Option<ImportPanel>>,
     pick_job: crate::widgets::JobSlot<()>,
     apply_job: crate::widgets::JobSlot<()>,
+    export_job: crate::widgets::JobSlot<()>,
     modal_error: Signal<Option<(&'static str, UiError)>>,
     on_applied: EventHandler<u64>,
 ) -> Element {
@@ -204,7 +210,9 @@ fn ImportBox(
         let Some(state) = panel.peek().clone() else {
             return;
         };
-        if state.preview.id != id || !state.can_apply(apply_job.running() || pick_job.running()) {
+        if state.preview.id != id
+            || !state.can_apply(apply_job.running() || pick_job.running() || export_job.running())
+        {
             return;
         }
         if let Some(p) = panel.write().as_mut() {
@@ -294,7 +302,7 @@ fn ImportBox(
                     kind: ButtonKind::Primary,
                     small: true,
                     busy: applying,
-                    disabled: !current.can_apply(busy),
+                    disabled: !current.can_apply(busy || export_job.running()),
                     onclick: apply,
                     {t!("settings.applyImport")}
                 }
