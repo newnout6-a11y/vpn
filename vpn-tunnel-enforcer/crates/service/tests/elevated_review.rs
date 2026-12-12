@@ -93,8 +93,9 @@ async fn connect() -> Client {
 fn our_filters() -> usize {
     vpnte_winnet::wfp::Engine::open_dynamic()
         .and_then(|e| e.owned_filters())
-        .map(|f| f.len())
-        .unwrap_or(usize::MAX)
+        // A read failure is evidence of neither presence nor successful removal.
+        .expect("enumerate service-owned WFP filters")
+        .len()
 }
 
 async fn always(client: &mut Client) {
