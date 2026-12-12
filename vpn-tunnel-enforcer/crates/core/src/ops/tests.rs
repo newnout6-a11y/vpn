@@ -395,6 +395,112 @@ async fn user_wait_cancellation_is_prompt() {
     );
 }
 
+/// Admission and the supervisor's first poll are distinct even on a
+/// single-threaded runtime. An already-cancelled request must not persist.
+#[tokio::test]
+async fn cancellation_before_the_first_poll_never_enters_the_effect() {
+    let reg = OperationRegistry::new();
+    let token = CancellationToken::new();
+    let opts = RunOpts {
+        cancel: Some(token.clone()),
+        ..RunOpts::default()
+    };
+    let entered = Arc::new(AtomicUsize::new(0));
+    let starts = entered.clone();
+    let result = reg
+        .run(FeatureKind::Import, opts, move |lease| {
+            token.cancel(); // admitted, but the effect future has not been polled
+            async move {
+                starts.fetch_add(1, Ordering::SeqCst);
+                lease.commit(|| Ok(()))
+            }
+        })
+        .await;
+    assert_eq!(entered.load(Ordering::SeqCst), 0);
+    assert_eq!(kind(&result), Some(ErrorKind::Cancelled));
+    reg.close().await;
+    assert!(!reg.is_busy("import"));
+    assert_eq!(
+        statuses(&reg),
+        [(OpStatus::Cancelled, Some(ErrorKind::Cancelled))]
+    );
+}
+
+/// A callback observing an ongoing final write can hold a clone, but must
+/// not open a second write or lower the first write's cancellation fence.
+#[tokio::test]
+async fn a_final_commit_refuses_a_reentrant_commit() {
+    let reg = OperationRegistry::new();
+    let writes = Arc::new(AtomicUsize::new(0));
+    let counter = writes.clone();
+    let result = reg
+        .run(
+            FeatureKind::Export,
+            RunOpts::default(),
+            move |lease| async move {
+                let observer = lease.clone();
+                lease.commit(|| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let nested = observer.commit(|| {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    });
+                    Ok(kind(&nested))
+                })
+            },
+        )
+        .await;
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    assert_eq!(result.unwrap(), Some(ErrorKind::Conflict));
+    assert_eq!(statuses(&reg), [(OpStatus::Success, None)]);
+}
+
+/// The empty-tracker check at commit admission must work in both directions:
+/// an already committing lease cannot start physical I/O or a new user dialog.
+#[tokio::test]
+async fn committing_refuses_new_tracked_work_and_dialogs() {
+    use futures_util::FutureExt as _;
+
+    let reg = OperationRegistry::new();
+    let mut events = reg.subscribe();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let io = starts.clone();
+    let picker = starts.clone();
+    let (work, dialog) = reg
+        .run(
+            FeatureKind::Export,
+            RunOpts::default(),
+            move |lease| async move {
+                lease.commit(|| {
+                    let work = lease.wait(async move {
+                        io.fetch_add(1, Ordering::SeqCst);
+                    });
+                    let dialog = lease.wait_for_user(async move {
+                        picker.fetch_add(1, Ordering::SeqCst);
+                    });
+                    Ok((work.now_or_never(), dialog.now_or_never()))
+                })
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        kind(&work.expect("immediate refusal")),
+        Some(ErrorKind::Conflict)
+    );
+    assert_eq!(
+        kind(&dialog.expect("immediate refusal")),
+        Some(ErrorKind::Conflict)
+    );
+    assert_eq!(events.try_recv().unwrap().status, OpStatus::Running);
+    assert_eq!(events.try_recv().unwrap().status, OpStatus::Success);
+    assert!(
+        events.try_recv().is_err(),
+        "no dialogue pause during commit"
+    );
+}
+
 /// AT-00-003/007: a synchronous final commit is terminal before a late abort can relabel the
 /// persisted success.
 #[tokio::test]

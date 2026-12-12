@@ -2,6 +2,7 @@
 //! (publish, abort, settle, user-wait pause, commit fence, outcome) that keep them consistent.
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use tokio::sync::{broadcast, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+use tokio_util::task::task_tracker::TrackedFuture;
 use vpnte_base::types::{UnixMs, now_ms};
 use vpnte_base::{AppError, AppResult, ErrorKind, Msg};
 
@@ -213,6 +215,20 @@ impl Inner {
         }
     }
 
+    /// Reserve a tracked slot under the same lock as begin_commit's emptiness
+    /// check. Do not spawn until after unlocking. A cloned lease cannot sneak a
+    /// new effect into an already admitted final write.
+    pub(super) fn track_wait<F: Future>(&self, op: &Op, fut: F) -> AppResult<TrackedFuture<F>> {
+        let mut guard = self.state.lock();
+        let live = find_live(&mut guard.active, op)
+            .filter(|live| running(live))
+            .ok_or_else(|| op.abort_error())?;
+        if live.committing {
+            return Err(busy());
+        }
+        Ok(op.tracker.track_future(fut))
+    }
+
     /// First concurrent user wait stops the work clock; an exhausted budget times out instead.
     pub(super) fn pause_budget(&self, op: &Op) -> AppResult<()> {
         let mut guard = self.state.lock();
@@ -220,6 +236,9 @@ impl Inner {
             .live(op)
             .filter(|(live, _)| running(live))
             .ok_or_else(|| op.abort_error())?;
+        if live.committing {
+            return Err(busy());
+        }
         if live.user_waits == 0 {
             live.remaining = live.remaining.saturating_sub(live.clock.elapsed());
             if live.remaining.is_zero() {
@@ -257,6 +276,10 @@ impl Inner {
         let live = find_live(&mut guard.active, op)
             .filter(|live| running(live))
             .ok_or_else(|| op.abort_error())?;
+        // A user wait reserves its budget pause just before it tracks the dialog.
+        if live.committing || live.user_waits != 0 {
+            return Err(busy());
+        }
         if !op.tracker.is_empty() {
             return Err(
                 AppError::new(ErrorKind::Conflict).with_source(anyhow::anyhow!(

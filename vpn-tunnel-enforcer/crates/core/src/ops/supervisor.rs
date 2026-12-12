@@ -31,6 +31,12 @@ impl Supervisor {
         let (inner, op) = (self.settle.inner.clone(), self.settle.op.clone());
         // An operation aborted before its first poll (close or cancel racing the admission)
         // never enters its effect.
+        // The caller's token can fire after admission but before this task runs.
+        // Observe it here, before guarded() gives a ready effect first priority.
+        if self.external.is_cancelled() {
+            self.external_fired = true;
+            inner.abort(&op, ErrorKind::Cancelled);
+        }
         let result = if !inner.is_active(&op) {
             Err(op.abort_error())
         } else {

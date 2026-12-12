@@ -61,14 +61,15 @@ impl Lease {
 
     /// Spawns `fut` at once on the operation's tracker (the resource stays busy until it settles,
     /// even if the returned future is dropped) and waits for it unless the operation ends first.
-    /// Nothing is spawned when the operation is no longer active.
+    /// Nothing is spawned after the operation ends or while it commits.
     pub fn wait<T: Send + 'static>(
         &self,
         fut: impl Future<Output = T> + Send + 'static,
     ) -> impl Future<Output = AppResult<T>> + Send + 'static {
         let spawned = self
-            .assert_active()
-            .map(|()| self.op.tracker.spawn(fut.instrument(self.op.span.clone())));
+            .inner
+            .track_wait(&self.op, fut.instrument(self.op.span.clone()))
+            .map(tokio::spawn);
         let lease = self.clone();
         async move {
             let handle = spawned?;
