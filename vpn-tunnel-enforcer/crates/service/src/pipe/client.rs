@@ -75,11 +75,13 @@ fn open_failed(err: &std::io::Error) -> AppError {
 
 /// A broken connection, or a frame from the service this build cannot read (review service-b7).
 fn read_failed(err: FrameError) -> CallError {
-    let key = match err {
-        FrameError::Closed | FrameError::Io(_) => "service.pipe.lost",
-        FrameError::Length(_) | FrameError::Json(_) => "service.pipe.badReply",
-    };
-    CallError::Pipe(failure(key, err))
+    match err {
+        FrameError::Closed | FrameError::Io(_) => {
+            CallError::Pipe(failure("service.pipe.lost", err))
+        }
+        // An unknown JSON variant can put peer-supplied text directly into serde's error.
+        FrameError::Length(_) | FrameError::Json(_) => bad_reply(),
+    }
 }
 
 impl Client {
@@ -130,7 +132,7 @@ impl Client {
                 self.protocol = protocol;
                 Ok((protocol, service_version))
             }
-            other => Err(CallError::Pipe(unexpected(&other))),
+            _ => Err(bad_reply()),
         }
     }
 
@@ -150,7 +152,11 @@ impl Client {
                     return Err(CallError::Service(error));
                 }
                 ServerFrame::Event { event } => self.events.push_back(*event),
-                other => tracing::warn!(?other, "answer to another request; dropped"),
+                // The previous operation may have been cancelled. Never dump its
+                // late result (it can contain log lines or private session data).
+                ServerFrame::Reply { id: got, .. } | ServerFrame::Failed { id: got, .. } => {
+                    tracing::debug!(expected = id, received = got, "late pipe reply dropped");
+                }
             }
         }
     }
@@ -203,9 +209,12 @@ async fn read_from(
     }
 }
 
-fn unexpected(reply: &Reply) -> AppError {
-    tracing::warn!(?reply, "unexpected reply");
-    AppError::msg(ErrorKind::Internal, Msg::new("service.pipe.badRequest"))
+pub(crate) fn bad_reply() -> CallError {
+    tracing::warn!("unexpected service pipe reply");
+    CallError::Pipe(AppError::msg(
+        ErrorKind::Network,
+        Msg::new("service.pipe.badReply"),
+    ))
 }
 
 /// The server end is the installed service, or the pipe is refused before anything is sent. The
@@ -254,4 +263,45 @@ pub(super) fn accepts(
             .to_string_lossy()
             .eq_ignore_ascii_case(&expected.as_os_str().to_string_lossy())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn invalid_reply_diagnostics_never_echo_the_json_body() {
+        #[derive(Clone, Default)]
+        struct Capture(Arc<parking_lot::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let output = Capture::default();
+        let sink = output.clone();
+        let scope = tracing_subscriber::fmt()
+            .with_writer(move || sink.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .without_time()
+            .finish();
+        tracing::subscriber::with_default(scope, || {
+            let error = frame::decode::<ServerFrame>(br#"{"type":"private-fixture"}"#)
+                .expect_err("unknown reply");
+            assert!(error.to_string().contains("private-fixture"));
+            let CallError::Pipe(error) = read_failed(error) else {
+                panic!("not a pipe error")
+            };
+            assert_eq!(error.user_msg().key, "service.pipe.badReply");
+            assert!(error.source.is_none());
+        });
+        let log = String::from_utf8(output.0.lock().clone()).expect("UTF-8");
+        assert!(!log.is_empty(), "expected a diagnostic");
+        assert!(!log.contains("private-fixture"));
+    }
 }

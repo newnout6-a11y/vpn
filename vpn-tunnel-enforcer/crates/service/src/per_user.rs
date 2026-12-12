@@ -204,18 +204,40 @@ pub async fn forget_me() -> Result<Option<bool>, CallError> {
     let mut client = Client::connect(sddl::PIPE_NAME, &check, Duration::from_secs(10))
         .await
         .map_err(CallError::Pipe)?;
-    match client.call(Request::ForgetMe).await? {
+    forgotten(client.call(Request::ForgetMe).await?)
+}
+
+// A different reply is not an acknowledgement. In particular it cannot justify a
+// successful exit from the per-user uninstaller.
+fn forgotten(reply: Reply) -> Result<Option<bool>, CallError> {
+    match reply {
         Reply::Done { removing } => Ok(Some(removing)),
-        other => {
-            tracing::warn!(?other, "unexpected reply to ForgetMe");
-            Ok(Some(false))
-        }
+        _ => Err(crate::pipe::client::bad_reply()),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forget_requires_the_matching_receipt() {
+        for removing in [true, false] {
+            assert_eq!(
+                forgotten(Reply::Done { removing }).expect("ack"),
+                Some(removing)
+            );
+        }
+        let wrong = Reply::Welcome {
+            protocol: 1,
+            service_version: "private-fixture".to_owned(),
+        };
+        let Err(CallError::Pipe(err)) = forgotten(wrong) else {
+            panic!("a different reply cannot prove a successful leave");
+        };
+        assert_eq!(err.user_msg().key, "service.pipe.badReply");
+        assert!(err.source.is_none());
+    }
 
     #[test]
     fn the_resources_folder_is_quoted() {
