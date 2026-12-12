@@ -4,10 +4,13 @@
 //! On-disk form: a pretty-printed JSON object whose first key is `"schemaVersion"`. A file written by a
 //! newer version is opened read-only and never overwritten (storage B28); a corrupt file is moved aside
 //! (or, if it holds secrets, kept untouched and opened read-only) instead of stopping the app (B16).
+mod batch;
+pub use batch::{Batch, batch_pending, recover_batch};
 use std::fs::OpenOptions;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(windows)]
 use std::time::Duration;
 
@@ -83,6 +86,9 @@ pub struct Store<T: Document> {
     /// Serialises writers so two concurrent updates cannot lose each other's change.
     writer: Mutex<()>,
     changes: watch::Sender<u64>,
+    /// Touched only under the writer lock. Distinguishes an unclaimed seed
+    /// from an unexpected deletion between opening and batch import.
+    persisted: AtomicBool,
 }
 
 impl<T: Document> Store<T> {
@@ -104,11 +110,16 @@ impl<T: Document> Store<T> {
         if stale > 0 {
             tracing::info!(file = T::FILE, count = stale, "stale temp files removed");
         }
-        let (doc, mode, moved_aside) = load::<T>(&path, missing);
+        let mut seeded = false;
+        let (doc, mode, moved_aside) = load::<T>(&path, || {
+            seeded = true;
+            missing()
+        });
+        let persisted = !seeded && moved_aside.is_none();
         let notice = notice_of(T::FILE, mode, moved_aside.as_deref());
         let fresh = new_this_start(&path, notice.as_ref());
         let new_notice = notice.filter(|_| fresh);
-        Self::loaded(path, doc, mode, moved_aside, new_notice)
+        Self::loaded(path, doc, mode, moved_aside, new_notice, persisted)
     }
 
     /// Open an existing document under the caller's lock, without startup cleanup,
@@ -132,7 +143,14 @@ impl<T: Document> Store<T> {
         if !valid(bytes, &doc) {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok(Some(Self::loaded(path, doc, Mode::Writable, None, None)))
+        Ok(Some(Self::loaded(
+            path,
+            doc,
+            Mode::Writable,
+            None,
+            None,
+            true,
+        )))
     }
 
     fn loaded(
@@ -141,6 +159,7 @@ impl<T: Document> Store<T> {
         mode: Mode,
         moved_aside: Option<PathBuf>,
         new_notice: Option<Msg>,
+        persisted: bool,
     ) -> Self {
         Self {
             path,
@@ -150,6 +169,7 @@ impl<T: Document> Store<T> {
             new_notice,
             writer: Mutex::new(()),
             changes: watch::channel(0).0,
+            persisted: AtomicBool::new(persisted),
         }
     }
 
@@ -228,6 +248,7 @@ impl<T: Document> Store<T> {
             err.msg = Some(Msg::new("core.store.writeFailed").arg("file", T::FILE));
             err
         })?;
+        self.persisted.store(true, Ordering::Relaxed);
         *self.state.write() = next;
         self.changes.send_modify(|generation| *generation += 1);
         Ok(out)
@@ -297,6 +318,7 @@ impl<T: Document> Store<T> {
                 return Err(err);
             }
         };
+        self.persisted.store(false, Ordering::Relaxed);
         *self.state.write() = T::default();
         *self.mode.write() = Mode::Writable;
         *self.moved_aside.write() = moved;

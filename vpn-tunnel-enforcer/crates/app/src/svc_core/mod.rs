@@ -58,7 +58,21 @@ pub(crate) fn build_in(args: &Args, dirs: DataDirs) -> AppResult<Arc<Backend>> {
         "starting"
     );
 
-    let import = crate::import::import_if_needed(&dirs);
+    // Roll back a pre-commit interruption before opening the affected stores.
+    // Keep the app usable even if a receipt is unreadable or a document has
+    // since been manually edited. Do not layer an automatic import over it.
+    let import = match vpnte_core::store::recover_batch(&dirs.root) {
+        Ok(recovered) => {
+            if recovered {
+                tracing::info!("recovered an interrupted settings transfer");
+            }
+            crate::import::import_if_needed(&dirs)
+        }
+        Err(_) => {
+            tracing::warn!("settings transfer needs review; retained recovery record");
+            None
+        }
+    };
     let protection = Arc::new(Store::<ProtectionDoc>::open(&dirs.root));
     let settings = Arc::new(startup_settings(
         &dirs.root,

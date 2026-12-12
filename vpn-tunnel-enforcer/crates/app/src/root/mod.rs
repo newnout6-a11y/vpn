@@ -98,6 +98,12 @@ impl Wiring {
             .set_on_activate(Arc::new(move || bell.show()));
         // Subscribed before the window exists: notices of the tunnel's start-up recovery wait.
         let notices = backend.notifier.subscribe();
+        if vpnte_core::store::batch_pending(&backend.dirs.root) {
+            backend.notifier.notify(
+                Notice::new(Level::Error, vpnte_base::Msg::new("core.transfer.recovery")),
+                None,
+            );
+        }
         Wiring {
             inbox: Rc::new(wiring::Inbox::new(notices)),
             backend,
