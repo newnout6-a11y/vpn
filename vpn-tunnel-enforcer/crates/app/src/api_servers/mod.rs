@@ -108,7 +108,6 @@ impl ServersBackend {
             switching: Mutex::new(None),
             ips: checks::IpBook::default(),
         });
-        shared.publish();
         tokio::spawn(pump(shared.clone()));
         Self {
             shared,
@@ -149,7 +148,7 @@ impl Shared {
 /// (language, geo switch); actions publish their own changes directly. A ping-all or a refresh
 /// is a run of events: the first push waits for the run to settle, the next ones go out paced
 /// (at most twice a second, each with everything so far). Ends at app exit.
-async fn pump(shared: Arc<Shared>) {
+fn pump(shared: Arc<Shared>) -> impl Future<Output = ()> {
     let backend = shared.backend.clone();
     let mut events = backend.servers.subscribe();
     let mut settings = Some(backend.settings.subscribe());
@@ -157,26 +156,31 @@ async fn pump(shared: Arc<Shared>) {
         Ok(tunnel) => (Some(tunnel.snapshot()), Some(tunnel.session())),
         Err(_) => (None, None),
     };
-    let mut pace = Pace::live();
-    loop {
-        tokio::select! {
-            () = backend.shutdown.cancelled() => return,
-            event = events.recv() => {
-                if let Err(tokio::sync::broadcast::error::RecvError::Closed) = event {
-                    return;
+    // Subscribe and project synchronously: a change before the first poll
+    // is already waiting on a receiver, not just marked as seen.
+    shared.publish();
+    async move {
+        let mut pace = Pace::live();
+        loop {
+            tokio::select! {
+                () = backend.shutdown.cancelled() => return,
+                event = events.recv() => {
+                    if let Err(tokio::sync::broadcast::error::RecvError::Closed) = event {
+                        return;
+                    }
                 }
+                () = changed_opt(&mut settings) => {}
+                () = changed_opt(&mut snapshot) => {}
+                () = changed_opt(&mut session) => {}
             }
-            () = changed_opt(&mut settings) => {}
-            () = changed_opt(&mut snapshot) => {}
-            () = changed_opt(&mut session) => {}
+            tokio::time::sleep(DEBOUNCE).await;
+            tokio::select! {
+                () = backend.shutdown.cancelled() => return,
+                () = pace.ready() => {}
+            }
+            while events.try_recv().is_ok() {}
+            shared.publish();
         }
-        tokio::time::sleep(DEBOUNCE).await;
-        tokio::select! {
-            () = backend.shutdown.cancelled() => return,
-            () = pace.ready() => {}
-        }
-        while events.try_recv().is_ok() {}
-        shared.publish();
     }
 }
 

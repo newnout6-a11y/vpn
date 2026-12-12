@@ -318,3 +318,19 @@ async fn ping_results_reach_the_page_paced() {
     }
     assert_eq!(pushes.last().map(|p| p.1), Some(Some(20)), "{pushes:?}");
 }
+
+/// No action call here re-publishes the view. A change made by another page
+/// before the spawned pump first runs must reach the server list on its own.
+#[tokio::test(start_paused = true)]
+async fn a_settings_change_before_the_first_pump_poll_reaches_the_list() {
+    let env = Env::new("early-settings");
+    let api = ServersBackend::start(env.backend.clone());
+    let mut state = api.state();
+    assert!(state.borrow().geo_lookup_disabled);
+    env.backend
+        .settings
+        .update(|s| s.disable_geo_lookup = false)
+        .expect("saved preference");
+    let view = until(&mut state, |v| !v.geo_lookup_disabled).await;
+    assert!(view.loaded);
+}
