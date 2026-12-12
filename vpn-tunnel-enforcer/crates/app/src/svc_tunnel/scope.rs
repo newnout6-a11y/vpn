@@ -40,7 +40,20 @@ impl RunScope {
     /// run first records it, so a reader woken by the same status change never reads the
     /// previous run's scope.
     pub fn observe(&self, started: Option<UnixMs>, saved: impl FnOnce() -> bool) {
-        let reported = self.reported(started);
+        // Keep the live status stable until the copy is published. An old
+        // observer cannot reset a newer run to a saved setting, even when
+        // the observer read an idle status before the new run appeared.
+        let now = self.status.as_ref().map(watch::Receiver::borrow);
+        if now
+            .as_ref()
+            .is_some_and(|status| run_start(status) != started)
+        {
+            return;
+        }
+        let reported = now
+            .as_ref()
+            .and_then(|s| s.listed_only)
+            .filter(|_| started.is_some());
         let mut held = self.held.lock();
         match reported {
             Some(listed) => *held = (started, listed),
@@ -51,15 +64,17 @@ impl RunScope {
 
     /// Only the listed apps use the running session's VPN (`false` while nothing runs).
     pub fn listed(&self) -> bool {
-        self.held.lock().1
-    }
-
-    /// The scope the run that started at `started` reports (`None`: nothing runs, another run
-    /// shows by now, or the run reports none).
-    fn reported(&self, started: Option<UnixMs>) -> Option<bool> {
-        let status = self.status.as_ref()?.borrow();
-        let same = started.is_some() && run_start(&status) == started;
-        status.listed_only.filter(|_| same)
+        let now = self.status.as_ref().map(watch::Receiver::borrow);
+        let Some(status) = now else {
+            return self.held.lock().1;
+        };
+        let Some(started) = run_start(&status) else {
+            return false;
+        };
+        status.listed_only.unwrap_or_else(|| {
+            let held = self.held.lock();
+            held.0 == Some(started) && held.1
+        })
     }
 }
 
@@ -147,7 +162,19 @@ mod tests {
             ..run(Some(false))
         });
         scope.observe(Some(2_000), || false);
-        assert!(scope.listed());
+        assert_eq!(*scope.held.lock(), (Some(2_000), true));
+        assert!(
+            !scope.listed(),
+            "a new report wins even before the follower wakes"
+        );
+        scope.observe(Some(3_000), || true);
+        scope.observe(None, || panic!("stale idle status"));
+        scope.observe(Some(2_000), || {
+            panic!("old caller may not reset the live scope")
+        });
+        assert_eq!(*scope.held.lock(), (Some(3_000), false));
+        tx.send_replace(TunStatus::default());
+        assert!(!scope.listed());
     }
 
     /// A stopped run that left its start time behind counts as nothing running.

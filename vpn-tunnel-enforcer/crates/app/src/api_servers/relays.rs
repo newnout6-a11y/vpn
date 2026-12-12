@@ -13,7 +13,6 @@ use vpnte_core::net::{HostPort, Route};
 use vpnte_proxies::model::{ProxyOps, StopReason};
 use vpnte_servers::model::{ProfileId, ServerSummary, ServerVerdict, VerdictRecord};
 use vpnte_servers::subscription::{Relays, Spare, SpareFuture};
-use vpnte_tunnel::api::{CaptureKind, TunStatus};
 
 use crate::services::Backend;
 
@@ -44,18 +43,9 @@ impl Relays for AppRelays {
     }
 }
 
-/// The session's route for the app's own requests: the proxy capture's mixed inbound (it takes no
-/// credentials: loopback only, NOADMIN §2). Under the TUN capture a direct request already rides
-/// the tunnel, and without a session there is nothing to add.
-pub(super) fn session_route(status: &TunStatus) -> Option<Route> {
-    match (status.capture, status.session.as_ref()) {
-        (Some(CaptureKind::Proxy), Some(session)) => {
-            let addr = HostPort::new("127.0.0.1", session.proxy_port?).ok()?;
-            Some(Route::proxy(ProxyKind::Socks5, &addr, None))
-        }
-        _ => None,
-    }
-}
+// The subscription fetcher and rule-set refresh must use the same
+// liveness check, including during a disconnect with a stale endpoint.
+pub(super) use crate::svc_tunnel::session_route;
 
 /// Starts a slot on the healthiest server (not the main VPN's) and hands it out until the fetch
 /// drops it; the slot is stopped then.

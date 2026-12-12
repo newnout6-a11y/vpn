@@ -42,7 +42,7 @@ const RULE_SET_CHECK: Duration = Duration::from_secs(3600);
 /// proxy.
 pub(super) fn net_path(status: &TunStatus) -> NetPath {
     let tun_direct = match (status.capture, status.session.as_ref()) {
-        (Some(CaptureKind::Tun), Some(s)) => Some(Loopback {
+        (Some(CaptureKind::Tun), Some(s)) if status.running => Some(Loopback {
             port: s.direct.port,
             creds: Some(Creds {
                 user: s.direct.user.clone(),
@@ -134,7 +134,8 @@ async fn check_input(
     logs: EngineLogs,
 ) -> CheckInput {
     let configured = || settings.proxy_override.as_ref().map(|o| o.addr.clone());
-    let mode = match (status.mode, settings.connection_mode) {
+    let running_mode = status.mode.filter(|_| status.running);
+    let mode = match (running_mode, settings.connection_mode) {
         (Some(ModeKind::DirectVpn), _) | (None, ConnectionMode::DirectVpn) => Mode::DirectVpn,
         (Some(ModeKind::LocalProxy), _) => Mode::LocalProxy {
             upstream: status
@@ -153,7 +154,7 @@ async fn check_input(
         mode,
         tunnel_up: status.running,
         evidence,
-        self_test,
+        self_test: self_test.filter(|sample| current_sample(status, settings, sample)),
         self_test_applies: self_test_applies(status, settings),
         engine_log,
         direct,
@@ -163,7 +164,18 @@ async fn check_input(
 /// The session runs the background self-test: a TUN session with the kill switch on (the gate
 /// of this process's runs and of the helper service's alike).
 fn self_test_applies(status: &TunStatus, settings: &Settings) -> bool {
-    status.capture == Some(CaptureKind::Tun) && settings.kill_switch != KillSwitchLevel::Off
+    status.running
+        && status.capture == Some(CaptureKind::Tun)
+        && settings.kill_switch != KillSwitchLevel::Off
+}
+
+// The previous run's success or alarm must not decide this run's card.
+// Without an identified start there is no evidence of ownership.
+fn current_sample(status: &TunStatus, settings: &Settings, sample: &SelfTestResult) -> bool {
+    self_test_applies(status, settings)
+        && !sample.cancelled
+        && sample.kill_switch == settings.kill_switch
+        && status.started_at.is_some_and(|at| sample.at >= at)
 }
 
 /// The direct-out audit over the running session's open engine connections (`None`: no session
@@ -303,11 +315,13 @@ async fn engine_log(paths: Vec<PathBuf>) -> Option<Vec<String>> {
 }
 
 fn tail_lines(path: &Path) -> std::io::Result<Vec<String>> {
-    let mut file = std::fs::File::open(path)?;
-    let start = file.metadata()?.len().saturating_sub(LOG_TAIL_BYTES);
+    let mut file = vpnte_core::paths::open_plain_input(path)?;
+    let end = file.metadata()?.len();
+    let start = end.saturating_sub(LOG_TAIL_BYTES);
     file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    // A busy engine keeps appending. Stop at the sampled end, not a later EOF.
+    file.take(end - start).read_to_end(&mut bytes)?;
     let mut lines: Vec<String> = String::from_utf8_lossy(&bytes)
         .lines()
         .map(str::to_owned)
@@ -324,7 +338,7 @@ fn tail_lines(path: &Path) -> std::io::Result<Vec<String>> {
 /// the TUN capture a direct request already rides the tunnel; idle, there is none.
 pub(crate) fn session_route(status: &TunStatus) -> Option<Route> {
     match (status.capture, status.session.as_ref()) {
-        (Some(CaptureKind::Proxy), Some(session)) => {
+        (Some(CaptureKind::Proxy), Some(session)) if status.running => {
             let addr = HostPort::new("127.0.0.1", session.proxy_port?).ok()?;
             Some(Route::proxy(ProxyKind::Socks5, &addr, None))
         }
@@ -477,6 +491,51 @@ mod tests {
         );
         assert_eq!(session_route(&status(Some(CaptureKind::Tun), None)), None);
         assert_eq!(session_route(&status(None, None)), None);
+    }
+
+    #[test]
+    fn stopped_endpoints_cannot_be_used_for_pings_or_downloads() {
+        let mut tun = status(Some(CaptureKind::Tun), None);
+        assert!(net_path(&tun).tun_direct.is_some());
+        tun.running = false;
+        assert!(net_path(&tun).tun_direct.is_none());
+        let mut soft = status(Some(CaptureKind::Proxy), Some(20808));
+        assert!(session_route(&soft).is_some());
+        soft.running = false;
+        assert!(session_route(&soft).is_none());
+    }
+
+    #[test]
+    fn only_a_current_completed_test_can_describe_an_active_tunnel() {
+        let mut tun = status(Some(CaptureKind::Tun), None);
+        let mut settings = Settings {
+            kill_switch: KillSwitchLevel::Standard,
+            ..Settings::default()
+        };
+        let mut sample = SelfTestResult {
+            at: 150,
+            kill_switch: KillSwitchLevel::Standard,
+            default_v4: None,
+            probes: Vec::new(),
+            inspection_complete: true,
+            services_disagree: None,
+            cancelled: false,
+            default_direct: false,
+        };
+        assert!(!current_sample(&tun, &settings, &sample));
+        tun.started_at = Some(100);
+        assert!(current_sample(&tun, &settings, &sample));
+        sample.at = 99;
+        assert!(!current_sample(&tun, &settings, &sample));
+        sample.at = 150;
+        sample.cancelled = true;
+        assert!(!current_sample(&tun, &settings, &sample));
+        sample.cancelled = false;
+        settings.kill_switch = KillSwitchLevel::Strict;
+        assert!(!current_sample(&tun, &settings, &sample));
+        settings.kill_switch = KillSwitchLevel::Standard;
+        tun.running = false;
+        assert!(!current_sample(&tun, &settings, &sample));
     }
 
     /// Owner logs O-4: a session in the helper service has its engine lines read through the

@@ -38,6 +38,12 @@ fn session_route_by_capture() {
     assert_eq!(session_route(&status), None);
     status.capture = Some(CaptureKind::Proxy);
     status.session = Some(endpoints(Some(20555)));
+    assert_eq!(
+        session_route(&status),
+        None,
+        "the previous port is not a running session"
+    );
+    status.running = true;
     let inbound = HostPort::parse("127.0.0.1:20555").unwrap();
     let want = Route::proxy(ProxyKind::Socks5, &inbound, None);
     assert_eq!(session_route(&status), Some(want));
