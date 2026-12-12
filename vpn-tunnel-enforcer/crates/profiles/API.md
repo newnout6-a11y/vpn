@@ -125,46 +125,27 @@ applied by `emit_singbox`, never stored. Durations are whole seconds (`*_s`).
 
 ## Importing text (servers-parse / servers-refresh)
 
-`parse_text` / `resolve` / fetching live in `vpnte-servers`; this crate gives the pieces:
+Use `vpnte_servers::parse::parse_text` for pasted text (1 MiB after trimming) and
+`vpnte_servers::parse::parse_body` for subscription bytes (16 MiB, including
+decompressed output). Both are pure: the app sends an explicit Add action through
+`Servers::add_from_input` in `vpnte-servers` when a subscription URL or a deep
+link carrying one should actually be fetched. Do not use that networked path to
+restore a saved list at startup.
 
-```rust
-use vpnte_profiles::{clash, deeplink, json, text, uri, wg_ini, model::*};
-
-fn parse_text(input: &str) -> Result<ParseReport, TooLarge> {
-    let input = text::prepare(input, text::MAX_INPUT_BYTES)?;      // BOM + whitespace, size check
-    // A deep link first: Ok(Some(inner)) -> parse `inner` (or fetch it when it is an http(s) URL);
-    // Err(e) -> show e.msg().
-    if let Ok(Some(inner)) = deeplink::unwrap_deeplink(input) { /* recurse / fetch */ }
-    let (meta, body) = text::body_meta(input);                      // leading `#key: value` lines
-    let mut report = ParseReport { meta, ..Default::default() };
-    for layer in text::layers(body) {                               // text, then <= 3 base64 layers
-        let spans = text::json_spans(&layer, text::MAX_JSON_SPANS);
-        let mut taken = Vec::new();
-        for span in spans {
-            if let Ok(v) = serde_json::from_str(&layer[span.clone()]) {
-                let r = json::parse_json(&v);
-                if !(r.profiles.is_empty() && r.skipped.is_empty()) { taken.push(span); merge(&mut report, r); }
-            }
-        }
-        let rest = text::blank_spans(&layer, &taken);               // blank only spans an importer took
-        if let Some(r) = clash::parse_clash(&rest) { merge(&mut report, r); }
-        if let Some(r) = wg_ini::parse_wg_ini(&rest) { push(&mut report, r, "[Interface]"); }
-        // push(): Ok -> profiles; Err(reason) -> Skipped { excerpt: uri::excerpt(line), reason }
-        for line in text::uri_candidates(&rest) { push(&mut report, uri::parse_uri(line), line); }
-        if !(report.profiles.is_empty() && report.skipped.is_empty()) { break; }  // first layer that yields wins
-    }
-    // De-duplicate by `Profile::identity()` (later copies -> SkipReason::Duplicate).
-    Ok(report)
-}
-```
-This flow (with two small `merge` / `push` helpers) was compiled and run against the crate.
-Subscription bodies: `text::decode_body(bytes, text::MAX_BODY_BYTES)` (gzip / zlib / brotli / UTF-16
-aware, never inflates a corrupt stream partially), then the same steps; response headers:
-`text::header_meta(headers, meta_from_body)`; provider controls and relocation hints:
-`text::header_keys(headers, text::body_keys(text))`. Fetch headers: `device::user_agents(device,
-Some(hwid))` and `device::device_headers(device, hwid)` with one `hwid` = `device::hwid_override()`
-or the frozen `device::legacy_hwid(device, &MachineIdentity::current())` (compute once, persist);
-`user_agents(device, None)` for a subscription that does not send its HWID.
+- For refresh, `text::decode_subscription_body` distinguishes damaged input
+  (`Ok(None)`) from a valid empty body. The compatibility decoder `decode_body`
+  can be lossy. Never infer deletions from repaired text.
+- `text::JsonDocuments::scan` keeps an overflow marker. Read `documents(clash)`
+  **and** `truncation(clash)`; inline objects already owned by Clash are not
+  independent JSON documents. `json::visit_json` and `text::iter_uri_candidates`
+  let the caller enforce one import budget across formats without collecting an
+  intermediate report for every candidate. Preserve non-duplicate skips.
+- Use `clash::scan_http_providers` for refresh. `http_providers` alone discards
+  the incomplete flag. A clipped provider list can add keys but cannot establish
+  that old keys disappeared.
+- Apply `text::body_meta_over` from inner to outer layers, then `header_meta`;
+  an explicit `expire=0` clears an inner expiry, a missing field does not.
+  Provider controls and relocation hints are separate (`body_keys` / `header_keys`).
 
 ## Importers
 
@@ -174,11 +155,16 @@ pub fn parse_uri(line: &str) -> Result<Profile, SkipReason>;  // Source::Uri(tri
 pub fn excerpt(line: &str) -> String;                         // redacted `scheme://host:port` for Skipped
 // json
 pub fn parse_json(value: &serde_json::Value) -> ParseReport;  // never fails; `meta` stays default
+pub const MAX_PROFILES: usize = 5000;
+pub fn visit_json(value: &serde_json::Value, visit: impl FnMut(Result<Profile, Skipped>) -> bool)
+    -> bool;   // false from callback stops the walk; return value says whether the document was claimed
 // clash / wg_ini
 pub fn parse_clash(text: &str) -> Option<ParseReport>;        // None: not a Clash document
 pub fn http_providers(text: &str) -> Vec<HttpProvider>;      // Mihomo `proxy-providers` of `type: http`,
 pub struct HttpProvider { pub name: String, pub url: String } // document order, no repeated URL, at most
-pub const MAX_PROVIDERS: usize = 16;                           // 16; Debug hides the URL (a token)
+pub const MAX_PROVIDERS: usize = 16;                           // Debug hides both name and URL
+pub struct ProviderScan { pub providers: Vec<HttpProvider>, pub incomplete: bool }
+pub fn scan_http_providers(text: &str) -> ProviderScan;
 pub fn parse_wg_ini(text: &str) -> Option<Result<Profile, SkipReason>>;  // None: not a WireGuard config
 // deeplink
 pub enum DeepLinkError { Encrypted { app: &'static str, variant: String }, RoutingProfile,
@@ -332,14 +318,24 @@ pub const MAX_INPUT_BYTES: usize = 1 << 20;  pub const MAX_BODY_BYTES: usize = 1
 pub const MAX_BASE64_DEPTH: usize = 3;       pub const MAX_JSON_SPANS: usize = 64;
 pub fn prepare(input: &str, max_bytes: usize) -> Result<&str, TooLarge>;
 pub fn decode_body(raw: &[u8], cap: usize) -> Result<String, TooLarge>;
+pub fn decode_subscription_body(raw: &[u8], cap: usize) -> Result<Option<String>, TooLarge>;
 pub fn decode_base64_layer(text: &str) -> Option<String>;     // strict whole-text base64 -> UTF-8
 pub fn layers(text: &str) -> Vec<Cow<'_, str>>;               // [text, layer1, ...]
 pub fn json_spans(text: &str, max: usize) -> Vec<Range<usize>>;
+impl<'a> JsonDocuments<'a> {
+    pub fn scan(text: &'a str) -> Self;
+    pub fn candidates(&self) -> impl Iterator<Item = (Range<usize>, bool)> + '_;
+    pub fn documents(&self, clash: bool)
+        -> impl Iterator<Item = Result<(Range<usize>, serde_json::Value), Skipped>> + '_;
+    pub fn truncation(&self, clash: bool) -> Option<Skipped>;
+}
 pub fn blank_spans(text: &str, spans: &[Range<usize>]) -> String;
 pub const URI_SCHEMES: &[&str];                               // + `ssr`, `hysteria` (reported as unknown)
 pub fn is_uri_line(line: &str) -> bool;
 pub fn uri_candidates(text: &str) -> Vec<&str>;               // document order, not deduplicated
+pub fn iter_uri_candidates(text: &str) -> impl Iterator<Item = &str>;
 pub fn body_meta(text: &str) -> (SubscriptionMeta, &str);
+pub fn body_meta_over(text: &str, meta: SubscriptionMeta) -> (SubscriptionMeta, &str);
 pub fn apply_meta(meta: &mut SubscriptionMeta, key: &str, value: &str);
 pub fn header_meta<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>, body: SubscriptionMeta)
     -> SubscriptionMeta;                                      // headers win, body fills gaps
@@ -601,13 +597,14 @@ warning and use the clipboard / file helpers of the app.
 
 ## Not implemented here (by design)
 
-- `parse_text`, `resolve`, subscription fetching, dedup / reconcile: `vpnte-servers` (above flow).
+- `parse_text`, `parse_body`, subscription fetching, dedup / reconcile: `vpnte-servers` (above flow).
 - Xray JSON for typed profiles and engine selection: `vpnte-engine` (`xray_config`, `select_engine`).
 - Running AmneziaWG (WP-12, lab gate): this crate models, imports, checks and exports AmneziaWG
   keys only; no bundled engine runs them (`EmitError::Amneziawg`, engine `Reject::Amneziawg`).
   The mihomo runner is the next package and must call `awg::validate` before any start.
-- Clash `proxy-providers` (remote lists), mihomo-only protocols / plugins (TUIC v4, restls, jls,
-  kcptun, SOCKS over TLS, …): skipped with a reason.
+- Following Clash `proxy-providers`: this crate lists HTTP providers; `vpnte-servers`
+  fetches them. Unsupported mihomo-only protocols / plugins (TUIC v4, restls, jls,
+  kcptun, SOCKS over TLS, …) are skipped with a reason.
 - Whole-certificate pins (`cert_pin_sha256`) on sing-box 1.14: not emitted (`Note::CertPinNotEnforced`);
   next to `insecure` the emitter refuses the key (`CertPinUnenforced`), Xray enforces it.
 - Typed mapping of Xray `mux` (kept inside a native graph only).
@@ -623,7 +620,11 @@ warning and use the clipboard / file helpers of the app.
   the same for what the Clash and WireGuard INI importers produce (20 profiles, default and
   stealth policy), `json::xray_tests` for the typed profiles the Xray-format importer produces
   (SOCKS / HTTP / WireGuard, plain outbounds, h2 / QUIC conversions); `xray_native` tests run
-  `resources/xray.exe run -test` (all skipped quietly
-  when the binary is absent). Two `emit_singbox::dial` tests (`#[ignore]`, they start two
+  `resources/xray.exe run -test`. On Windows the checks can use the bundled files.
+  For offline checks on other hosts set `VPNTE_TEST_SING_BOX` and `VPNTE_TEST_XRAY`
+  to absolute paths of independently verified native checkers. These overrides
+  are test-only. Some checks are ignored by default or can return without checking
+  if no executable is available. A passing default suite alone does not establish
+  engine compatibility. Two `emit_singbox::dial` tests (`#[ignore]`, they start two
   sing-box processes on loopback) dial a real Hysteria2 and a ShadowTLS v3 server.
 - Nothing needs elevation; `MachineIdentity::current()` is read-only.

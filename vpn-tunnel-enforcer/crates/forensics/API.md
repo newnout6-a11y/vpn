@@ -10,6 +10,11 @@ plus `vpnte_forensics::LOCALES`. Shared types from `vpnte_base`: `AppError` / `E
 `store::{Store, Document}`, `settings::{Settings, ConnectionMode}`, `net::Route`,
 `ops::{OperationRegistry, Source}`. The crate has no cargo features.
 
+On non-Windows hosts, the opt-in `vpnte-core/portable-lab` dependency feature allows
+tests of `traffic`, `connections`, `domains` and `enrichment` on synthetic data. It is
+not DPAPI. Windows capture, ETW, summary and the full ZIP service are not compiled
+there; a Linux unit-test result does not establish Windows runtime behavior.
+
 **Elevation.** Needs it: the packet capture (`pktmon start/stop/counters/etl2pcap`, writing session
 dirs under the protected root), `Capture::recover_on_boot`'s `pktmon stop`, and the ETW consumer
 (`etw::EtwConsumer::start`, `reclaim_orphan`: admin or membership in «Performance Log Users»).
@@ -81,7 +86,8 @@ captures). The TUN-counter `RateSampler` / `TunIf` / `recent_traffic` /
 pub const POLL_INTERVAL: Duration;  /* 1.5 s */  pub const REQUEST_TIMEOUT: Duration; /* 4 s */  pub const FAILURE_LIMIT: u32; /* 3 */
 #[derive(Clone, PartialEq, Eq)] pub struct ClashEndpoint { pub port: u16, pub secret: String } // 127.0.0.1; Debug hides the secret
 pub struct ClashSnapshot { pub connections: Vec<ClashConn> }
-pub struct ClashConn { pub id: String, pub metadata: ClashMeta, pub upload: u64, pub download: u64, pub chains: Vec<String> }
+pub struct ClashConn { pub id: String, pub metadata: ClashMeta, pub rule: String,
+    pub upload: u64, pub download: u64, pub chains: Vec<String> }
 pub struct ClashMeta { pub host: String, pub destination_ip: String }
 pub enum PollError { Transport(reqwest::Error), Status(u16), Schema }     // thiserror
 pub fn parse_snapshot(body: &[u8]) -> Result<ClashSnapshot, PollError>;   // `null` list = empty, bad elements skipped
@@ -117,12 +123,15 @@ impl History { pub fn new(doc: DomainsDoc) -> Self;
     pub fn merge_snapshot(&mut self, s: &ClashSnapshot, now: UnixMs, new_hosts: &mut Vec<String>) -> bool;
     pub fn observe_log_line(&mut self, line: &str, now: UnixMs) -> bool;   // sing-box INFO DNS answers
     pub fn list(&self) -> Vec<DomainRecord>;  pub fn clear(&mut self);  pub fn take_doc(&mut self) -> Option<DomainsDoc>; }
-pub type NewConnectionHook = Arc<dyn Fn(&str) + Send + Sync>;   // host of every new connection (domain-rule hits)
+pub type NewConnectionHook = Arc<dyn Fn(&str) + Send + Sync>;   // legacy host notification, not rule evidence
+pub type SnapshotHook = Arc<dyn Fn(&ClashSnapshot) + Send + Sync>;
 pub struct HistoryService;
 impl HistoryService {
     pub fn open(store: Arc<Store<DomainsDoc>>, on_new: Option<NewConnectionHook>) -> Self;  // spawns the delayed writer
     pub fn set_server_hosts<S: AsRef<str>>(&self, hosts: impl IntoIterator<Item = S>);
     pub fn start_polling(&self, endpoint: &ClashEndpoint) -> AppResult<()>;   // engine run up (replaces the poller)
+    pub fn start_polling_with_snapshot(&self, endpoint: &ClashEndpoint, hook: SnapshotHook) -> AppResult<()>;
+    pub fn pause_polling(&self);                                            // fence old run and stop; no disk I/O
     pub async fn stop_polling(&self) -> AppResult<()>;                       // engine stopped: Idle + flush
     pub fn observe_log_line(&self, line: &str);                              // every engine stdout/stderr line
     pub fn list(&self) -> Vec<DomainRecord>;                                 // newest first, side-effect free
@@ -132,6 +141,15 @@ impl HistoryService {
     pub async fn flush(&self) -> AppResult<()>;                              // app exit
 }
 ```
+
+`SnapshotHook` receives the existing successful poll, including empty snapshots.
+It runs under a generation guard: keep it short, with no I/O and no calls back into
+poller replacement or shutdown. Replacing or pausing the source waits for an in-flight
+snapshot callback and rejects late replies. Flush separately after releasing the
+owner's sampling lock. Never persist raw connection IDs or rule text, or log the
+snapshot. A missing or non-string rule becomes an empty string, not proof of a match.
+Only the app knows whether the loaded rules still match the run; see
+`app/src/svc_tunnel/traffic.rs` and its hit accounting.
 
 ## enrichment — opt-in site names (off by default)
 ```rust
@@ -346,12 +364,14 @@ previous file stays. Layout: `settings.json`, `app-log.json`, `system-info.json`
 (raw captures only listed as excluded), `traffic-forensics/{latest-session.json,REDACTION.txt}`,
 `README.txt`, `diagnostics-manifest.json`. Every entry is redacted with `vpnte_core::redact` (config /
 data / log policies; forensic host names become per-archive `<domain-N>` pseudonyms); the Windows user
-name becomes `<user>`.
+name becomes `<user>`. Legacy proxy and PAC settings in saved snapshots are redacted
+during export. Invalid snapshots are omitted with reason `invalid-snapshot` rather
+than repackaged as unstructured text. The original files are not rewritten.
 
-## Main flows (app wiring)
+## Main flows (illustrative; capture is not wired by the app in this build)
 ```rust
 // start-up (inside the runtime)
-let history = Arc::new(HistoryService::open(Arc::new(Store::<DomainsDoc>::open(&dirs.root)), Some(rule_hit_hook)));
+let history = Arc::new(HistoryService::open(Arc::new(Store::<DomainsDoc>::open(&dirs.root)), None));
 let enricher = Enricher::open(Arc::new(Store::<EnrichmentDoc>::open(&dirs.root)));
 enricher.spawn_tick(history.clone(), enrich_inputs_rx, app_cancel.clone()); // inputs: setting + route (see enrichment)
 let prefs = Arc::new(Store::<CapturePrefs>::open(&dirs.root));      // consent dialog: prefs.update(|p| p.consent_at = Some(now_ms()))
@@ -363,7 +383,11 @@ if elevated { capture.recover_on_boot(Some(&dirs.legacy_electron)).await; }   //
 
 // protection established (not on engine auto-restarts)
 history.set_server_hosts(all_server_hosts);              // also whenever the server list changes
-history.start_polling(&ClashEndpoint { port, secret })?; // each sing-box run; feed every engine line:
+let ep = ClashEndpoint { port, secret };
+match run_scoped_hook { // Some only when the app can attribute matches to this run
+    Some(hook) => history.start_polling_with_snapshot(&ep, hook)?,
+    None => history.start_polling(&ep)?,
+}
 history.observe_log_line(line);
 capture.start(SessionCtx { mode, target }).await?;       // Ok(enabled: false) when the setting is off
 capture.record(ForensicEvent { kind: ForensicEventKind::TunStarted, details: json!({ /* … */ }) });

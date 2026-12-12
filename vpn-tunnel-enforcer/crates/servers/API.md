@@ -35,7 +35,7 @@ redacted `Debug`); summaries, events, logs and errors never carry them.
 
 ```rust
 use std::sync::Arc;
-use vpnte_servers::{legacy, refresh::RefreshCtx, store::Servers, subscription::*};
+use vpnte_servers::{refresh::RefreshCtx, store::Servers, subscription::*};
 
 let servers = Arc::new(Servers::open(&dirs.root));                  // never fails; read-only -> notice()
 let fetcher = Arc::new(SubscriptionFetcher::new(Hwids::current(), settings_store.clone()));
@@ -46,13 +46,9 @@ let scheduler = servers.spawn_scheduler(ctx.clone(), shutdown.clone()); // sweep
 let mut events = servers.subscribe();                                // ServersEvent, see below
 // locales: [vpnte_core::LOCALES, vpnte_profiles::LOCALES, vpnte_servers::LOCALES, …].concat()
 
-// One-time Electron import (after vpnte_core::legacy opened the three documents):
-let (doc, report) = legacy::from_legacy(picker.as_ref(), groups.as_ref(), settings.as_ref(), now_ms());
-if servers.import_legacy(doc)? {                                     // false: the list had data already
-    if let Some(direct) = &report.direct {                           // old single-key input, may fetch
-        servers.import_legacy_direct(&ctx, direct, cancel.clone()).await?;
-    }
-}
+// One-time import runs earlier, offline. See app/src/import/steps/servers.rs:
+// convert the opened documents; stage static keys / deferred groups in memory;
+// then call import_legacy once, before enabling any background refresh.
 ```
 
 UI actions map to: paste / «Add» -> `servers.add_from_input(&ctx, text, target_group, device,
@@ -89,6 +85,7 @@ impl ServersDoc {
     pub fn manual_group(&self) -> Option<&ServerGroup>;        // by kind, never by name
     pub fn subscription_group(&self, url: &Url, device: ClientDevice) -> Option<&ServerGroup>; // group key
     pub fn ensure_manual_group(&mut self, now: UnixMs) -> GroupId;
+    pub fn add_legacy_keys(&mut self, profiles: Vec<Profile>, selected: usize) -> AppResult<()>;
 }
 pub struct ServerGroup { pub id: GroupId, pub name: String /* "" = default name */, pub kind: GroupKind,
     pub imported_at: UnixMs, pub refresh_override_min: Option<u16>, pub fetch: FetchState,
@@ -223,7 +220,7 @@ impl Servers {
     pub fn all_hosts(&self) -> Vec<String>;                 // lower case, de-duplicated (traffic-history filter)
     // adding
     pub fn add(&self, Vec<Profile>, AddTarget) -> AppResult<AddReport>;
-    pub fn import_legacy(&self, ServersDoc) -> AppResult<bool>;          // adopts only into an empty list
+    pub fn import_legacy(&self, ServersDoc) -> AppResult<bool>;          // only into a default document
     // archive, groups, devices
     pub fn remove(&self, &ProfileId) -> AppResult<()>;      // soft delete: archived{user}, selection cleared
     pub fn restore(&self, &ProfileId) -> AppResult<()>;
@@ -285,6 +282,12 @@ of it; an `Err` from inside a change rolls it back completely. Duplicates are de
 `Profile::identity()` within the target group only; re-adding a removed key restores its row.
 Country lookups: read `geo_generation()` before the lookup and pass it back to `record_country`
 (a selection made meanwhile discards the result).
+
+For asynchronous pings, pass the original identity to `record_ping_if_current`,
+not the identity read after the wait. For a single health probe, capture the
+original `Option<HealthRecord>` and pass it to `record_health_if_unchanged`.
+This also catches a changed record in the same millisecond. `Ok(false)` is a
+discarded result, not a failed server.
 
 ### Events (`Servers::subscribe`)
 ```rust
@@ -392,6 +395,12 @@ request, stops; so does (p-speed ops1) a route whose whole agent walk got the pa
 (its placeholders, or an empty / encrypted list under its own headers such as
 `subscription-userinfo`): no other route, DoH retry or spare slot asks it again; then one
 DoH-pinned direct retry for domain hosts (not in local-proxy mode).
+
+Subscriptions are full GETs. A 206 or 226 is a status, not a list of keys. A response
+with `Content-Range` or `multipart/byteranges` cannot replace a list even under 200.
+Damaged encodings do not supply usable bodies. Clipped or unreadable provider lists
+and non-duplicate parse losses count as incomplete, not evidence of missing servers.
+
 `fetch_request`: the URL; the fallback URL starts when it fails (any failure, 300-599 included) or
 after 9 s, then the first success wins; when both failed and the plan allows it, one slot is
 borrowed from the relays for one more try of the URL, then the fallback (handed back afterwards),
@@ -512,8 +521,17 @@ kept; the first manual group absorbs other manual groups, subscriptions whose UR
 (` · android` etc.); subscription URLs are stored canonical (deep link unwrapped, fragment dropped),
 and old groups that share a canonical URL are merged into the first of them;
 every key is re-sealed and verified; migrated subscriptions keep sending the HWID (`send_hwid`). With an empty picker an accepted settings cache becomes rows;
-otherwise a non-empty `directVpnInput` is handed on in `direct` for `Servers::import_legacy_direct`.
-Nothing under the old data directory is written.
+otherwise a non-empty `directVpnInput` is handed on in `direct`. The app resolves it
+**offline**. It stages valid keys with `ServersDoc::add_legacy_keys` (including the
+old selection index); subscription links become deferred groups with their linked
+origin retained. `Servers::import_legacy_direct` is the separate, potentially
+networked API, not a second step of automatic startup import.
+
+`Servers::import_legacy` checks the current document under its writer lock. Even a
+selection or group bookkeeping without rows counts as existing state. `Ok(false)`
+means the old data was **not** adopted. Retain the old source on that outcome, on
+locked or dropped inputs and on errors; do not infer completeness from the new
+list's existence. No old directory is rewritten by this conversion.
 
 ## Configuration v2 (`vpnte_servers::transfer`)
 
@@ -608,12 +626,11 @@ pre-emption, show nothing), `errors.timeout` (`Timeout`: the 120 s budget), deep
 
 ## Not implemented / not run
 
-- Not run: the DoH-pinned retry (needs public DoH servers), redirect checks that resolve names with
-  the system DNS, a successful HTTPS fetch, Happ's real local proxies (stand-ins on loopback are
-  tested). Everything else ran: 139 tests (loopback HTTP, real DPAPI, temp dirs, paused clock).
-- Not run (subscriptions under blocking): a spare slot through the real proxy manager (the fetch side runs against fake
-  relays and a loopback stand-in proxy), a fallback or a move over real HTTPS, name lookups of
-  relocation targets (IP literals only in tests).
+- Tests use loopback HTTP and HTTPS, a test TLS certificate, temporary stores and
+  stand-ins for the proxy manager. This does not verify public DNS/DoH, providers,
+  the OS trust store or an actual remote proxy. Tests conditional on local name
+  resolution require an isolated fixture and a checked precondition: a test may
+  otherwise return early. `vpnte-core/portable-lab` is not Windows DPAPI.
 - HWIDs are computed at start (`Hwids::current`), not persisted. Identical concurrent fetches are not
   coalesced (the registry serialises them per group / import). Pings are never persisted. Events
   carry ids only. A group has one device (old groups with several devices are split on import).
