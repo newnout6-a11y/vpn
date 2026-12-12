@@ -142,22 +142,96 @@ mod tests {
 
     const RESOURCES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../resources");
 
-    /// The bundled engines (from `cargo xtask engines`) accept the configs the check builds and
-    /// report their bundled versions; skipped quietly when the binaries are not there.
+    /// The fixture is still exercised in an offline checkout. These only check
+    /// temporary loopback port availability and construct JSON in memory.
+    #[test]
+    fn service_fixtures_build_both_config_shapes_without_binaries() {
+        let tun: serde_json::Value =
+            serde_json::from_slice(&tun_config().expect("build TUN")).expect("TUN JSON");
+        assert_eq!(
+            tun["inbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|i| i["type"] == "tun")
+                .count(),
+            1
+        );
+        let slots: Vec<_> = tun["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| o["type"] == "socks" && o["server"] == "127.0.0.1")
+            .map(|o| o["server_port"].as_u64().expect("slot port"))
+            .collect();
+        assert_eq!(slots.len(), 2);
+        assert_ne!(slots[0], slots[1]);
+
+        let xray: serde_json::Value =
+            serde_json::from_slice(&xray_slot_config().expect("build Xray")).expect("Xray JSON");
+        let inbound = &xray["inbounds"][0];
+        assert_eq!(inbound["listen"], "127.0.0.1");
+        assert_eq!(inbound["protocol"], "socks");
+        assert_eq!(inbound["settings"]["auth"], "password");
+        assert_eq!(xray["outbounds"][0]["protocol"], "vless");
+    }
+
+    // Only these jobs provision both pinned binaries before testing. A plain
+    // CI=true (or an offline runner building only test PEs) promises neither.
+    fn plan(
+        actions: &str,
+        workflow: &str,
+        job: &str,
+        available: [bool; 2],
+    ) -> Result<[bool; 2], &'static str> {
+        let required = actions == "true"
+            && matches!((workflow, job), ("CI", "rust") | ("Engines watch", "test"));
+        if required && available != [true, true] {
+            return Err(
+                "both verified engines required: run cargo xtask engines and cargo xtask verify",
+            );
+        }
+        Ok(available)
+    }
+
+    #[test]
+    fn only_provisioned_jobs_require_both_engines_before_any_check() {
+        for files in [[false, false], [true, false], [false, true], [true, true]] {
+            for (workflow, job) in [("CI", "rust"), ("Engines watch", "test")] {
+                assert_eq!(
+                    plan("true", workflow, job, files).is_ok(),
+                    files == [true, true]
+                );
+                assert_eq!(plan("", workflow, job, files), Ok(files));
+            }
+            assert_eq!(plan("true", "CI", "docs", files), Ok(files));
+            assert_eq!(plan("true", "Windows lab", "test", files), Ok(files));
+        }
+    }
+
+    /// Always require two valid version pins. Test only the local binaries
+    /// actually present unless the caller explicitly provisioned both in CI.
     #[tokio::test]
-    async fn the_bundled_engines_pass_the_service_checks() {
+    async fn both_version_pins_and_present_local_binaries_match_service_policy() {
         let dir = Path::new(RESOURCES);
-        for (id, exe) in [(SINGBOX, "sing-box.exe"), (XRAY, "xray.exe")] {
-            let exe = dir.join(exe);
-            if !exe.is_file() {
+        let bundles = [(SINGBOX, "sing-box.exe"), (XRAY, "xray.exe")];
+        let var = |name| std::env::var(name).unwrap_or_default();
+        let available = plan(
+            &var("GITHUB_ACTIONS"),
+            &var("GITHUB_WORKFLOW"),
+            &var("GITHUB_JOB"),
+            bundles.map(|(_, name)| dir.join(name).is_file()),
+        )
+        .expect("incomplete engine bundle");
+        for ((id, name), present) in bundles.into_iter().zip(available) {
+            let pin = vpnte_update::policy::bundled_version(id).expect("bundled version pin");
+            if !present {
+                eprintln!("{id}: binary checks skipped (not provisioned), pin checked");
                 continue;
             }
+            let exe = dir.join(name);
             let version = EngineChecks.version(id, &exe).await.expect("version");
-            assert_eq!(
-                Some(version),
-                vpnte_update::policy::bundled_version(id),
-                "{id}"
-            );
+            assert_eq!(version, pin, "{id}");
             EngineChecks.configs(id, &exe).await.expect(id);
         }
     }
