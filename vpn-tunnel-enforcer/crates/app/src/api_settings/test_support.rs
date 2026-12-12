@@ -45,12 +45,39 @@ pub struct TempDir(pub PathBuf);
 
 impl TempDir {
     pub fn new(name: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("vpnte-app-settings-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        // shutdown.cancel() requests teardown; async tasks may still hold the
+        // preceding backend's data lock when the same test sets up its next case.
+        // Never remove or reuse a directory belonging to a prior invocation.
+        let dir = std::env::temp_dir().join(format!(
+            "vpnte-app-settings-{name}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir(&dir).expect("fresh temp dir");
         Self(dir)
     }
+}
+
+#[test]
+fn simultaneous_cases_with_the_same_label_have_distinct_data_locks() {
+    let first = TempDir::new("parallel");
+    let a = DataDirs::new(
+        first.0.join("data"),
+        first.0.join("legacy"),
+        first.0.join("resources"),
+    );
+    a.ensure().unwrap();
+    let _held = a.lock().unwrap();
+    let next = TempDir::new("parallel");
+    assert_ne!(first.0, next.0);
+    assert!(a.root.exists());
+    let b = DataDirs::new(
+        next.0.join("data"),
+        next.0.join("legacy"),
+        next.0.join("resources"),
+    );
+    b.ensure().unwrap();
+    let _other = b.lock().unwrap();
+    assert!(a.lock().is_err());
 }
 
 impl Drop for TempDir {
