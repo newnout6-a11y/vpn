@@ -63,7 +63,7 @@ impl Clip for Shared {
 fn core(fake: &Shared) -> Core {
     Core {
         clip: Box::new(fake.clone()),
-        owned: Mutex::new(None),
+        state: Mutex::new(State::default()),
         wake: Notify::new(),
     }
 }
@@ -166,6 +166,45 @@ async fn shutdown_clears_now_and_stops_the_task() {
     assert_eq!((fake.text(), fake.clears()), (None, 1));
     assert!(clipboard.stop.is_cancelled());
     assert_eq!(clipboard.core.tick(Instant::now() + CLEAR_AFTER), None);
+    assert_eq!(fake.clears(), 1);
+}
+
+#[tokio::test]
+async fn late_copy_after_shutdown_cannot_outlive_the_clearing_task() {
+    let fake = Shared::default();
+    let clipboard = SecretClipboard::with_clip(Box::new(fake.clone()));
+    clipboard.copy("synthetic").unwrap();
+    clipboard.shutdown();
+    fake.external_change(Some("another copy"));
+    assert!(clipboard.copy("late").is_err());
+    drop(clipboard);
+    assert_eq!(fake.text().as_deref(), Some("another copy"));
+    assert_eq!(fake.clears(), 1);
+}
+
+#[tokio::test]
+async fn drop_clears_only_the_current_owned_content() {
+    for changed in [false, true] {
+        let fake = Shared::default();
+        let clipboard = SecretClipboard::with_clip(Box::new(fake.clone()));
+        clipboard.copy("synthetic").unwrap();
+        if changed {
+            fake.external_change(Some("another copy"));
+        }
+        drop(clipboard);
+        assert_eq!(fake.text().as_deref(), changed.then_some("another copy"));
+        assert_eq!(fake.clears(), u32::from(!changed));
+    }
+}
+
+#[test]
+fn incomplete_text_is_not_copied_and_does_not_disarm_the_old_deadline() {
+    let (fake, now) = (Shared::default(), Instant::now());
+    let core = core(&fake);
+    core.copy("before", now).unwrap();
+    assert!(core.copy("bad\0split", now + ms(700)).is_err());
+    assert_eq!(fake.text().as_deref(), Some("before"));
+    assert_eq!(core.tick(now + CLEAR_AFTER), None);
     assert_eq!(fake.clears(), 1);
 }
 

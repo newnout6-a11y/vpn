@@ -49,45 +49,59 @@ struct Owned {
     due: Instant,
 }
 
+#[derive(Default)]
+struct State {
+    owned: Option<Owned>,
+    closed: bool,
+}
+
 /// The ownership state machine, driven by explicit instants so tests need no clock.
 struct Core {
     clip: Box<dyn Clip>,
     /// Held during clipboard calls: it also serialises our own clipboard operations.
-    owned: Mutex<Option<Owned>>,
+    state: Mutex<State>,
     wake: Notify,
 }
 
 impl Core {
     fn copy(&self, text: &str, now: Instant) -> AppResult<Duration> {
-        let mut owned = self.owned.lock();
+        let mut state = self.state.lock();
+        // A late worker must not leave new data after the cleanup task has stopped.
+        // CF_UNICODETEXT cannot preserve a string with an interior NUL.
+        if state.closed || text.contains('\0') {
+            return Err(AppError::msg(
+                ErrorKind::Conflict,
+                Msg::new("winnet.clipboard.failed"),
+            ));
+        }
         // A failed write returns here and leaves the previous ownership (and deadline) armed.
         let seq = self.clip.write(text)?;
-        *owned = (seq != 0).then_some(Owned {
+        state.owned = (seq != 0).then_some(Owned {
             seq,
             due: now + CLEAR_AFTER,
         });
-        drop(owned);
+        drop(state);
         self.wake.notify_one();
         Ok(CLEAR_AFTER)
     }
 
     /// Clears our content once it is due; returns the next deadline to wake up for.
     fn tick(&self, now: Instant) -> Option<Instant> {
-        let mut owned = self.owned.lock();
-        let current = (*owned)?;
+        let mut state = self.state.lock();
+        let current = state.owned?;
         if now < current.due {
             return Some(current.due);
         }
         match self.clip.clear_if(current.seq) {
             Ok(cleared) => {
                 tracing::debug!(cleared, "secret clipboard deadline reached");
-                *owned = None;
+                state.owned = None;
                 None
             }
             Err(e) => {
                 tracing::warn!(error = %e, "secret clipboard not cleared yet, retrying");
                 let due = now + RETRY_AFTER;
-                *owned = Some(Owned { due, ..current });
+                state.owned = Some(Owned { due, ..current });
                 Some(due)
             }
         }
@@ -95,8 +109,9 @@ impl Core {
 
     /// Clears our content now if it is still ours (shutdown).
     fn clear_now(&self) {
-        let mut owned = self.owned.lock();
-        if let Some(current) = owned.take()
+        let mut state = self.state.lock();
+        state.closed = true;
+        if let Some(current) = state.owned.take()
             && let Err(e) = self.clip.clear_if(current.seq)
         {
             tracing::warn!(error = %e, "secret clipboard could not be cleared at shutdown");
@@ -120,7 +135,7 @@ impl SecretClipboard {
     fn with_clip(clip: Box<dyn Clip>) -> Self {
         let core = Arc::new(Core {
             clip,
-            owned: Mutex::new(None),
+            state: Mutex::new(State::default()),
             wake: Notify::new(),
         });
         let stop = CancellationToken::new();
@@ -143,7 +158,7 @@ impl SecretClipboard {
 
 impl Drop for SecretClipboard {
     fn drop(&mut self) {
-        self.stop.cancel();
+        self.shutdown();
     }
 }
 
@@ -187,7 +202,7 @@ const PRIVACY_FORMATS: [PCWSTR; 3] = [
 /// for a UI thread that may be waiting in `copy()` (deadlock), and a destroyed window (exit,
 /// close-to-tray) would make every `OpenClipboard` fail.
 struct SystemClipboard {
-    /// The owner window; `0` if it could not be created (the clipboard is opened without one).
+    /// The owner window; `0` if unavailable (writes fail before touching the clipboard).
     owner: isize,
     /// Thread id of the window's message pump.
     pump: u32,
@@ -204,7 +219,7 @@ impl SystemClipboard {
             failed => {
                 tracing::warn!(
                     ?failed,
-                    "no clipboard owner window, opening the clipboard without one"
+                    "no clipboard owner window, secret copies are unavailable"
                 );
                 Self { owner: 0, pump: 0 }
             }
@@ -262,13 +277,21 @@ fn pump_owner_window(created: &SyncSender<Result<(isize, u32)>>) {
 
 impl Clip for SystemClipboard {
     fn write(&self, text: &str) -> AppResult<u32> {
-        let session = Session::open(self.owner).map_err(|e| {
+        // OpenClipboard(NULL) + EmptyClipboard would erase the user's data
+        // and leave no owner for SetClipboardData (documented Win32 failure).
+        if self.owner == 0 {
+            return Err(AppError::msg(
+                ErrorKind::Internal,
+                Msg::new("winnet.clipboard.failed"),
+            ));
+        }
+        let _session = Session::open(self.owner).map_err(|e| {
             AppError::msg(ErrorKind::Conflict, Msg::new("winnet.clipboard.busy")).with_source(e)
         })?;
         let units = win::wide(text);
         let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
         let written = (|| {
-            // SAFETY: the clipboard is open (`session`).
+            // SAFETY: the clipboard is open (`_session`).
             unsafe { EmptyClipboard() }?;
             for name in PRIVACY_FORMATS {
                 // DWORD 0 = "not allowed"; for the exclusion format any data works.
@@ -278,17 +301,17 @@ impl Clip for SystemClipboard {
         })();
         if written.is_err() {
             // Never leave the secret behind without its privacy markers.
-            // SAFETY: the clipboard is still open (`session`).
+            // SAFETY: the clipboard is still open (`_session`).
             let _ = unsafe { EmptyClipboard() };
         }
-        drop(session);
         written.map_err(|e: Error| {
             AppError::msg(ErrorKind::Internal, Msg::new("winnet.clipboard.failed")).with_source(e)
         })?;
-        // Read after closing, as the spec does: whether `CloseClipboard` itself bumps the number
-        // is undocumented. A change by someone else within these microseconds would be adopted
-        // as ours (and cleared at the deadline).
-        // SAFETY: no preconditions.
+        // We supplied a real handle, not delayed rendering. Read the sequence
+        // before CloseClipboard: after releasing the session another writer
+        // could replace the content and we would later clear their data.
+        // See learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getclipboardsequencenumber.
+        // SAFETY: no preconditions. _session holds the clipboard open until return.
         Ok(unsafe { GetClipboardSequenceNumber() })
     }
 
