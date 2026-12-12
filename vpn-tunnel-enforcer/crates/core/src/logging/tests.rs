@@ -378,6 +378,43 @@ fn tail_returns_whole_lines() {
     assert!(bad.is_err_and(|e| e.kind() == io::ErrorKind::InvalidInput));
 }
 
+/// At a byte-aligned boundary the first line is already whole. Crossing that
+/// boundary by one byte must not return a partial Unicode character or CRLF.
+#[test]
+fn tail_keeps_a_complete_first_line_at_the_limit() {
+    let tmp = TempDir::new("tail-boundary");
+    let file = LogFile::engine("xray");
+    let path = tmp.path().join(file.file_name());
+    for (prefix, line) in [("old\n", "new\n"), ("old\r\n", "Ж\r\n"), ("a\n", "x")] {
+        let text = format!("{prefix}{line}");
+        fs::write(&path, &text).expect("fixture");
+        for limit in [line.len(), line.len() + 1] {
+            let snap = tail(tmp.path(), &file, limit).unwrap();
+            assert!(snap.exists && snap.truncated);
+            assert_eq!(snap.content, line);
+            assert_eq!(snap.size, text.len() as u64);
+            let rows = tail_lines(tmp.path(), &file, limit).unwrap();
+            assert_eq!(rows.lines.len(), 1);
+            assert_eq!(rows.lines[0].offset, prefix.len() as u64);
+            assert_eq!(rows.lines[0].text, line.trim_end());
+        }
+        for limit in [0, line.len() - 1] {
+            let snap = tail(tmp.path(), &file, limit).unwrap();
+            assert!(snap.exists && snap.truncated && snap.content.is_empty());
+            assert!(
+                tail_lines(tmp.path(), &file, limit)
+                    .unwrap()
+                    .lines
+                    .is_empty()
+            );
+        }
+        assert_eq!(tail(tmp.path(), &file, text.len()).unwrap().content, text);
+    }
+    fs::write(&path, "").unwrap();
+    let empty = tail(tmp.path(), &file, 0).unwrap();
+    assert!(empty.exists && !empty.truncated && empty.content.is_empty());
+}
+
 /// p-logs: a line keeps its offset across re-reads (the viewer's row key), the cut first line
 /// moves the start, CRLF and blank lines are handled.
 #[test]

@@ -339,11 +339,16 @@ fn tail_bytes(dir: &Path, file: &LogFile, max_bytes: usize) -> io::Result<RawTai
     let size = handle.metadata()?.len();
     let limit = max_bytes.min(TAIL_MAX_BYTES) as u64;
     let mut start = size.saturating_sub(limit);
+    let look_behind = start > 0 && limit > 0;
+    if look_behind {
+        // Include the preceding byte. When it is LF the first line in the
+        // requested window is whole; otherwise discard only its partial prefix.
+        start -= 1;
+    }
     handle.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
-    handle.take(limit).read_to_end(&mut bytes)?;
-    if start > 0 {
-        // The read began inside a line: drop that partial first line.
+    handle.take(size - start).read_to_end(&mut bytes)?;
+    if look_behind {
         let cut = bytes
             .iter()
             .position(|&b| b == b'\n')
