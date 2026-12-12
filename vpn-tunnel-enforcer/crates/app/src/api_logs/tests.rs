@@ -335,3 +335,78 @@ fn a_paused_service_is_said_as_such() {
     let stopped = sources::service_tail(ServiceAnswer::Stopped);
     assert!(!stopped.exists && stopped.lines.is_empty());
 }
+
+/// The only write happens after the first projection but before Tokio can poll
+/// the spawned task. No later event should be needed to see it.
+#[tokio::test(start_paused = true)]
+async fn a_journal_event_before_the_first_pump_poll_reaches_the_log() {
+    use crate::svc_journal::{Tone, Topic, record};
+    let dir = TempDir::new("logs-early-journal");
+    let backend = backend(&dir, FakeTunnel::new(false));
+    let api = start(&backend, ServiceAnswer::NotInstalled);
+    let mut rx = api.snapshot();
+    assert_eq!(count(&rx.borrow().events), 0);
+    record(
+        &backend.dirs.root,
+        Topic::Other,
+        Tone::Info,
+        Msg::new("test.early"),
+        None,
+    );
+    wait(&mut rx, |s| count(&s.events) == 1).await;
+    backend.shutdown.cancel();
+}
+
+/// No log was opened while connected, so only the persisted session can tell
+/// us where to look. A later entry can have an earlier start after a clock reset.
+#[tokio::test(start_paused = true)]
+async fn idle_engine_log_follows_the_last_finished_session_without_a_live_read() {
+    let dir = TempDir::new("logs-idle-location");
+    let backend = backend(&dir, FakeTunnel::new(false));
+    let api = start(&backend, ServiceAnswer::NotInstalled);
+    let stop = || SessionOutcome::new(OutcomeKind::UserStop, Evidence::default());
+    backend
+        .history
+        .add(new_entry("First", stop()))
+        .expect("tun");
+    assert_eq!(api.engine_place(), (false, TailNote::TunnelSession));
+    let mut proxy = new_entry("Second", stop());
+    proxy.route = Route::SoftEnv;
+    proxy.mode = SessionMode::Soft;
+    proxy.started_at -= 90_000;
+    proxy.ended_at -= 90_000;
+    backend.history.add(proxy).expect("proxy");
+    assert_eq!(api.engine_place(), (false, TailNote::ProxySession));
+    backend.shutdown.cancel();
+}
+
+/// This string is rendered by the API (the headline beside it is a Msg).
+/// Changing the language alone must not leave a duplicate in the old language.
+#[tokio::test(start_paused = true)]
+async fn history_details_follow_the_language_without_a_new_session() {
+    vpnte_base::i18n::init(&crate::svc_core::locale_layers());
+    let dir = TempDir::new("logs-locale");
+    let backend = backend(&dir, FakeTunnel::new(false));
+    backend
+        .settings
+        .update(|s| s.locale = Some(Lang::En))
+        .expect("en");
+    let stop = SessionOutcome::new(OutcomeKind::UserStop, Evidence::default());
+    let entry = backend.history.add(new_entry("Test", stop)).expect("row");
+    let api = start(&backend, ServiceAnswer::NotInstalled);
+    let mut rx = api.snapshot();
+    let shown = |s: &ui::LogsSnapshot| match &s.history {
+        Load::Ready(rows) => rows.first().and_then(|r| r.error_message.clone()),
+        _ => None,
+    };
+    let en = rows::row(&entry, Lang::En).error_message;
+    let ru = rows::row(&entry, Lang::Ru).error_message;
+    assert_ne!(en, ru);
+    assert_eq!(shown(&rx.borrow()), en);
+    backend
+        .settings
+        .update(|s| s.locale = Some(Lang::Ru))
+        .expect("ru");
+    wait(&mut rx, |s| shown(s) == ru).await;
+    backend.shutdown.cancel();
+}

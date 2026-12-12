@@ -8,7 +8,7 @@ use vpnte_core::logging::{self, LogFile};
 use vpnte_service::pipe::client::{CallError, Client, ServerCheck};
 use vpnte_service::proto::{EngineLog, ErrorCode, Reply, Request, ServiceLogWire};
 use vpnte_tunnel::api::CaptureKind;
-use vpnte_tunnel::history::{Entry, Route};
+use vpnte_tunnel::history::{History, Route};
 use vpnte_ui::logs::{LogTail, TailLine, TailNote, XraySlot};
 
 use crate::boot::service::Presence;
@@ -125,14 +125,17 @@ pub fn engine_place(capture: Option<CaptureKind>, service: bool) -> (bool, TailN
     }
 }
 
-/// The capture of the newest stored session (before this app saw one run).
-pub fn last_capture(entries: &[Entry]) -> Option<CaptureKind> {
-    let newest = entries.iter().max_by_key(|e| e.started_at)?;
-    match newest.provenance.as_ref()?.route {
-        Route::Tun => Some(CaptureKind::Tun),
-        Route::SoftEnv => Some(CaptureKind::Proxy),
-        Route::Unconfirmed => None,
-    }
+/// History is appended oldest first. A wall-clock rollback must not make
+/// an older entry the most recent one; no need to clone the entire list.
+pub fn last_capture(history: &History) -> Option<CaptureKind> {
+    history.store().read(|doc| {
+        let newest = doc.entries.back()?;
+        match newest.provenance.as_ref()?.route {
+            Route::Tun => Some(CaptureKind::Tun),
+            Route::SoftEnv => Some(CaptureKind::Proxy),
+            Route::Unconfirmed => None,
+        }
+    })
 }
 
 /// What the service answered to `ServiceLog`.

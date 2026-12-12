@@ -45,8 +45,17 @@ struct Shared {
     journal: Arc<Journal>,
     folders: Folders,
     snapshot: watch::Sender<LogsSnapshot>,
-    /// The capture of the session this app saw run last (the engine log to show while idle).
-    last_capture: Mutex<Option<CaptureKind>>,
+    /// Serializes reload and follow, so an older projection cannot win.
+    publishing: Mutex<()>,
+    /// The engine log to show while idle.
+    last_capture: Mutex<LastCapture>,
+}
+
+/// The last observed capture, invalidated when another session finishes
+/// even if the user never visited the log while that session was active.
+struct LastCapture {
+    history: watch::Receiver<u64>,
+    capture: Option<CaptureKind>,
 }
 
 impl LogsService {
@@ -67,15 +76,18 @@ impl LogsService {
         let journal = Journal::open(&backend.dirs.root);
         journal.seed(&backend.history.list());
         svc_journal::spawn_feeds(journal.clone(), &backend);
-        let last = sources::last_capture(&backend.history.list());
+        let last = LastCapture {
+            history: backend.history.subscribe(),
+            capture: sources::last_capture(&backend.history),
+        };
         let shared = Arc::new(Shared {
             snapshot: watch::Sender::new(LogsSnapshot::default()),
+            publishing: Mutex::new(()),
             last_capture: Mutex::new(last),
             journal,
             folders,
             backend,
         });
-        publish(&shared);
         tokio::spawn(pump(shared.clone()));
         Self {
             shared,
@@ -84,25 +96,38 @@ impl LogsService {
     }
 }
 
-/// Re-projects on every change of the history (a session ended, a clear, an import) or of the
-/// journal (an event, a clear).
-async fn pump(shared: Arc<Shared>) {
+/// Subscribe before projecting, not at the spawned task's first poll.
+/// Technical history messages are strings rendered in the current language;
+/// refresh them on a locale switch, not on unrelated settings writes.
+fn pump(shared: Arc<Shared>) -> impl Future<Output = ()> {
     let mut history = shared.backend.history.subscribe();
     let mut journal = shared.journal.subscribe();
+    let mut settings = shared.backend.settings.subscribe();
+    let mut lang = shared.backend.lang();
     let shutdown = shared.backend.shutdown.clone();
-    loop {
-        tokio::select! {
-            () = shutdown.cancelled() => break,
-            changed = history.changed() => if changed.is_err() { break },
-            changed = journal.changed() => if changed.is_err() { break },
+    publish(&shared);
+    async move {
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                changed = history.changed() => if changed.is_err() { break },
+                changed = journal.changed() => if changed.is_err() { break },
+                changed = settings.changed() => {
+                    if changed.is_err() { break; }
+                    let next = shared.backend.lang();
+                    if next == lang { continue; }
+                    lang = next;
+                }
+            }
+            publish(&shared);
         }
-        publish(&shared);
     }
 }
 
 /// The rows as stored, or why they could not be read (a file held open or denied at start
 /// stays unreadable for this session; the next start reads it again).
 fn publish(shared: &Shared) {
+    let _one = shared.publishing.lock();
     let history = &shared.backend.history;
     let rows = match history.store().mode() {
         Mode::ReadOnly(ReadOnlyReason::Unreadable) => Load::Failed(UiError {
@@ -268,10 +293,14 @@ impl LogsService {
         };
         let capture = {
             let mut last = shared.last_capture.lock();
-            if running.is_some() {
-                *last = running;
+            if last.history.has_changed().unwrap_or(false) {
+                last.history.mark_unchanged();
+                if let Some(capture) = sources::last_capture(&shared.backend.history) {
+                    last.capture = Some(capture);
+                }
             }
-            *last
+            last.capture = running.or(last.capture);
+            last.capture
         };
         engine_place(capture, service)
     }
