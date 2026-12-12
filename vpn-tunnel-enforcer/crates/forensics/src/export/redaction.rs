@@ -49,6 +49,54 @@ const HOST_ALLOWLIST: [&str; 2] = ["localhost", "localhost.localdomain"];
 /// Replacement for a user name.
 pub(super) const USER: &str = "<user>";
 
+// Match the bare endpoint forms kept by probes::diagnostics::checks::proxy.
+// An older WinHTTP/WinINet snapshot can also contain scheme-less credentials,
+// a file PAC path or a complete localized netsh dump. None can safely be
+// treated as plain text, and redacting only URL-shaped substrings is not enough.
+static PROXY_ENDPOINT: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?i)^(?:(?:http|https|ftp|socks|socks5)=)?(?:[a-z0-9._-]+|\[[a-f0-9:]+\]):[0-9]{1,5}$")
+});
+
+fn endpoint_list(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| {
+        !s.chars().any(char::is_control)
+            && s.split(';')
+                .all(|item| PROXY_ENDPOINT.is_match(item.trim()))
+    })
+}
+
+/// Only these historical snapshot fields, not arbitrary "server" or "address"
+/// fields in diagnostic data. Preserve direct access (null), unreadable
+/// markers, flags and bare endpoints, then still apply normal Data redaction.
+fn scrub_snapshot_proxy(key: &str, value: &mut Value) {
+    if key.eq_ignore_ascii_case("wininetProxy") {
+        if let Some(fields) = value.as_object_mut() {
+            for (field, raw) in fields {
+                if !raw.is_null()
+                    && (field.eq_ignore_ascii_case("autoConfigUrl")
+                        || (field.eq_ignore_ascii_case("proxyServer") && !endpoint_list(raw)))
+                {
+                    *raw = Value::String(REDACTED.to_owned());
+                }
+            }
+            return;
+        }
+    } else if key.eq_ignore_ascii_case("winhttpProxy") {
+        if endpoint_list(value) {
+            return;
+        }
+    } else if !key.eq_ignore_ascii_case("netshWinhttp") {
+        return;
+    }
+    if !value.is_null()
+        && !value
+            .as_object()
+            .is_some_and(|m| m.len() == 1 && m.get("error").is_some_and(|v| v == "unreadable"))
+    {
+        *value = Value::String(REDACTED.to_owned());
+    }
+}
+
 /// One redactor per archive: host tokens are stable across all its files and live only in
 /// memory (never shared between exports).
 pub(super) struct Redactor {
@@ -117,6 +165,9 @@ impl Redactor {
             Value::Array(items) => items.iter_mut().for_each(|x| self.json(x, policy)),
             Value::Object(map) => {
                 for (key, value) in map.iter_mut() {
+                    if policy == Policy::Data {
+                        scrub_snapshot_proxy(key, value);
+                    }
                     let secret = match policy {
                         Policy::Config => redact::is_secret_key(key),
                         _ => redact::is_secret_field(key),

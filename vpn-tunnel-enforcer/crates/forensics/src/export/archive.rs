@@ -288,9 +288,18 @@ impl Archive {
             let mut bytes = Vec::new();
             (&mut file).take(size).read_to_end(&mut bytes)?;
             self.check()?;
-            if let Ok(v) = serde_json::from_slice::<Value>(crate::strip_bom(&bytes)) {
+            let snapshot = policy == Policy::Data && name.starts_with("snapshots/");
+            if let Ok(v) = serde_json::from_slice::<Value>(crate::strip_bom(&bytes))
+                && (!snapshot || v.is_object())
+            {
                 self.json(name, v, policy)?;
                 return Ok(true);
+            }
+            // A torn snapshot cannot be walked by field. A fallback to plain
+            // text could expose the old WinHTTP/WinINet proxy or PAC contents.
+            if snapshot {
+                self.exclude(name, "invalid-snapshot")?;
+                return Ok(false);
             }
             // Preserve the damaged-text diagnostics contract for malformed JSON.
             file.rewind()?;

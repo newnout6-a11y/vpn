@@ -684,6 +684,144 @@ mod ops {
         (req, rx)
     }
 
+    // Old on-disk snapshots can predate the current endpoint-only projection.
+    // These are files, not a read of the user's proxy, registry or adapters.
+    fn proxy_snapshots(root: &std::path::Path) {
+        use serde_json::json;
+        let legacy = json!({
+            "winhttpProxy": "http=proxy.test:8080;https=name:LAB-WINHTTP@proxy.test:3128",
+            "wininetProxy": {
+                "proxyServer": "name:LAB-WININET@127.0.0.1:1080",
+                "autoConfigUrl": "file:///D:/LAB-PAC/client.pac",
+                "proxyEnable": true, "autoDetect": false
+            },
+            "netshWinhttp": "Proxy Server(s) : name:LAB-NETSH@proxy.test:8080",
+            "routesV4": [{"address": "192.168.1.1", "metric": 10}]
+        });
+        let valid = json!({
+            "winhttpProxy": "[::1]:8080",
+            "wininetProxy": {
+                "proxyServer": "http=127.0.0.1:1080;https=proxy.test:3128",
+                "autoConfigUrl": null, "proxyEnable": false
+            }
+        });
+        let unavailable = json!({
+            "winhttpProxy": null, "wininetProxy": {"error":"unreadable"}
+        });
+        for (name, value) in [
+            ("old.json", legacy),
+            ("valid.json", valid),
+            ("unavailable.json", unavailable),
+            (
+                "not-an-object.json",
+                json!("name:LAB-SCALAR@proxy.test:1080"),
+            ),
+            (
+                "variants.json",
+                json!({
+                    "WinINetProxy":{"AutoConfigURL":"http://w/LAB-P","ProxyServer":"[::1]:8080;\r\nLAB-LINE"},
+                    "WinHTTPProxy":{"error":"unreadable"}
+                }),
+            ),
+        ] {
+            std::fs::write(root.join(name), value.to_string()).unwrap();
+        }
+        std::fs::write(
+            root.join("torn.json"),
+            br#"{"winhttpProxy":"name:LAB-TORN@host:80"#,
+        )
+        .unwrap();
+    }
+
+    fn check_proxy_snapshots(entries: &[(String, String)]) {
+        use serde_json::{Value, json};
+        let leaked: Vec<_> = [
+            "LAB-WINHTTP",
+            "LAB-WININET",
+            "LAB-PAC",
+            "LAB-NETSH",
+            "LAB-TORN",
+            "LAB-SCALAR",
+            "LAB-LINE",
+            "w/LAB-P",
+        ]
+        .into_iter()
+        .filter(|m| entries.iter().any(|(_, text)| text.contains(m)))
+        .collect();
+        assert!(leaked.is_empty(), "unexpected fixture markers: {leaked:?}");
+        let load = |name: &str| -> Value {
+            serde_json::from_str(super::archive::entry(entries, name)).unwrap()
+        };
+        let old = load("snapshots/old.json");
+        assert_eq!(old["winhttpProxy"], "<redacted>");
+        assert_eq!(old["netshWinhttp"], "<redacted>");
+        assert_eq!(
+            old["wininetProxy"],
+            json!({
+                "proxyServer":"<redacted>", "autoConfigUrl":"<redacted>",
+                "proxyEnable":true, "autoDetect":false
+            })
+        );
+        assert_eq!(old["routesV4"][0]["address"], "192.168.1.1");
+        let valid = load("snapshots/valid.json");
+        assert_eq!(valid["winhttpProxy"], "[::1]:8080");
+        assert_eq!(
+            valid["wininetProxy"]["proxyServer"],
+            "http=127.0.0.1:1080;https=proxy.test:3128"
+        );
+        assert!(valid["wininetProxy"]["autoConfigUrl"].is_null());
+        assert_eq!(
+            load("snapshots/unavailable.json"),
+            json!({"winhttpProxy":null,"wininetProxy":{"error":"unreadable"}})
+        );
+        assert!(entries.iter().all(|(n, _)| n != "snapshots/torn.json"));
+        assert!(
+            entries
+                .iter()
+                .all(|(n, _)| n != "snapshots/not-an-object.json")
+        );
+        assert_eq!(
+            load("snapshots/variants.json")["WinHTTPProxy"],
+            json!({"error":"unreadable"})
+        );
+        assert!(
+            super::archive::entry(entries, "snapshots/torn.json.excluded.txt")
+                .contains("invalid-snapshot")
+        );
+    }
+
+    #[tokio::test]
+    async fn old_proxy_snapshots_are_scrubbed_in_the_committed_archive() {
+        let tmp = TempDir::new("exp-proxy-snap");
+        let dir = tmp.path().join("snapshots");
+        std::fs::create_dir(&dir).unwrap();
+        proxy_snapshots(&dir);
+        let original = std::fs::read(dir.join("old.json")).unwrap();
+        let dest = tmp.path().join("diag.zip");
+        let inputs = ExportInputs {
+            snapshots_dir: Some(dir.clone()),
+            user_name: Some("lab-user".into()),
+            ..Default::default()
+        };
+        let (req, _rx) = request(&dest, inputs);
+        let result = export(&OperationRegistry::new(), req).await.unwrap();
+        let entries = read_zip(&dest);
+        check_proxy_snapshots(&entries);
+        let manifest: serde_json::Value =
+            serde_json::from_str(super::archive::entry(&entries, "diagnostics-manifest.json"))
+                .unwrap();
+        assert!(
+            manifest["excluded"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["name"] == "snapshots/torn.json" && e["reason"] == "invalid-snapshot")
+        );
+        assert!(result.excluded.iter().any(|n| n == "snapshots/torn.json"));
+        assert!(std::fs::read(dir.join("old.json")).unwrap() == original);
+        assert_eq!(partials(tmp.path()), 0);
+    }
+
     /// AT-00-003 success path: the archive replaces the destination whole, progress reaches the
     /// last stage, no partial file remains.
     #[tokio::test]
