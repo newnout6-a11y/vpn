@@ -1,5 +1,5 @@
-//! Network identity: which physical network the PC is on, as one canonical text that is HMAC'd
-//! before use and never logged (privacy rule of spec §3.4).
+//! Network identity: which physical network the PC is on, as one canonical text that is never
+//! logged (privacy rule of spec §3.4).
 //!
 //! Per physical adapter (winnet's "physical" predicate: Up, hardware-backed, burned-in MAC, not a
 //! TUN / VPN / Hyper-V / VMware / VirtualBox / Bluetooth device — fixes A8): GUID, burned-in MAC,
@@ -18,7 +18,7 @@ use vpnte_winnet::adapters::{self, Adapter};
 const READ_LIMIT: Duration = Duration::from_secs(3);
 
 /// Canonical identity text of the current network. Sensitive (adapter GUIDs, MACs, gateways): it
-/// is only ever fed into an HMAC.
+/// feeds the learning HMAC and the separate hashed network tag, never diagnostics.
 #[derive(Clone, PartialEq, Eq)]
 pub struct NetworkSnapshot(String);
 
@@ -43,7 +43,7 @@ impl fmt::Debug for NetworkSnapshot {
 }
 
 /// One physical adapter's share of the identity.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct IdentityRow {
     pub guid: String,
     pub mac: String,
@@ -51,6 +51,12 @@ pub struct IdentityRow {
     pub prefixes: Vec<String>,
     /// `ip` or `ip@mac`, sorted.
     pub gateways: Vec<String>,
+}
+
+impl fmt::Debug for IdentityRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("IdentityRow(..)")
+    }
 }
 
 impl IdentityRow {

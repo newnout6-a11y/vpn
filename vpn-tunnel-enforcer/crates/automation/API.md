@@ -280,6 +280,7 @@ pub struct ProfileView {                               // never logged: the outb
     pub id: String,
     pub outbound: Value,                               // emit_singbox with EmitPolicy::default(); chain = array
     pub client_device: Option<ClientDevice>, pub client_fingerprint: Option<String>, pub engine: Engine,
+    pub tls_compat_applies: bool,                     // Debug of the whole view is redacted
 }
 pub struct Sibling { pub profile: ProfileView, pub latency_ms: Option<u32> }
 pub struct Capabilities { pub tls: bool, pub mtu: bool, pub external: bool, pub reason: Option<Msg> }
@@ -332,6 +333,7 @@ impl Learning { pub fn open(store: Arc<Store<AdaptiveDoc>>) -> Self; pub fn enab
 // adaptive::identity — the physical network, without names or addresses in clear
 pub struct NetworkSnapshot;                            // Debug "NetworkSnapshot(..)"
 impl NetworkSnapshot { pub fn from_rows(rows: Vec<IdentityRow>) -> Option<Self>; }
+/// Debug "IdentityRow(..)", like the snapshot above.
 pub struct IdentityRow { pub guid: String, pub mac: String, pub prefixes: Vec<String>, pub gateways: Vec<String> }
 pub fn rows(adapters: &[Adapter], gateway_mac: impl Fn(u64, IpAddr) -> Option<String>) -> Vec<IdentityRow>;
 pub async fn read() -> Option<NetworkSnapshot>;       // Win32 on the blocking pool, ≤ 3 s, unelevated

@@ -16,6 +16,8 @@ pub mod reaction;
 mod window;
 
 #[cfg(test)]
+mod privacy;
+#[cfg(test)]
 mod tests;
 
 use std::future::Future;
@@ -37,7 +39,7 @@ pub const MAX_SIBLINGS: usize = 2;
 
 /// What adaptive bypass needs to know about a server profile; the app fills it from
 /// `vpnte_profiles` (never logged: the outbound carries credentials).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ProfileView {
     pub id: String,
     /// The outbound as `emit_singbox` produces it with `EmitPolicy::default()` (a chain is a JSON
@@ -55,6 +57,13 @@ pub struct ProfileView {
     /// key's own value or the user's choice wins over the app default), so that step would be a
     /// restart into the very same handshake (twire-b2).
     pub tls_compat_applies: bool,
+}
+
+// Even a wrapper's derived Debug must not print an outbound or profile ID.
+impl std::fmt::Debug for ProfileView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProfileView(..)")
+    }
 }
 
 /// A sibling candidate: a usable profile of the active profile's group (enabled, not archived,
