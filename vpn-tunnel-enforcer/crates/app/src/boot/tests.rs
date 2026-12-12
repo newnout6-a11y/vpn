@@ -4,6 +4,8 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 
 use serde_json::Value;
+use vpnte_core::settings::Settings;
+use vpnte_core::store::Store;
 use vpnte_winnet::single_instance::{Command, InstanceNames};
 
 use super::*;
