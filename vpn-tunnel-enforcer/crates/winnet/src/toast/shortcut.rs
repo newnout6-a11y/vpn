@@ -122,6 +122,13 @@ fn read_link(path: &Path) -> windows::core::Result<Shortcut> {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         link.cast::<IPersistFile>()?
             .Load(&HSTRING::from(path.as_os_str()), STGM_READ)?;
+        link_fields(&link)
+    }
+}
+
+fn link_fields(link: &IShellLinkW) -> windows::core::Result<Shortcut> {
+    // SAFETY: live shell link on this COM thread, buffers outlive each call.
+    unsafe {
         let mut buf = vec![0u16; 32_768];
         link.GetPath(&mut buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)?;
         let target = PathBuf::from(OsString::from_wide(win::until_nul(&buf)));
@@ -172,50 +179,103 @@ fn lpwstr_variant(text: &str) -> windows::core::Result<Variant> {
     }))
 }
 
-/// Deletes `<programs_dir>\Electron.lnk` when it still points into a `node_modules` Electron
-/// dist: old dev builds made Electron stamp that shortcut with the production AUMID, and the
-/// installed app's taskbar button then showed the Electron atom. A user's own `Electron.lnk`
-/// pointing anywhere else is never touched. `Ok(true)` when it deleted the shortcut.
+/// Delete only a verified VPNTE development shortcut. An arbitrary Electron
+/// shortcut can mention the executable in its description, arguments or icon;
+/// neither those fields nor a byte-pattern match prove ownership.
 pub fn remove_hijacking_dev_shortcut(programs_dir: &Path) -> AppResult<bool> {
+    use std::io::Read;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_GENERIC_READ, FILE_SHARE_READ, FileDispositionInfo, SetFileInformationByHandle,
+    };
+
+    // Never follow a redirected .lnk or remove a different file that was
+    // renamed over the one we checked. An open writer/deleter means retry
+    // next start; there is no need to change permissions or force deletion.
+    const MAX_LINK: u64 = 1024 * 1024;
     let path = programs_dir.join("Electron.lnk");
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .access_mode(FILE_GENERIC_READ.0 | DELETE.0)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(&path)
+    {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.into()),
     };
-    if !is_dev_electron_link(&bytes) {
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        || meta.len() > MAX_LINK
+    {
         return Ok(false);
     }
-    let removed = remove_shortcut(&path)?;
-    if removed {
-        tracing::info!("removed a stale dev Electron.lnk that hijacked the taskbar icon");
+    let mut bytes = Vec::new();
+    (&file).take(MAX_LINK + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != meta.len() || !bytes.starts_with(&0x4cu32.to_le_bytes()) {
+        return Ok(false);
     }
-    Ok(removed)
+    let _com = Com::enter(Apartment::Sta);
+    let sc = read_link_stream(&bytes).map_err(AppError::internal)?;
+    if !is_our_dev_shortcut(&sc) {
+        return Ok(false);
+    }
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the same open file we just inspected was opened with DELETE.
+    // The info structure lives for the whole call. No path is reopened.
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            (&raw const disposition).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    }
+    .map_err(|e| AppError::new(win::error_kind(&e)).with_source(e))?;
+    drop(file);
+    tracing::info!("removed a stale dev Electron.lnk that hijacked the taskbar icon");
+    Ok(true)
 }
 
-/// A `.lnk` keeps its target as UTF-16LE and often as ANSI too: search both decodings (UTF-16 at
-/// both byte alignments, since the string may start at an odd offset).
-fn is_dev_electron_link(bytes: &[u8]) -> bool {
-    let wide = |skip: usize| {
-        let units: Vec<u16> = bytes[skip.min(bytes.len())..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&pair| u16::from_le_bytes(pair))
-            .collect();
-        String::from_utf16_lossy(&units)
-    };
-    let latin1: String = bytes.iter().map(|&b| char::from(b)).collect();
-    [wide(0), wide(1), latin1]
-        .iter()
-        .any(|text| mentions_dev_electron(text))
+fn read_link_stream(bytes: &[u8]) -> windows::core::Result<Shortcut> {
+    use windows::Win32::Foundation::E_OUTOFMEMORY;
+    use windows::Win32::System::Com::IPersistStream;
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+    // SAFETY: the bounded input outlives the stream. Read the stored fields
+    // only; do not Resolve the target, launch it or open a second file.
+    unsafe {
+        let stream = SHCreateMemStream(Some(bytes))
+            .ok_or_else(|| windows::core::Error::from_hresult(E_OUTOFMEMORY))?;
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        link.cast::<IPersistStream>()?.Load(&stream)?;
+        link_fields(&link)
+    }
 }
 
-/// `node_modules[\/]electron[\/]dist[\/]electron.exe`, case-insensitive.
-fn mentions_dev_electron(text: &str) -> bool {
-    text.to_ascii_lowercase()
-        .replace('/', "\\")
-        .contains(r"node_modules\electron\dist\electron.exe")
+fn is_our_dev_shortcut(sc: &Shortcut) -> bool {
+    use std::path::{Component, Prefix};
+
+    if !matches!(sc.aumid.as_str(), super::AUMID | super::DEV_AUMID) || !sc.target.is_absolute() {
+        return false;
+    }
+    let mut parts = sc.target.components();
+    if !matches!(parts.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        || parts.next() != Some(Component::RootDir)
+    {
+        return false;
+    }
+    for expected in ["electron.exe", "dist", "electron", "node_modules"] {
+        if !matches!(parts.next_back(), Some(Component::Normal(s)) if s.eq_ignore_ascii_case(expected))
+        {
+            return false;
+        }
+    }
+    parts.all(|part| matches!(part, Component::Normal(_)))
 }
 
 #[cfg(test)]
@@ -308,25 +368,48 @@ mod tests {
         assert!(!link.exists());
     }
 
-    fn utf16(text: &str) -> Vec<u8> {
-        text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    #[test]
+    fn dev_electron_target_requires_our_identity_and_exact_local_path() {
+        let mut sc = dev_shortcut(PathBuf::from(
+            r"C:\proj\node_modules\electron\dist\electron.exe",
+        ));
+        assert!(is_our_dev_shortcut(&sc));
+        sc.aumid = AUMID.into();
+        sc.target = PathBuf::from("c:/p/NODE_MODULES/Electron/dist/ELECTRON.EXE");
+        assert!(is_our_dev_shortcut(&sc));
+        for other in ["other.editor", ""] {
+            sc.aumid = other.into();
+            assert!(!is_our_dev_shortcut(&sc));
+        }
+        sc.aumid = DEV_AUMID.into();
+        sc.description = sc.target.to_string_lossy().into_owned();
+        sc.args = sc.description.clone();
+        for path in [
+            r"C:\Program Files\Some Electron App\app.exe",
+            r"C:\proj\other-node_modules\electron\dist\electron.exe",
+            r"C:\proj\node_modules\electron\dist\electron.exe.bak",
+            r"node_modules\electron\dist\electron.exe",
+            r"\\share\apps\node_modules\electron\dist\electron.exe",
+        ] {
+            sc.target = PathBuf::from(path);
+            assert!(!is_our_dev_shortcut(&sc));
+        }
     }
 
-    /// AT-00-004 (taskbarIdentity): the target path may sit in the bytes as UTF-16LE or ANSI.
     #[test]
-    fn dev_electron_target_is_found_in_either_encoding() {
-        let dev = r"C:\proj\node_modules\electron\dist\electron.exe";
-        let mut odd = vec![0x4c];
-        odd.extend(utf16(dev));
-        for bytes in [utf16(dev), dev.as_bytes().to_vec(), odd] {
-            assert!(is_dev_electron_link(&bytes));
-        }
-        assert!(mentions_dev_electron(
-            "c:/p/NODE_MODULES/Electron/dist/ELECTRON.EXE"
-        ));
-        let user = r"C:\Program Files\Some Electron App\app.exe";
-        assert!(!is_dev_electron_link(&utf16(user)));
-        assert!(!is_dev_electron_link(user.as_bytes()));
+    fn a_path_in_arbitrary_bytes_is_never_an_owned_shortcut() {
+        let dir = TempDir::new("other-lnk");
+        let file = dir.path().join("Electron.lnk");
+        let text = br"C:\proj\node_modules\electron\dist\electron.exe";
+        std::fs::write(&file, text).unwrap();
+        assert!(!remove_hijacking_dev_shortcut(dir.path()).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), text);
+        std::fs::File::create(&file)
+            .unwrap()
+            .set_len(1024 * 1024 + 1)
+            .unwrap();
+        assert!(!remove_hijacking_dev_shortcut(dir.path()).unwrap());
+        assert!(file.exists());
     }
 
     /// AT-00-004 (taskbarIdentity): a dev Electron.lnk is deleted, a user's one stays, and an
@@ -344,7 +427,16 @@ mod tests {
         assert!(remove_hijacking_dev_shortcut(dir.path()).unwrap());
         assert!(!electron.exists());
 
-        let user = dev_shortcut(PathBuf::from(r"C:\Program Files\Some Electron App\app.exe"));
+        let other = Shortcut {
+            aumid: "other.editor".into(),
+            ..dev.clone()
+        };
+        ensure_shortcut(&electron, &other).unwrap();
+        assert!(!remove_hijacking_dev_shortcut(dir.path()).unwrap());
+        assert_eq!(read_shortcut(&electron).unwrap(), other);
+
+        let mut user = dev_shortcut(PathBuf::from(r"C:\Program Files\Some Electron App\app.exe"));
+        user.description = dev.target.to_string_lossy().into_owned();
         ensure_shortcut(&electron, &user).unwrap();
         assert!(!remove_hijacking_dev_shortcut(dir.path()).unwrap());
         assert!(electron.exists());
