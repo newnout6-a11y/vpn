@@ -2,7 +2,7 @@
 //! for `demo_settings` and the CDP checks. Scenes: `default` (connected Direct VPN), `fresh`
 //! (defaults, no session), `blocked` (Windows blocks notifications), `failures` (save, strict
 //! level, DNS switch, rotation and config apply fail; rule lists stale).
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -24,8 +24,10 @@ pub struct DemoSettingsApi {
     notifications: watch::Sender<NotificationsView>,
     failures: bool,
     picked_domains: Cell<bool>,
-    picked_config: RefCell<Option<ImportPreview>>,
+    picked_config: Cell<Option<(u64, tokio::time::Instant)>>,
     next_id: Cell<u64>,
+    #[cfg(test)]
+    pub(super) cancel_next_config_apply: Cell<bool>,
 }
 
 async fn pause(ms: u64) {
@@ -330,15 +332,35 @@ impl DemoSettingsApi {
             notifications: watch::Sender::new(notifications),
             failures,
             picked_domains: Cell::new(false),
-            picked_config: RefCell::new(None),
+            picked_config: Cell::new(None),
             next_id: Cell::new(100),
+            #[cfg(test)]
+            cancel_next_config_apply: Cell::new(false),
         })
     }
 
-    fn id(&self, prefix: &str) -> String {
+    #[cfg(test)]
+    pub(super) fn has_config_preview(&self) -> bool {
+        self.picked_config.get().is_some()
+    }
+
+    fn take_config(&self, id: u64) -> Option<tokio::time::Instant> {
+        let (current, picked) = self.picked_config.get()?;
+        if id != current {
+            return None;
+        }
+        self.picked_config.set(None);
+        Some(picked)
+    }
+
+    fn next_number(&self) -> u64 {
         let n = self.next_id.get() + 1;
         self.next_id.set(n);
-        format!("{prefix}-{n}")
+        n
+    }
+
+    fn id(&self, prefix: &str) -> String {
+        format!("{prefix}-{}", self.next_number())
     }
 
     /// The live settings (for tests of the fake itself).

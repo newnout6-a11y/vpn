@@ -743,8 +743,8 @@ pub trait SettingsApi: 'static {     // root component SettingsPage; a dismissed
     async fn open_windows_notification_settings(&self) -> AppResult<()>;
     async fn export_config(&self, mode: ExportMode) -> AppResult<()>;      // WithSecrets: consent dialog first
     async fn pick_config_import(&self) -> AppResult<Option<ImportPreview>>;
-    async fn apply_config_import(&self, sections: Vec<ConfigSection>, mode: ImportMode) -> AppResult<()>;
-    async fn discard_config_import(&self);
+    async fn apply_config_import(&self, id: u64, sections: Vec<ConfigSection>, mode: ImportMode) -> AppResult<()>;
+    fn discard_config_import(&self, id: u64);
 }
 pub struct SettingsState { settings: SettingsView, locale: Option<Lang>, active_theme_id: String,
     themes: Vec<ThemeChoice>, autostart, location_privacy, proxy_credentials_saved, capture_consent_given: bool,
@@ -774,7 +774,11 @@ choice, so a click on «Нет» always stores an explicit Off), `DnsView`, `Dom
 `overrides: Option<SmartRoute>`: Smart RU's own route where the user's rule sends the site the other
 way; the row says so in one line) (+ import preview /
 report), `NotificationsView` (+ `NotificationChange`, `NotifyEvent`, `NotifyMethod`), config
-transfer `ExportMode`, `ImportMode`, `ConfigSection`, `ImportPreview`. Ranges: `CHECK_INTERVAL_SECS`,
+transfer `ExportMode`, `ImportMode`, `ConfigSection`, `ImportPreview`. Each successful file pick
+returns a fresh `ImportPreview.id: u64`, even for the same file. Dismissing a picker leaves the
+old preview intact. Apply consumes that id once, even on failure or cancellation. A stale or
+expired (10 min) id returns `Conflict` without taking a newer file. Cancel and unmount discard
+only their own id synchronously; discarding a stale id is a no-op. Ranges: `CHECK_INTERVAL_SECS`,
 `CAPTURE_MAX_MB`, `CAPTURE_QUOTA_MB`, `ROTATION_INTERVAL_MIN`. Demo: `settings::demo::DemoSettingsApi`.
 
 App duties: feed the Shell's `advanced` signal from the saved `advanced_mode`; `smart_ru_auto_update`

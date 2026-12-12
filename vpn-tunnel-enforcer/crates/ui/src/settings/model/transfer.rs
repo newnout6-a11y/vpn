@@ -70,6 +70,8 @@ impl ConfigSection {
 /// apply, even a failed one).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportPreview {
+    /// Opaque, single-use handle for this pick. Even the same file picked again gets a new id.
+    pub id: u64,
     pub file_name: String,
     pub sections: Vec<ConfigSection>,
     /// Sections that already hold data here.

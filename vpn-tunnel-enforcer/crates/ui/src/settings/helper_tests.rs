@@ -340,7 +340,7 @@ mod overlapping_edits {
         );
     }
 
-    async fn preview(dom: &mut VirtualDom, pick: ElementId) -> ElementId {
+    async fn pick_file(dom: &mut VirtualDom, pick: ElementId) -> Mutations {
         click(dom, pick);
         settle(dom, 3, 10).await;
         tokio::time::advance(Duration::from_secs(1)).await;
@@ -352,6 +352,11 @@ mod overlapping_edits {
             }
             dom.render_immediate(&mut edits);
         }
+        edits
+    }
+
+    async fn preview(dom: &mut VirtualDom, pick: ElementId) -> ElementId {
+        let edits = pick_file(dom, pick).await;
         button(dom, &edits, "ui.settings.domains.importApply")
     }
 
@@ -391,5 +396,93 @@ mod overlapping_edits {
         );
         finish(&mut dom).await;
         assert!(demo.domains().borrow().rules.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_or_unmounting_releases_the_pending_file_synchronously() {
+        let (mut dom, demo, mount) = start();
+        let pick = button(&dom, &mount, "settings.importSettings");
+        let opened = pick_file(&mut dom, pick).await;
+        assert!(demo.has_config_preview());
+        click(&dom, button(&dom, &opened, "common.cancel"));
+        assert!(
+            !demo.has_config_preview(),
+            "Cancel must release the file before the next poll"
+        );
+        finish(&mut dom).await;
+        pick_file(&mut dom, pick).await;
+        assert!(demo.has_config_preview());
+        drop(dom);
+        assert!(!demo.has_config_preview(), "no stale file after unmount");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_a_settings_window_cannot_discard_another_windows_preview() {
+        let (mut dom, demo, mount) = start();
+        let pick = button(&dom, &mount, "settings.importSettings");
+        pick_file(&mut dom, pick).await;
+        assert!(demo.has_config_preview());
+        let other = demo.pick_config_import().await.unwrap().unwrap();
+        drop(dom);
+        demo.apply_config_import(other.id, other.sections, Default::default())
+            .await
+            .expect("the replacement is still valid");
+    }
+
+    async fn watch_transfer(dom: &mut VirtualDom) -> Shown {
+        let mut seen = Shown::default();
+        let until = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            tokio::select! {
+                () = dom.wait_for_work() => dom.render_immediate(&mut seen),
+                () = tokio::time::sleep_until(until) => return seen,
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replacement_config_pick_owns_the_preview_until_it_finishes() {
+        let (mut dom, demo, mount) = start();
+        let pick = button(&dom, &mount, "settings.importSettings");
+        let opened = pick_file(&mut dom, pick).await;
+        let apply = button(&dom, &opened, "settings.applyImport");
+        click(&dom, pick);
+        // Another queued event may arrive before the disabled state has rendered.
+        click(&dom, apply);
+        let seen = watch_transfer(&mut dom).await;
+        assert!(
+            !seen.shows(&text(&dom, "settings.importSuccess")),
+            "no stale success over the new pick"
+        );
+        assert!(demo.has_config_preview());
+        drop(dom);
+        assert!(
+            !demo.has_config_preview(),
+            "the new pick is still owned by its panel"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_native_import_never_flashes_success() {
+        let (mut dom, demo, mount) = start();
+        let pick = button(&dom, &mount, "settings.importSettings");
+        let opened = pick_file(&mut dom, pick).await;
+        demo.cancel_next_config_apply.set(true);
+        click(&dom, button(&dom, &opened, "settings.applyImport"));
+        let seen = watch_transfer(&mut dom).await;
+        assert!(!seen.shows(&text(&dom, "settings.importSuccess")));
+        assert!(!seen.shows(&text(&dom, "settings.importError")));
+        assert!(
+            !demo.has_config_preview(),
+            "the cancelled attempt was single use"
+        );
+        assert!(seen.shows(&text(&dom, "ui.settings.transfer.consumed")));
+        let replacement = pick_file(&mut dom, pick).await;
+        click(&dom, button(&dom, &replacement, "settings.applyImport"));
+        let seen = watch_transfer(&mut dom).await;
+        assert!(
+            seen.shows(&text(&dom, "settings.importSuccess")),
+            "only the fresh file succeeded"
+        );
     }
 }

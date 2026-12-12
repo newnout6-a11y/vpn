@@ -62,16 +62,23 @@ impl ImportPanel {
 #[derive(Clone, Copy, PartialEq)]
 enum Flash {
     Exported,
-    Imported,
+    Imported(u64),
 }
 
 #[component]
 pub(super) fn Transfer() -> Element {
     let api = use_api();
     let export_job = use_job::<()>();
-    let pick_job = use_job::<Option<ImportPreview>>();
+    let pick_job = use_job::<()>();
     let apply_job = use_job::<()>();
     let mut panel = use_signal(|| None::<ImportPanel>);
+    // The file belongs to this window, not to the lifetime of the whole backend.
+    let drop_api = api.clone();
+    use_drop(move || {
+        if let Some(current) = panel.peek().as_ref() {
+            drop_api.discard_config_import(current.preview.id);
+        }
+    });
     let mut flash = use_signal(|| None::<Flash>);
     let mut modal_error = use_signal(|| None::<(&'static str, UiError)>);
     let mut show_flash = move |kind: Flash| {
@@ -107,6 +114,9 @@ pub(super) fn Transfer() -> Element {
         if pick_job.running() || apply_job.running() {
             return;
         }
+        if matches!(*flash.peek(), Some(Flash::Imported(_))) {
+            flash.set(None);
+        }
         let api = pick_api.clone();
         pick_job.start(move |_| async move {
             let result = api.pick_config_import().await;
@@ -118,10 +128,12 @@ pub(super) fn Transfer() -> Element {
                 }
                 Err(_) => {}
             }
-            result
+            // The panel is the sole UI owner of the preview; do not retain a copy in the slot.
+            result.map(drop)
         });
     };
     let exporting = export_job.running();
+    let preview_id = panel.read().as_ref().map(|p| p.preview.id);
     rsx! {
         crate::widgets::Panel { title: t!("settings.importExport"), id: "set-transfer",
             p { class: "set-hint", {t!("settings.importExportDescription")} }
@@ -138,11 +150,11 @@ pub(super) fn Transfer() -> Element {
             }
             match flash() {
                 Some(Flash::Exported) => rsx! { p { class: "set-result", role: "status", {t!("settings.exportSuccess")} } },
-                Some(Flash::Imported) => rsx! { p { class: "set-result", role: "status", {t!("settings.importSuccess")} } },
+                Some(Flash::Imported(_)) => rsx! { p { class: "set-result", role: "status", {t!("settings.importSuccess")} } },
                 None => rsx! {},
             }
-            if panel.read().is_some() {
-                ImportBox { panel, apply_job, modal_error, on_applied: move |()| show_flash(Flash::Imported) }
+            for id in preview_id.iter() {
+                ImportBox { key: "{id}", panel, pick_job, apply_job, modal_error, on_applied: move |id| show_flash(Flash::Imported(id)) }
             }
             Modal {
                 open: modal_error.read().is_some(),
@@ -166,28 +178,33 @@ pub(super) fn Transfer() -> Element {
 #[component]
 fn ImportBox(
     panel: Signal<Option<ImportPanel>>,
+    pick_job: crate::widgets::JobSlot<()>,
     apply_job: crate::widgets::JobSlot<()>,
     modal_error: Signal<Option<(&'static str, UiError)>>,
-    on_applied: EventHandler<()>,
+    on_applied: EventHandler<u64>,
 ) -> Element {
     let api = use_api();
     let Some(current) = panel() else {
         return rsx! {};
     };
+    let id = current.preview.id;
+    let is_current = move || panel.peek().as_ref().is_some_and(|p| p.preview.id == id);
     let applying = apply_job.running();
+    let busy = applying || pick_job.running();
     let conflicts = current.conflicts();
     let discard_api = api.clone();
     let cancel = move |_| {
-        let api = discard_api.clone();
-        // The box unmounts right away: a task of its own scope would be dropped unpolled.
-        dioxus::core::spawn_forever(async move { api.discard_config_import().await });
+        if pick_job.running() || apply_job.running() || !is_current() {
+            return;
+        }
+        discard_api.discard_config_import(id);
         panel.set(None);
     };
     let apply = move |_| {
         let Some(state) = panel.peek().clone() else {
             return;
         };
-        if !state.can_apply(false) {
+        if state.preview.id != id || !state.can_apply(apply_job.running() || pick_job.running()) {
             return;
         }
         if let Some(p) = panel.write().as_mut() {
@@ -196,13 +213,16 @@ fn ImportBox(
         let api = api.clone();
         apply_job.start(move |_| async move {
             let result = api
-                .apply_config_import(state.selected.clone(), state.mode)
+                .apply_config_import(id, state.selected.clone(), state.mode)
                 .await;
+            if !is_current() {
+                return result;
+            }
             match &result {
                 Ok(()) => {
                     tracing::info!(target: "ui", sections = ?state.selected, "config imported");
                     panel.set(None);
-                    on_applied.call(());
+                    on_applied.call(id);
                 }
                 Err(err) if err.kind != vpnte_base::ErrorKind::Cancelled => {
                     tracing::warn!(target: "ui", error = %err, "config import failed");
@@ -274,11 +294,11 @@ fn ImportBox(
                     kind: ButtonKind::Primary,
                     small: true,
                     busy: applying,
-                    disabled: !current.can_apply(applying),
+                    disabled: !current.can_apply(busy),
                     onclick: apply,
                     {t!("settings.applyImport")}
                 }
-                Button { kind: ButtonKind::Ghost, small: true, disabled: applying, onclick: cancel,
+                Button { kind: ButtonKind::Ghost, small: true, disabled: busy, onclick: cancel,
                     {t!("common.cancel")}
                 }
             }
@@ -292,12 +312,50 @@ mod tests {
 
     fn preview() -> ImportPreview {
         ImportPreview {
+            id: 1,
             file_name: "selected.json".into(),
             sections: vec![ConfigSection::Dns, ConfigSection::Notifications],
             conflicts: vec![ConfigSection::Dns],
             redacted: true,
             invalid_entries: 0,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_file_that_was_previewed_can_be_consumed_or_discarded() {
+        use crate::settings::{SettingsApi, demo::DemoSettingsApi};
+        use vpnte_base::ErrorKind;
+
+        let demo = DemoSettingsApi::new("fresh", Default::default());
+        let first = demo.pick_config_import().await.unwrap().unwrap();
+        let next = demo.pick_config_import().await.unwrap().unwrap();
+        assert_eq!(first.file_name, next.file_name);
+        assert_ne!(first.id, next.id);
+        demo.discard_config_import(first.id);
+        let apply = |id| demo.apply_config_import(id, vec![ConfigSection::Dns], ImportMode::Merge);
+        assert_eq!(apply(first.id).await.unwrap_err().kind, ErrorKind::Conflict);
+        apply(next.id)
+            .await
+            .expect("both stale operations left the new file in place");
+        assert_eq!(apply(next.id).await.unwrap_err().kind, ErrorKind::Conflict);
+        let last = demo.pick_config_import().await.unwrap().unwrap();
+        demo.discard_config_import(last.id);
+        assert_eq!(apply(last.id).await.unwrap_err().kind, ErrorKind::Conflict);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_ten_minute_preview_expires_even_if_the_window_stays_open() {
+        use crate::settings::{SettingsApi, demo::DemoSettingsApi};
+        use vpnte_base::ErrorKind;
+
+        let demo = DemoSettingsApi::new("fresh", Default::default());
+        let preview = demo.pick_config_import().await.unwrap().unwrap();
+        tokio::time::advance(Duration::from_secs(600)).await;
+        let result = demo
+            .apply_config_import(preview.id, preview.sections, ImportMode::Replace)
+            .await;
+        assert_eq!(result.unwrap_err().kind, ErrorKind::Conflict);
+        assert!(!demo.has_config_preview());
     }
 
     /// §7.11 Import/Export: all sections preselected, replace by default; the conflict choice

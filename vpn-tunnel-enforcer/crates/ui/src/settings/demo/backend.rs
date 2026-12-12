@@ -548,6 +548,7 @@ impl SettingsApi for DemoSettingsApi {
     async fn pick_config_import(&self) -> AppResult<Option<ImportPreview>> {
         pause(500).await;
         let preview = ImportPreview {
+            id: self.next_number(),
             file_name: "vpn-tunnel-enforcer-config-1762850000000.json".into(),
             sections: vec![
                 ConfigSection::Profiles,
@@ -566,20 +567,27 @@ impl SettingsApi for DemoSettingsApi {
             redacted: true,
             invalid_entries: 1,
         };
-        *self.picked_config.borrow_mut() = Some(preview.clone());
+        self.picked_config
+            .set(Some((preview.id, tokio::time::Instant::now())));
         Ok(Some(preview))
     }
 
     async fn apply_config_import(
         &self,
+        id: u64,
         sections: Vec<ConfigSection>,
         mode: ImportMode,
     ) -> AppResult<()> {
-        // single use: consumed even when the apply fails
-        let picked = self.picked_config.borrow_mut().take();
-        pause(900).await;
-        if picked.is_none() {
+        if self
+            .take_config(id)
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(600))
+        {
             return Err(AppError::new(ErrorKind::Conflict));
+        }
+        pause(900).await;
+        #[cfg(test)]
+        if self.cancel_next_config_apply.replace(false) {
+            return Err(AppError::cancelled());
         }
         if self.failures {
             return Err(AppError::new(ErrorKind::Permission));
@@ -588,8 +596,8 @@ impl SettingsApi for DemoSettingsApi {
         Ok(())
     }
 
-    async fn discard_config_import(&self) {
-        self.picked_config.borrow_mut().take();
+    fn discard_config_import(&self, id: u64) {
+        self.take_config(id);
     }
 }
 

@@ -111,13 +111,16 @@ pub trait SettingsApi: 'static {
     // ── config transfer ──
     /// Consent (secrets) + save dialog + write; a dismissed dialog is `Cancelled`.
     async fn export_config(&self, mode: ExportMode) -> AppResult<()>;
-    /// Open dialog + read + validate; `None` = dismissed. Replaces an earlier pick.
+    /// Open dialog + read + validate; `None` = dismissed. Only a new preview replaces a pick.
     async fn pick_config_import(&self) -> AppResult<Option<ImportPreview>>;
-    /// Applies the picked file once; the pick is consumed even when this fails.
+    /// Applies only this preview, consumed even on failure. A stale id is a conflict and
+    /// cannot use up the current preview.
     async fn apply_config_import(
         &self,
+        id: u64,
         sections: Vec<ConfigSection>,
         mode: ImportMode,
     ) -> AppResult<()>;
-    async fn discard_config_import(&self);
+    /// Forget just this pick immediately (also safe after apply or replacement, on unmount).
+    fn discard_config_import(&self, id: u64);
 }
