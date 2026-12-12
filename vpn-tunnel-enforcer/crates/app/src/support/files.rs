@@ -154,6 +154,34 @@ pub async fn open_file(req: OpenFile, lang: Lang) -> AppResult<Option<PathBuf>> 
     super::blocking(move || show(|| configure_open(&req, lang))).await
 }
 
+/// A native warning in the user's language. Neither a default key press nor
+/// closing the window counts as consent. There are no paths in error details.
+pub async fn confirm(title: Msg, question: Msg, lang: Lang) -> AppResult<bool> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MessageBoxW,
+    };
+    let owner = own_foreground_window();
+    super::blocking(move || {
+        let text = HSTRING::from(question.render(lang));
+        let caption = HSTRING::from(title.render(lang));
+        // SAFETY: the foreground owner belongs to us, if present. Both
+        // NUL-terminated strings remain live until the modal call returns.
+        let answer = unsafe {
+            MessageBoxW(
+                owner.map(|h| HWND(h as *mut _)),
+                &text,
+                &caption,
+                MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+            )
+        };
+        if answer.0 == 0 {
+            return Err(failed(std::io::Error::last_os_error()));
+        }
+        Ok(answer == IDYES)
+    })
+    .await
+}
+
 /// The program picker of the kill-switch exceptions and the split tunnel.
 pub async fn pick_program(lang: Lang) -> AppResult<Option<PathBuf>> {
     let req = OpenFile::new(Msg::new("app.settings.dialog.pickApp"))

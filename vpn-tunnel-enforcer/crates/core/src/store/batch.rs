@@ -315,6 +315,21 @@ impl<'a> Batch<'a> {
         self.hooks.push(Box::new(action));
     }
 
+    /// Detect a known pending recovery before asking a policy owner to
+    /// make any changes. Commit still creates its own record exclusively.
+    pub fn preflight(&self) -> AppResult<()> {
+        if self.rejected {
+            return Err(stale());
+        }
+        if self.edits.is_empty() {
+            return Ok(());
+        }
+        match std::fs::symlink_metadata(self.root.join(RECORD)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            _ => Err(incomplete()),
+        }
+    }
+
     pub fn commit(self) -> AppResult<()> {
         self.commit_with(|_, path, next, replace| publish_atomic(path, next, replace))
     }

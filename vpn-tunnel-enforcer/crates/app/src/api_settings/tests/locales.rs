@@ -28,6 +28,12 @@ fn fragments_match_and_cover_the_code() {
     let sources = [
         include_str!("../mod.rs"),
         include_str!("../service.rs"),
+        include_str!("../transfer/mod.rs"),
+        include_str!("../transfer/dialogs.rs"),
+        include_str!("../transfer/plan.rs"),
+        include_str!("../transfer/policy.rs"),
+        include_str!("../transfer/prefs.rs"),
+        include_str!("../../svc_tunnel/ops.rs"),
         include_str!("../project.rs"),
         include_str!("../save.rs"),
         include_str!("../actions.rs"),

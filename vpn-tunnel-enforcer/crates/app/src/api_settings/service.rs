@@ -235,22 +235,32 @@ impl SettingsApi for SettingsService {
         vpnte_winnet::shell::open_notification_settings().await
     }
 
-    async fn export_config(&self, _mode: ExportMode) -> AppResult<()> {
-        Err(unavailable("app.settings.transferUnavailable"))
+    async fn export_config(&self, mode: ExportMode) -> AppResult<()> {
+        super::transfer::Service::get(&self.0)?
+            .export(self.0.backend.clone(), mode)
+            .await
     }
 
     async fn pick_config_import(&self) -> AppResult<Option<ImportPreview>> {
-        Err(unavailable("app.settings.transferUnavailable"))
+        super::transfer::Service::get(&self.0)?
+            .pick(self.0.backend.clone())
+            .await
     }
 
     async fn apply_config_import(
         &self,
-        _sections: Vec<ConfigSection>,
-        _mode: ImportMode,
+        id: u64,
+        sections: Vec<ConfigSection>,
+        mode: ImportMode,
     ) -> AppResult<()> {
-        Err(unavailable("app.settings.transferUnavailable"))
+        super::transfer::Service::get(&self.0)?
+            .apply(self.0.clone(), id, sections, mode)
+            .await
     }
 
-    /// Nothing is ever picked in this build (config transfer is not wired).
-    async fn discard_config_import(&self) {}
+    fn discard_config_import(&self, id: u64) {
+        if let Some(service) = self.0.transfer.get() {
+            service.discard(id);
+        }
+    }
 }

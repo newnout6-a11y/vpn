@@ -251,6 +251,24 @@ impl TunnelOps for FakeTunnel {
     fn runtime_status(&self) -> watch::Receiver<TunStatus> {
         self.status.subscribe()
     }
+    async fn apply_config_transfer(
+        &self,
+        expected: ProtectionSettings,
+        next: ProtectionSettings,
+        publish: crate::services::PublishConfig,
+    ) -> AppResult<()> {
+        if self.session.borrow().is_some()
+            || self.status.borrow().running
+            || *self.level.lock() != expected.level
+        {
+            return Err(AppError::conflict(Msg::new(
+                "app.settings.transfer.disconnect",
+            )));
+        }
+        publish(&next)?;
+        *self.level.lock() = next.level;
+        Ok(())
+    }
     async fn kill_switch(&self) -> KillSwitchStatus {
         KillSwitchStatus {
             settings: ProtectionSettings {

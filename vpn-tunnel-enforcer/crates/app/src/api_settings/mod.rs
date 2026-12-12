@@ -7,8 +7,8 @@
 //! mid-call never leaves a half-done change behind. Privileged features exist only when the
 //! process is elevated (NOADMIN §0): browser hardening answers `Permission` otherwise. Rotation,
 //! adaptive bypass, location privacy and browser hardening act through the automation (`auto`);
-//! diagnostics shares the Maintenance exporter. Features not wired in this build (packet capture, config transfer) answer
-//! with an honest "not available" error and never pretend to work.
+//! diagnostics shares the Maintenance exporter. Config v2 uses these same stores via
+//! a checked transaction. Deep packet capture remains unavailable in this build.
 mod actions;
 mod auto;
 mod bypass;
@@ -18,6 +18,7 @@ mod pump;
 mod rules;
 mod save;
 mod service;
+mod transfer;
 mod wizard;
 
 #[cfg(test)]
@@ -113,6 +114,7 @@ pub(crate) struct Shared {
     /// Rotation, adaptive bypass, location privacy, browser hardening (`None` in page tests).
     pub automation: Option<Arc<Automation>>,
     pub maintenance: Option<MaintenanceService>,
+    transfer: std::sync::OnceLock<Arc<transfer::Service>>,
     pub state: watch::Sender<SettingsState>,
     pub kill: watch::Sender<KillSwitchView>,
     pub rotation: watch::Sender<RotationView>,
@@ -158,6 +160,7 @@ impl Shared {
             autostart,
             automation,
             maintenance,
+            transfer: std::sync::OnceLock::new(),
             state: watch::Sender::new(SettingsState::default()),
             kill: watch::Sender::new(KillSwitchView::default()),
             rotation: watch::Sender::new(RotationView::default()),
@@ -169,6 +172,9 @@ impl Shared {
             dirty: Notify::new(),
             writes: tokio::sync::Mutex::new(()),
         });
+        if let Some(automation) = shared.automation.as_deref() {
+            let _ = shared.transfer.set(transfer::Service::native(automation));
+        }
         pump::spawn(&shared);
         shared
     }
