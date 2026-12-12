@@ -90,6 +90,8 @@ enum Read {
 struct Queue {
     next: Option<Version>,
     running: bool,
+    /// The running image must settle before another release can use the backup.
+    trial: bool,
 }
 
 /// What the updater keeps across restarts (`service\update.json`, private): the newest feed it
@@ -183,6 +185,49 @@ impl Updates {
             starting: watch::Sender::new(false),
             staged: Notify::new(),
         })
+    }
+
+    /// Called once, before the desk is exposed to the pipe. A second release
+    /// may be requested while this service is on trial: remember only the
+    /// latest request, without downloading, probing or changing engines yet.
+    pub(crate) fn begin_trial(self: &Arc<Self>, start: u32) {
+        self.queue.lock().trial = true;
+        let updates = self.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = updates.deps.stop.cancelled() => return,
+                () = tokio::time::sleep(swap::TRIAL_RUN) => {}
+            }
+            updates.finish_trial(start);
+        });
+    }
+
+    fn finish_trial(self: &Arc<Self>, start: u32) {
+        let passed = match swap::settled(&self.deps.files, self.deps.own, start) {
+            Ok(true) => {
+                tracing::info!("fresh service version passed its trial");
+                true
+            }
+            Ok(false) => false,
+            Err(err) => {
+                tracing::warn!(%err, "service trial not settled; rollback files kept");
+                false
+            }
+        };
+        let mut queue = self.queue.lock();
+        queue.trial = false;
+        if queue.next.is_none() {
+            return;
+        }
+        if !passed {
+            queue.next = None;
+            self.set(UpdatePhase::Failed, None);
+            return;
+        }
+        queue.running = true;
+        drop(queue);
+        tokio::spawn(self.clone().work());
     }
 
     /// Follows the session starts and swaps a staged release in once idle, until the stop;
@@ -733,6 +778,14 @@ impl Updates {
             own,
             until,
         });
+        {
+            let mut queue = self.queue.lock();
+            if queue.trial {
+                queue.next = Some(version);
+                self.set(UpdatePhase::Working, None);
+                return;
+            }
+        }
         if self.phase() == UpdatePhase::Restarting || self.take_if_asked() {
             return;
         }
@@ -762,11 +815,15 @@ impl Updates {
         }
         tracing::info!(%version, "the app goes back: no newer service goes in by itself");
         self.backs.fetch_add(1, Ordering::SeqCst);
-        self.queue.lock().next = None;
+        let waiting_for_trial = {
+            let mut queue = self.queue.lock();
+            queue.next = None;
+            queue.trial
+        };
         *self.asked.lock() = None;
         *self.checked.lock() = None;
         swap::drop_staged(&self.deps.files);
-        if self.phase() == UpdatePhase::Waiting {
+        if waiting_for_trial || self.phase() == UpdatePhase::Waiting {
             self.set(UpdatePhase::Idle, None);
         }
     }

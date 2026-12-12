@@ -159,10 +159,7 @@ pub fn is_current(exe: &Path) -> bool {
 /// back: the release installer's install is its repair (svcupd-a9). The swap folder is readable
 /// by users; a spent trial's record is settled (the previous exe is back).
 fn same_settled(installed: &Path, ours: &Path) -> bool {
-    // Only a confirmed absence or a spent trial can justify skipping a repair.
-    let settled =
-        swap::read_marker(&SwapFiles::new(installed)).is_ok_and(|m| m.is_none_or(|m| m.spent()));
-    if !settled {
+    if !swap::installation_settled(&SwapFiles::new(installed)) {
         return false;
     }
     match (std::fs::read(installed), std::fs::read(ours)) {
@@ -311,6 +308,13 @@ mod tests {
         mark(1);
         assert!(!same_settled(&installed, &ours), "on trial");
         mark(TRIAL_STARTS);
+        let previous = staging.join("vpnte-service.prev.exe");
+        std::fs::write(&previous, b"prior service").unwrap();
+        assert!(
+            !same_settled(&installed, &ours),
+            "last start still on trial"
+        );
+        std::fs::remove_file(&previous).unwrap();
         assert!(same_settled(&installed, &ours), "a spent trial's record");
         std::fs::write(&ours, b"another build").expect("ours");
         assert!(!same_settled(&installed, &ours));

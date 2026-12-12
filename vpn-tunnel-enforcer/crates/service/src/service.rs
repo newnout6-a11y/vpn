@@ -285,7 +285,7 @@ async fn serve(
         keys: policy::trusted_keys(),
         source: Arc::new(Mirrors),
         engines,
-        files: swap_files.clone(),
+        files: swap_files,
         record,
         status: runtime.status(),
         events: runtime.subscribe(),
@@ -296,11 +296,11 @@ async fn serve(
         restart: restarter(restart.clone(), control.stop.clone()),
         stop: control.stop.clone(),
     });
+    if let Some(Ok(AtStart::Trial(n))) = at_start {
+        updates.begin_trial(n);
+    }
     host.serve_updates(Arc::new(updates.clone()));
     tokio::spawn(updates.run());
-    if let Some(Ok(AtStart::Trial(n))) = at_start {
-        tokio::spawn(settle_trial(swap_files, n, control.stop.clone()));
-    }
     control.running();
     tracing::info!("service running");
     let elevated = vpnte_winnet::elevation::is_elevated();
@@ -416,7 +416,10 @@ fn update_at_start(
             tracing::warn!(dir = %files.staging.display(), "update folder writable by users: ignored")
         }
         Some(Err(err)) => tracing::warn!(%err, "update trial not read"),
-        Some(Ok(AtStart::Trial(n))) => tracing::info!(start = n, "fresh service version on trial"),
+        Some(Ok(AtStart::Trial(n))) => {
+            tracing::info!(start = n, "fresh service version on trial");
+            return false;
+        }
         // Once, by the first start after the rollback (svcfix-b4).
         Some(Ok(AtStart::After(version))) => {
             tracing::warn!(%version, "a service update failed its trial and was rolled back")
@@ -440,20 +443,6 @@ fn update_at_start(
         Err(err) => {
             tracing::error!(%version, %err, "staged service update not swapped in");
             false
-        }
-    }
-}
-
-/// A start that ran [`swap::TRIAL_RUN`] ends the trial of a fresh exe.
-async fn settle_trial(files: SwapFiles, start: u32, stop: CancellationToken) {
-    tokio::select! {
-        () = stop.cancelled() => {}
-        () = tokio::time::sleep(swap::TRIAL_RUN) => {
-            match swap::settled(&files, policy::app_version(), start) {
-                Ok(true) => tracing::info!("fresh service version passed its trial"),
-                Ok(false) => {}
-                Err(err) => tracing::warn!(%err, "service trial not settled; rollback files kept"),
-            }
         }
     }
 }

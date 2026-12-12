@@ -470,6 +470,36 @@ fn unreadable_trial_records_never_authorize_removing_rollback_files() {
 }
 
 #[test]
+fn a_following_release_preserves_the_running_trial_and_rollback() {
+    let (_dir, files) = install("trial-overlap");
+    swap_in(&files, &files.staged(NEW), OLD, NEW).unwrap();
+    let next = Version(2, 0, 2);
+    let staged = files.staged(next);
+    std::fs::write(&staged, b"next exe").unwrap();
+    for start in 1..=TRIAL_STARTS {
+        assert_eq!(at_start(&files, NEW).unwrap(), AtStart::Trial(start));
+        let receipt = read_marker(&files).unwrap().unwrap();
+        assert!(!installation_settled(&files));
+        refuse(&files, NEW, next);
+        assert_eq!(read_marker(&files).unwrap(), Some(receipt));
+        assert_eq!(
+            swap_in(&files, &staged, NEW, next).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(read_marker(&files).unwrap(), Some(receipt));
+        assert_eq!(read(&files.prev()), b"old exe");
+        assert_eq!(read(&files.exe), b"new exe");
+        assert_eq!(read(&staged), b"next exe");
+    }
+    assert_eq!(at_start(&files, NEW).unwrap(), AtStart::RolledBack(OLD));
+    assert_eq!(at_start(&files, OLD).unwrap(), AtStart::After(NEW));
+    assert!(installation_settled(&files));
+    swap_in(&files, &staged, OLD, next).unwrap();
+    assert_eq!(read(&files.exe), b"next exe");
+    assert_eq!(read(&files.prev()), b"old exe");
+}
+
+#[test]
 fn a_late_timer_cannot_settle_another_version_or_start() {
     let (_dir, files) = install("old-timer");
     let receipt = Marker {

@@ -230,12 +230,32 @@ pub fn forget(files: &SwapFiles) {
     }
 }
 
+// The one marker and backup still belong to our own trial, including
+// start number TRIAL_STARTS up until it settles or rolls back. Neither a
+// successful nor a failed probe of the next version may take them over.
+fn require_free_slot(files: &SwapFiles, own: Version) -> io::Result<()> {
+    if read_marker(files)?.is_some_and(|m| m.to == own) {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    Ok(())
+}
+
+/// The last start has consumed the budget, but that is not proof of a
+/// rollback. The previous image stays in place until the outcome is known.
+pub(crate) fn installation_settled(files: &SwapFiles) -> bool {
+    match read_marker(files) {
+        Ok(None) => true,
+        Ok(Some(m)) if m.spent() => matches!(files.prev().try_exists(), Ok(false)),
+        _ => false,
+    }
+}
+
 /// `to` is never taken here (its exe does not start on this Windows): the same record a spent
 /// trial leaves.
 pub fn refuse(files: &SwapFiles, from: Version, to: Version) {
     let starts = TRIAL_STARTS;
-    if let Err(err) =
-        read_marker(files).and_then(|_| write_marker(files, &Marker { from, to, starts }))
+    if let Err(err) = require_free_slot(files, from)
+        .and_then(|()| write_marker(files, &Marker { from, to, starts }))
     {
         tracing::warn!(%err, "refused service update not recorded");
     }
@@ -260,7 +280,7 @@ pub fn failed_before(files: &SwapFiles, version: Version) -> bool {
 /// the SCM to start it.
 pub fn swap_in(files: &SwapFiles, staged: &Path, from: Version, to: Version) -> io::Result<()> {
     // Do not erase recovery evidence while its owner cannot be established.
-    read_marker(files)?;
+    require_free_slot(files, from)?;
     // The new bytes reach the disk before any name points at them.
     OpenOptions::new().write(true).open(staged)?.sync_all()?;
     write_marker(

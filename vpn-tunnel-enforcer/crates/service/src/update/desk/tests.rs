@@ -244,6 +244,92 @@ fn phase(state: &ServiceUpdateWire) -> (UpdatePhase, Option<&str>) {
     (state.phase, state.target.as_deref())
 }
 
+/// A→B is live and counted, and the app can already ask for C.
+fn on_trial() -> Setup {
+    let s = setup(true);
+    let staged = s.files.staged(OWN);
+    std::fs::write(&staged, b"trial exe").unwrap();
+    swap::swap_in(&s.files, &staged, Version(1, 9, 9), OWN).unwrap();
+    assert_eq!(
+        swap::at_start(&s.files, OWN).unwrap(),
+        swap::AtStart::Trial(1)
+    );
+    s.updates.begin_trial(1);
+    s
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_ask_waits_for_the_running_trial_and_rechecks_the_session() {
+    let s = on_trial();
+    s.publish_next(9, b"next exe");
+    for version in [Version(2, 0, 2), NEXT, NEXT] {
+        assert_eq!(
+            s.ask(take(version), false).await.phase,
+            UpdatePhase::Working
+        );
+    }
+    tokio::task::yield_now().await;
+    let tick = Duration::from_secs(1);
+    tokio::time::advance(swap::TRIAL_RUN - tick).await;
+    tokio::task::yield_now().await;
+    assert_eq!(s.memory.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(s.exe(), b"trial exe");
+    assert_eq!(swap::marker(&s.files).unwrap().to, OWN);
+    s.tunnel(true);
+    tokio::time::advance(tick).await;
+    assert_eq!(
+        phase(&s.settled().await),
+        (UpdatePhase::Waiting, Some("2.0.1"))
+    );
+    assert_eq!(s.memory.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(s.exe(), b"trial exe");
+    assert!(swap::marker(&s.files).is_none());
+    assert!(!s.restarted());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rollback_during_the_trial_drops_the_deferred_ask() {
+    let s = on_trial();
+    assert_eq!(s.ask(take(NEXT), false).await.phase, UpdatePhase::Working);
+    assert_eq!(s.ask(take(OWN), false).await.phase, UpdatePhase::Idle);
+    tokio::time::sleep(swap::TRIAL_RUN + Duration::from_secs(1)).await;
+    assert_eq!(s.memory.reads.load(Ordering::SeqCst), 0);
+    assert!(swap::marker(&s.files).is_none());
+    assert_eq!(s.exe(), b"trial exe");
+    assert!(!s.restarted());
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_during_the_trial_keeps_the_receipt_and_drops_the_ask() {
+    let s = on_trial();
+    s.ask(take(NEXT), false).await;
+    s.updates.deps.stop.cancel();
+    tokio::time::sleep(swap::TRIAL_RUN + Duration::from_secs(1)).await;
+    assert_eq!(s.memory.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(swap::marker(&s.files).unwrap().starts, 1);
+    assert_eq!(s.exe(), b"trial exe");
+    assert!(!s.restarted());
+}
+
+#[tokio::test(start_paused = true)]
+async fn failure_to_settle_never_starts_the_deferred_request() {
+    let s = on_trial();
+    s.ask(take(NEXT), false).await;
+    // A different start now owns this marker, so the old timer must let go.
+    assert_eq!(
+        swap::at_start(&s.files, OWN).unwrap(),
+        swap::AtStart::Trial(2)
+    );
+    tokio::time::sleep(swap::TRIAL_RUN + Duration::from_secs(1)).await;
+    assert_eq!(
+        s.ask(UpdateAsk::State, false).await.phase,
+        UpdatePhase::Failed
+    );
+    assert_eq!(s.memory.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(swap::marker(&s.files).unwrap().starts, 2);
+    assert!(!s.restarted());
+}
+
 /// Point 5: the app's `Take` of the next release, with no session in the way: the answer comes
 /// at once (a check runs), the release's engines go in first, then the service stages the
 /// listed exe, swaps it in and restarts after a grace for the answers.
