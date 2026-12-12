@@ -96,11 +96,23 @@ fn result_colour_follows_the_summary() {
         ..udp_cut()
     };
     assert_eq!(colour(&open), Verdict::Ok);
-    let offline = Facts {
+    // A skipped host check is not a failed TCP attempt. Keep both outcomes
+    // explicit so the view cannot quietly conflate them in either direction.
+    let skipped = Facts {
         ru: vec![HostFacts::default(); 2],
         foreign: vec![HostFacts::default(); 2],
         transfer: None,
         ..udp_cut()
+    };
+    assert_eq!(colour(&skipped), Verdict::NotChecked);
+    let silent = HostFacts {
+        tcp: Outcome::Silent,
+        tls: Outcome::NotRun,
+    };
+    let offline = Facts {
+        ru: vec![silent; 2],
+        foreign: vec![silent; 2],
+        ..skipped
     };
     assert_eq!(colour(&offline), Verdict::Fail);
     let unproven = Facts {
