@@ -86,7 +86,7 @@ impl InstanceNames {
 }
 
 /// What a later launch asks the running instance to do.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Command {
     /// Show and focus the main window.
     Activate,
@@ -95,6 +95,13 @@ pub enum Command {
     /// Windows opened a link of one of our schemes (`vless://…`): show the window with the link
     /// in the add dialog. Nothing is imported until the user confirms there.
     OpenLink(String),
+}
+
+// A diagnostic from a dropped channel must not contain a subscription or key.
+impl std::fmt::Debug for Command {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.wire())
+    }
 }
 
 const OPEN_LINK: &[u8] = b"open-link ";
@@ -277,8 +284,11 @@ fn serve(
         event: raw(event),
         stop: Some(raw(stop)),
     };
+    let mut queue = Handoff { tx, closing: false };
     loop {
-        let served = io.connect().and_then(|()| serve_client(&io, own, tx));
+        let served = io
+            .connect()
+            .and_then(|()| serve_client(&io, own, &mut queue));
         match served {
             Err(IoEnd::Stopped) => return,
             Err(IoEnd::Failed(e)) => {
@@ -298,7 +308,31 @@ fn serve(
     }
 }
 
-fn serve_client(io: &Io, own: Own, tx: &mpsc::UnboundedSender<Command>) -> Result<(), IoEnd> {
+/// The server handles one client at a time. Only an accepted update command
+/// is terminal: a later link must get the normal not-taken response even if
+/// the main task has not started processing its queue yet.
+struct Handoff<'a> {
+    tx: &'a mpsc::UnboundedSender<Command>,
+    closing: bool,
+}
+
+impl Handoff<'_> {
+    fn enqueue(&mut self, cmd: Command) -> &'static str {
+        let name = cmd.wire();
+        let terminal = cmd == Command::ShutdownForUpdate;
+        if self.closing || self.tx.send(cmd).is_err() {
+            return "unavailable";
+        }
+        self.closing = terminal;
+        tracing::info!(
+            command = name,
+            "single instance: command from a later launch"
+        );
+        "ok"
+    }
+}
+
+fn serve_client(io: &Io, own: Own, queue: &mut Handoff<'_>) -> Result<(), IoEnd> {
     let mut buf = [0u8; MAX_LINE];
     let n = io.read(&mut buf)?;
     let reply = match Command::parse(&buf[..n]) {
@@ -310,14 +344,7 @@ fn serve_client(io: &Io, own: Own, tx: &mpsc::UnboundedSender<Command>) -> Resul
         // The pipe admits the user's unelevated launches (links); quitting an elevated primary
         // (and with it TUN and the kill switch) stays with an equally elevated caller.
         Some(Command::ShutdownForUpdate) if below(io.pipe, own.integrity) => "denied",
-        Some(cmd) => {
-            tracing::info!(
-                command = cmd.wire(),
-                "single instance: command from a later launch"
-            );
-            let _ = tx.send(cmd);
-            "ok"
-        }
+        Some(cmd) => queue.enqueue(cmd),
         None => "invalid",
     };
     io.write(format!("{reply}\n").as_bytes())?;
@@ -528,14 +555,11 @@ fn send_checked(pipe: &str, cmd: Command, timeout: Duration, peer: Option<&Peer>
         })?;
     match trim_line(&reply[..n]) {
         b"ok" => Ok(()),
-        other => {
-            let reply = String::from_utf8_lossy(other).into_owned();
-            Err(AppError::msg(
-                ErrorKind::Internal,
-                Msg::new("winnet.singleInstance.noAnswer"),
-            )
-            .with_source(std::io::Error::other(format!("refused: reply {reply:?}"))))
-        }
+        // A refusal or an unknown peer reply is not safe diagnostic text.
+        _ => Err(AppError::msg(
+            ErrorKind::Internal,
+            Msg::new("winnet.singleInstance.noAnswer"),
+        )),
     }
 }
 

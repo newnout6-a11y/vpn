@@ -537,3 +537,42 @@ fn as_unelevated<T>(f: impl FnOnce() -> T) -> T {
         out
     }
 }
+
+#[test]
+fn link_debug_output_contains_no_subscription_or_key() {
+    let cmd = Command::OpenLink(KEY.into());
+    assert_eq!(format!("{cmd:?}"), "open-link");
+    assert_eq!(format!("{cmd:#?}"), "open-link");
+    let (tx, rx) = mpsc::unbounded_channel();
+    drop(rx);
+    assert!(!format!("{:?}", tx.send(cmd)).contains(KEY));
+}
+
+#[test]
+fn a_link_needs_a_live_receiver_and_cannot_queue_behind_shutdown() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut queue = Handoff {
+        tx: &tx,
+        closing: false,
+    };
+    assert_eq!(queue.enqueue(Command::OpenLink(KEY.into())), "ok");
+    assert_eq!(rx.try_recv().unwrap(), Command::OpenLink(KEY.into()));
+    assert_eq!(queue.enqueue(Command::ShutdownForUpdate), "ok");
+    assert_eq!(queue.enqueue(Command::OpenLink(KEY.into())), "unavailable");
+    assert_eq!(rx.try_recv().unwrap(), Command::ShutdownForUpdate);
+    assert!(rx.try_recv().is_err());
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut queue = Handoff {
+        tx: &tx,
+        closing: false,
+    };
+    rx.close();
+    assert_eq!(queue.enqueue(Command::ShutdownForUpdate), "unavailable");
+    assert!(
+        !queue.closing,
+        "a refusal must not mark the queue as closing"
+    );
+    drop(rx);
+    assert_eq!(queue.enqueue(Command::OpenLink(KEY.into())), "unavailable");
+}
