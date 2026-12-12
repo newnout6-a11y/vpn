@@ -271,6 +271,35 @@ impl<C: Coordinator, P: RotationProfiles> Rotation<C, P> {
   eligible; while UDP is cut (`Verdicts::udp_blocked`) the candidates with `udp: true` come after
   the TCP-based ones (order otherwise kept).
 
+## `transfer` — inert v2 schedule and rotation sections
+
+```rust
+use vpnte_automation::transfer;
+pub fn export(schedules: &Schedules, rotation: &RotationConfig, with_secrets: bool,
+              valid_profiles: &[String]) -> (Value, Value);
+pub fn schedules(before: &Schedules, entries: &[Value], merge: bool,
+                 valid_profiles: &[String]) -> AppResult<(Schedules, u32)>;
+pub fn rotation(before: &RotationConfig, entry: &Value, valid_profiles: &[String],
+                merge: bool) -> AppResult<(RotationConfig, u32)>;
+```
+
+- Pure preparation only. The app validates the bounded v2 envelope, selects sections, checks
+  consent and profile references, and commits against the original stores. The count reports
+  skipped rows, unusable references or a protected active rotation; it is not an activation flag.
+- Supply IDs of the actual non-redacted profiles **included** in a full export. A redacted file
+  is an inventory with ordinal IDs, not names, profile references or weekly routines. Imports
+  use available profile IDs **after** the profile plan. A local-proxy schedule needs none.
+- New entries are always off, including on export (Electron can restart the scheduler on import).
+  The legacy modes are `hard`, `soft`, `direct`; explicit `capture` and `upstream` preserve Rust's
+  fourth combination. Proxy capture through a server is projected to a disabled `soft` row for
+  old readers, never silently converted to an active TUN schedule. The timer and manual-stop
+  receipt do not travel. No imported hook, path or startup command is executed or retained.
+- Merge preserves the original manual-stop receipt and active rows, updates idle rows by ID,
+  and does not retarget running rotation. Malformed replacement data is rejected rather than
+  interpreted as an empty list. An explicit empty schedule array is a real Replace.
+- A `partial:true` rotation omitted inaccessible references. It cannot replace an existing list.
+  `redacted:true` placeholders never become entries. Runtime activation needs a separate user action.
+
 ## `adaptive` — adaptive bypass (verify every tunnel start, escalate, learn)
 ```rust
 use vpnte_automation::adaptive::*;

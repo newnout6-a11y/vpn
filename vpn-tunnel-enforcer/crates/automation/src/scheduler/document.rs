@@ -95,7 +95,7 @@ pub struct ScheduleDraft {
 }
 
 impl ScheduleDraft {
-    pub(super) fn into_entry(self, id: String) -> AppResult<ScheduleEntry> {
+    pub(crate) fn into_entry(self, id: String) -> AppResult<ScheduleEntry> {
         let name = self.name.trim();
         if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
             return Err(AppError::validation(Msg::new(
@@ -113,8 +113,8 @@ impl ScheduleDraft {
                 "automation.scheduler.profileRequired",
             )));
         }
-        if self.start_time == self.end_time {
-            tracing::info!(%id, "schedule start == end: a 24-hour window");
+        if self.enabled && self.start_time == self.end_time {
+            tracing::info!("schedule start == end: a 24-hour window");
         }
         let mut days = self.days;
         normalize_days(&mut days);
