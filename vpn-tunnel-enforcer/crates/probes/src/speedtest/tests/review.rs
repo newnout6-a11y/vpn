@@ -1,7 +1,7 @@
 //! Regression tests of the p-speed-live review (speedlive-a1..a6, b3, b5): a figure for a slow
 //! flat line, the data a run used, the byte cap per direction, latency on a warm connection
 //! only, no jitter from one sample, the short estimate, no spike in the first live frame.
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
@@ -152,12 +152,18 @@ async fn a_timed_out_sample_is_followed_by_a_warm_up() {
         rtt: Duration::from_millis(30),
         ..Line::default()
     };
-    let pings = Arc::new(AtomicUsize::new(0));
+    let dials = direct_dials();
+    let pings = Arc::new(Mutex::new(Vec::new()));
     let seen = pings.clone();
+    let attempts = dials.clone();
     let route = move |req: &Request| {
-        // The third request (the second timed one) never answers.
-        if req.target.starts_with("/ping") && seen.fetch_add(1, Ordering::Relaxed) == 2 {
-            return Reply::Hang;
+        if req.target.starts_with("/ping") {
+            let mut seen = seen.lock();
+            seen.push(attempts.opened());
+            if seen.len() == 3 {
+                // The third request (the second timed one) never answers.
+                return Reply::Hang;
+            }
         }
         ping_down_up(req)
     };
@@ -166,18 +172,30 @@ async fn a_timed_out_sample_is_followed_by_a_warm_up() {
     plan.latency_samples = 6;
     plan.latency_timeout = Duration::from_millis(800);
     plan.latency_budget = Duration::from_secs(10);
-    let dials = direct_dials();
     let client = client_for(&Via::Direct, &plan, &dials).unwrap();
-    let (figures, _) = super::super::latency::latency(&client, &plan, &dials, &|_, _| {})
-        .await
-        .expect("latency");
+    let measured = Mutex::new(Vec::new());
+    let (figures, _) = super::super::latency::latency(&client, &plan, &dials, &|_, sample| {
+        if sample.is_some() {
+            measured.lock().push(pings.lock().len());
+        }
+    })
+    .await
+    .expect("latency");
     assert!((30..150).contains(&figures.ms), "{figures:?}");
     assert!(figures.jitter_ms.is_some_and(|j| j < 60), "{figures:?}");
-    // The warm-up after the timeout opened the second connection; one hyper may race against
-    // a connection's return to its pool on a loaded PC costs a sample, never a timed handshake.
-    let opened = dials.opened() as usize;
-    assert!(opened >= 2, "{opened}");
-    assert_eq!(usize::from(figures.samples) + opened - 2, 5, "{figures:?}");
+
+    // The pool may have opened a second connection on an earlier request. After the
+    // timeout it can reuse that idle connection for warm-up rather than dial again.
+    // Check every reported sample, not the total number of dials minus two.
+    let seen = pings.lock().clone();
+    assert_eq!(seen.len(), 8, "six attempts plus two warm-ups: {seen:?}");
+    assert!(dials.opened() >= 2, "{seen:?}");
+    let expected: Vec<usize> = [2, 5, 6, 7, 8]
+        .into_iter()
+        .filter(|&i| seen[i - 1] == seen[i - 2])
+        .collect();
+    assert_eq!(*measured.lock(), expected, "dials per request: {seen:?}");
+    assert_eq!(usize::from(figures.samples), expected.len(), "{figures:?}");
 }
 
 /// b5: a single timed request gives a latency, no jitter (never a measured-looking 0), and the
