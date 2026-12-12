@@ -117,9 +117,9 @@ fn errors_and_small_shapes() {
         serde_json::to_value(ServerStatus::Offline).unwrap(),
         "offline"
     );
-    let health = GroupHealth {
-        ok: true,
-        results: vec![KeyHealth {
+    let health = GroupHealth::measured(
+        1,
+        vec![KeyHealth {
             profile_id: "p".into(),
             online: true,
             latency_ms: Some(80),
@@ -127,7 +127,7 @@ fn errors_and_small_shapes() {
             egress_ip: None,
             country: None,
         }],
-    };
+    );
     assert_eq!(
         serde_json::to_value(&health).unwrap()["results"][0],
         json!({ "profileId": "p", "online": true, "latencyMs": 80 })

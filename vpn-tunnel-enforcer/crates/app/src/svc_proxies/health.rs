@@ -35,6 +35,9 @@ pub(super) async fn check_group(src: &ServerProfiles, group_id: &str) -> AppResu
     if rows.is_empty() {
         return Err(HealthError::GroupNotFoundOrEmpty.into());
     }
+    // A failed device batch or a deferred individual probe yields no verdict;
+    // count all eligible rows before regrouping, not just the successful batch.
+    let requested = rows.len();
     let servers = src.servers.clone();
     let probe_ctx = src.probe_ctx.clone();
     let opts = RunOpts {
@@ -67,9 +70,9 @@ pub(super) async fn check_group(src: &ServerProfiles, group_id: &str) -> AppResu
             })
         })
         .await?;
-    Ok(GroupHealth {
-        ok: true,
-        results: checked
+    Ok(GroupHealth::measured(
+        requested,
+        checked
             .into_iter()
             .map(|((id, _), h)| KeyHealth {
                 profile_id: id.0,
@@ -80,7 +83,7 @@ pub(super) async fn check_group(src: &ServerProfiles, group_id: &str) -> AppResu
                 country: h.country.map(|c| c.as_str().to_owned()),
             })
             .collect(),
-    })
+    ))
 }
 
 /// Rows grouped by client device (uTLS default, Xray translation differ per device) and their

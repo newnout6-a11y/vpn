@@ -137,7 +137,12 @@ pub struct PrewarmResult { pub requested: u32, pub started, pub instances: Vec<I
     pub aggregate: Aggregate, pub ready: bool }
 pub struct KeyHealth { pub profile_id: String, pub online: bool, pub latency_ms: Option<u32>,
     pub reason: Option<String>, pub egress_ip: Option<IpAddr>, pub country: Option<String> } // None omitted
-pub struct GroupHealth { pub ok: bool, pub results: Vec<KeyHealth> }  impl GroupHealth { pub fn alive(&self) -> usize }
+pub struct GroupCoverage { pub checked: usize, pub requested: usize }
+pub struct GroupHealth { pub ok: bool, pub results: Vec<KeyHealth>, pub partial: Option<GroupCoverage> }
+impl GroupHealth {
+    pub fn measured(requested: usize, results: Vec<KeyHealth>) -> Self;
+    pub fn alive(&self) -> usize;
+}
 pub struct ControlError { pub ok: bool /* false */, pub error: String, pub detail: String }
 impl ControlError { pub fn new(error, detail) -> Self }  impl From<&ProxyError> for ControlError;
 pub struct Unlimited;                                                                       // serializes as null
@@ -336,6 +341,12 @@ pub fn read_token(path: &Path) -> Option<String>;              // trimmed; None 
 pub fn is_mutation_path(path: &str) -> bool;                   // the 10 POST-only paths
 pub fn is_trusted_host(host: Option<&str>, port: u16) -> bool; // "127.0.0.1:<p>" | "localhost:<p>"
 ```
+
+`POST /profiles/healthcheck` keeps the original `{ok:true,results:[...]}` / `alive/checked` response on
+a complete check. If some checks cannot start or are deferred, HTTP 200 still returns the measurements
+(no invented offline results), with an additional `"partial":{"checked":1,"requested":2}` in JSON
+or e.g. `1/1 checked=1/2` in text. If no probe can start the original error mapping still applies.
+JSON readers should ignore unknown fields. Do not treat a partial result as a verdict on all keys.
 
 Endpoints (optional prefix `/api/external-proxy`; `?format=text` or `?text=1` = plain-text answers): GET
 `/status` `/` `/instances` `/list`; POST `/start` `/rotate` `/connect` `/trigger` `/stop` `/connect-profiles`

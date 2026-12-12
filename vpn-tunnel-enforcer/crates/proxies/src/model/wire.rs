@@ -297,16 +297,36 @@ pub struct KeyHealth {
     pub country: Option<String>,
 }
 
-/// `POST /profiles/healthcheck`: health of every key in a server group.
+/// Present only when a requested check could not be performed for every row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupCoverage {
+    pub checked: usize,
+    pub requested: usize,
+}
+
+/// `POST /profiles/healthcheck`: the measurements returned by a group check.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GroupHealth {
     /// Always `true`.
     pub ok: bool,
     pub results: Vec<KeyHealth>,
+    /// Omitted on complete checks to preserve the previous wire format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial: Option<GroupCoverage>,
 }
 
 impl GroupHealth {
-    /// Keys that answered (text mode prints `<alive>/<total>`).
+    /// A deferred key or one whose probe failed to start is not an offline key.
+    pub fn measured(requested: usize, results: Vec<KeyHealth>) -> Self {
+        let checked = results.len();
+        Self {
+            ok: true,
+            results,
+            partial: (checked < requested).then_some(GroupCoverage { checked, requested }),
+        }
+    }
+
+    /// Keys that answered among those actually measured.
     pub fn alive(&self) -> usize {
         self.results.iter().filter(|r| r.online).count()
     }

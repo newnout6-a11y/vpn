@@ -146,6 +146,7 @@ impl ProxyOps for Fake {
         }]
     }
     async fn check_group_health(&self, group_id: String) -> Result<GroupHealth, ProxyError> {
+        let partial = group_id == "partial";
         self.record(Call::Group(group_id));
         self.outcome()?;
         let key = |id: &str, online| KeyHealth {
@@ -156,10 +157,13 @@ impl ProxyOps for Fake {
             egress_ip: None,
             country: None,
         };
-        Ok(GroupHealth {
-            ok: true,
-            results: vec![key("a", true), key("b", false), key("c", true)],
-        })
+        if partial {
+            return Ok(GroupHealth::measured(2, vec![key("a", true)]));
+        }
+        Ok(GroupHealth::measured(
+            3,
+            vec![key("a", true), key("b", false), key("c", true)],
+        ))
     }
     async fn start(&self, req: StartRequest) -> Result<ProxyStatus, ProxyError> {
         self.record(Call::Start(req.clone()));
@@ -1008,6 +1012,48 @@ async fn group_health_over_http() {
         calls,
         "no group check without the token"
     );
+    cancel.cancel();
+}
+
+/// A client of the old GroupHealth shape still receives every measured row.
+/// Incomplete coverage is never represented by an invented offline result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_group_health_keeps_measurements_and_marks_coverage() {
+    #[derive(serde::Deserialize)]
+    struct Previous {
+        ok: bool,
+        results: Vec<KeyHealth>,
+    }
+
+    let (fake, dir) = (fake(), TempDir::new("partial-group"));
+    let (server, cancel) = start_server(&fake, &dir).await;
+    let port = server.port();
+    let token = read_token(server.token_file()).unwrap();
+    let post = |group: &str, format: &str| {
+        let request = format!(
+            "POST /profiles/healthcheck?groupId={group}&format={format} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nx-vpnte-control-token: {token}\r\nContent-Length: 0\r\n\r\n"
+        );
+        send(port, request.into_bytes())
+    };
+    let full = post("g", "json").await;
+    assert_eq!(full.status, 200);
+    let full: Value = serde_json::from_str(&full.body).unwrap();
+    assert_eq!(full.as_object().unwrap().len(), 2);
+    let complete: GroupHealth = serde_json::from_value(full.clone()).unwrap();
+    assert_eq!(complete.results.len(), 3);
+    assert_eq!(serde_json::to_value(complete).unwrap(), full);
+    assert_eq!(post("g", "text").await.body, "2/3\n");
+
+    let part = post("partial", "json").await;
+    assert_eq!(part.status, 200);
+    let old: Previous = serde_json::from_str(&part.body).unwrap();
+    assert!(old.ok);
+    assert_eq!(old.results.len(), 1);
+    assert!(old.results[0].online);
+    assert_eq!(old.results[0].profile_id, "a");
+    let wire: Value = serde_json::from_str(&part.body).unwrap();
+    assert_eq!(wire["partial"], json!({"checked": 1, "requested": 2}));
+    assert_eq!(post("partial", "text").await.body, "1/1 checked=1/2\n");
     cancel.cancel();
 }
 

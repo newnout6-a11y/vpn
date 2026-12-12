@@ -49,10 +49,7 @@ impl ProfileSource for FakeSource {
     async fn check_group_health(&self, _group_id: &str) -> AppResult<GroupHealth> {
         match *self.group_health.lock() {
             Some(kind) => Err(AppError::new(kind)),
-            None => Ok(GroupHealth {
-                ok: true,
-                results: Vec::new(),
-            }),
+            None => Ok(GroupHealth::measured(0, Vec::new())),
         }
     }
 }

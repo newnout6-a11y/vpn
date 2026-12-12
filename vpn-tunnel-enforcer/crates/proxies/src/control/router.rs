@@ -360,7 +360,12 @@ async fn endpoint(
                 .text("groupId")
                 .ok_or_else(|| ProxyError::BadRequest("groupId is required".into()))?;
             let r = ops.check_group_health(group).await?;
-            Reply::new(&r, format!("{}/{}", r.alive(), r.results.len()))
+            let summary = format!("{}/{}", r.alive(), r.results.len());
+            let text = match r.partial {
+                Some(c) => format!("{summary} checked={}/{}", c.checked, c.requested),
+                None => summary,
+            };
+            Reply::new(&r, text)
         }
         "/connect-profiles" => {
             let ids: Vec<String> = match body.get("profileIds") {

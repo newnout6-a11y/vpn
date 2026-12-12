@@ -15,8 +15,8 @@ pub use ops::ProxyOps;
 pub use ready::{FRESH_WINDOW_MS, derive_readiness};
 pub use wire::{
     Aggregate, BatchFailure, BatchSkip, BatchSkipReason, BatchStartResult, ControlError,
-    GroupHealth, InstanceStatus, Instances, InstancesBatch, KeyHealth, PrewarmResult, ProfileList,
-    ProfileRow, ProxyStatus, ServerStatus, Unlimited, iso_ms,
+    GroupCoverage, GroupHealth, InstanceStatus, Instances, InstancesBatch, KeyHealth,
+    PrewarmResult, ProfileList, ProfileRow, ProxyStatus, ServerStatus, Unlimited, iso_ms,
 };
 
 /// Route health as the data-plane probe sees it (not a child-process flag). A consumer may use
