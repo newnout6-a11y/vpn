@@ -159,17 +159,32 @@ fn service_exe() -> AppResult<PathBuf> {
 /// else happens, proxy mode goes on. Blocking.
 pub fn request_install() -> AppResult<bool> {
     let exe = service_exe()?;
-    let elevated = per_user::request_install(&exe, None).map_err(|e| {
-        AppError::msg(ErrorKind::Internal, Msg::new("app.service.installFailed")).with_source(e)
-    })?;
-    match elevated {
-        Elevated::Exited(0) => Ok(installed()),
+    let elevated = per_user::request_install(&exe, None).map_err(install_failed)?;
+    verify_install(elevated, || installed_binary().map_err(Into::into))
+}
+
+pub(crate) fn install_failed(error: std::io::Error) -> AppError {
+    AppError::msg(ErrorKind::Internal, Msg::new("app.service.installFailed")).with_source(error)
+}
+
+/// A successful exit is not a registration readback. Only a declined
+/// prompt is a quiet false; a missing or unreadable result is an error.
+/// This confirms registration, not readiness of the service's pipe.
+fn verify_install(
+    outcome: Elevated,
+    registration: impl FnOnce() -> std::io::Result<Option<PathBuf>>,
+) -> AppResult<bool> {
+    match outcome {
         Elevated::Declined => Ok(false),
-        Elevated::Exited(code) => Err(AppError::msg(
-            ErrorKind::Internal,
-            Msg::new("app.service.installFailed"),
-        )
-        .with_source(std::io::Error::other(format!("install exited with {code}")))),
+        Elevated::Exited(0) => match registration().map_err(install_failed)? {
+            Some(_) => Ok(true),
+            None => Err(install_failed(std::io::Error::other(
+                "service registration missing after install",
+            ))),
+        },
+        Elevated::Exited(code) => Err(install_failed(std::io::Error::other(format!(
+            "install exited with {code}"
+        )))),
     }
 }
 
@@ -192,5 +207,27 @@ mod tests {
             .map(|p| p.coming())
             .collect();
         assert_eq!(coming, [false, false, true, true, false]);
+    }
+
+    #[test]
+    fn only_declining_is_quiet_and_install_needs_registration() {
+        use super::{Elevated, verify_install};
+        use std::io;
+
+        let no_read = || -> io::Result<Option<std::path::PathBuf>> {
+            panic!("no SCM read for a declined or failed install")
+        };
+        assert!(!verify_install(Elevated::Declined, no_read).unwrap());
+        let exit = Elevated::Exited(0);
+        assert!(verify_install(exit, || Ok(Some("fixture.exe".into()))).unwrap());
+        for result in [
+            verify_install(Elevated::Exited(7), no_read),
+            verify_install(exit, || Ok(None)),
+            verify_install(exit, || Err(io::ErrorKind::PermissionDenied.into())),
+        ] {
+            let err = result.unwrap_err();
+            assert_eq!(err.user_msg().key, "app.service.installFailed");
+            assert!(err.source.is_some());
+        }
     }
 }

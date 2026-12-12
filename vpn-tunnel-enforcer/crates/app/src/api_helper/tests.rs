@@ -213,3 +213,21 @@ async fn a_successful_install_restarts_the_link_watch_without_a_session_event() 
     until(&rx, |cap| cap.service == Service::Older).await;
     backend.shutdown.cancel();
 }
+
+/// No SCM or UAC: FakeTunnel's default service_installed cannot confirm
+/// registration even when the simulated install verb reported success.
+#[tokio::test]
+async fn a_failed_tunnel_readback_is_not_a_declined_prompt() {
+    let dir = TempDir::new("helper-install-result");
+    let backend = backend(&dir, FakeTunnel::new(false));
+    let helper = HelperService::start(backend.clone());
+    let rx = helper.capability();
+    assert!(!install_with(helper.0.clone(), || Ok(false)).await.unwrap());
+    let err = install_with(helper.0.clone(), || Ok(true))
+        .await
+        .unwrap_err();
+    assert_eq!(err.user_msg().key, "app.service.installFailed");
+    assert_eq!(rx.borrow().service, Service::Missing);
+    assert_eq!(rx.borrow().tunnel, Ability::NeedsService);
+    backend.shutdown.cancel();
+}

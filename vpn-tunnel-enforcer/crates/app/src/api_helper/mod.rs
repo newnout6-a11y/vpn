@@ -15,7 +15,7 @@ use vpnte_ui::helper::{Ability, Capability, HelperApi, Service};
 
 use crate::boot::service::Presence;
 use crate::services::Backend;
-use crate::support::{blocking, changed_opt, detached};
+use crate::support::{blocking, changed_opt};
 
 #[cfg(test)]
 mod tests;
@@ -172,19 +172,28 @@ impl HelperApi for HelperService {
     }
 
     async fn install_service(&self) -> AppResult<bool> {
-        let shared = self.0.clone();
-        // A backend task: leaving the page while Windows asks never loses the outcome.
-        detached(async move {
-            // The one elevated step the app may ask for: Windows runs the service's own install
-            // verb after its prompt (owner decision 12.11.2026).
-            let installed = blocking(crate::boot::service::request_install).await?;
-            let tunnel = shared.backend.tunnel().ok().cloned();
-            let ready = installed && tunnel.is_some_and(|t| t.service_installed());
-            shared.after_install(ready);
-            Ok(ready)
-        })
-        .await
+        install_with(self.0.clone(), crate::boot::service::request_install).await
     }
+}
+
+/// The blocking task owns the entire action, including the tunnel's separate
+/// SCM readback. Leaving the page while Windows asks never loses the outcome.
+async fn install_with(
+    shared: Arc<Shared>,
+    request: impl FnOnce() -> AppResult<bool> + Send + 'static,
+) -> AppResult<bool> {
+    blocking(move || {
+        let installed = request()?;
+        let confirmed = installed && shared.backend.tunnel().is_ok_and(|t| t.service_installed());
+        shared.after_install(confirmed);
+        if installed && !confirmed {
+            return Err(crate::boot::service::install_failed(std::io::Error::other(
+                "tunnel could not confirm service registration",
+            )));
+        }
+        Ok(confirmed)
+    })
+    .await
 }
 
 /// Keeps the view current: at every change of the session and of the link to the service, and
