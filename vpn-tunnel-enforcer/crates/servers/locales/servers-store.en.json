@@ -1,5 +1,10 @@
 {
   "servers": {
+    "transfer": {
+      "ambiguous": "The current list has duplicate IDs or multiple manual groups. No servers were changed.",
+      "changed": "The server list changed. Review the import again.",
+      "tooMany": "This file has more than {{count}} servers or groups. Split it before importing."
+    },
     "notFound": "Server not found: it may have been deleted already.",
     "locked": "This key was saved on another computer or under another Windows account and cannot be decrypted here. Add it again.",
     "unreadable": "The saved key is damaged and cannot be read. Add it again.",

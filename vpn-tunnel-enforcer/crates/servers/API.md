@@ -18,6 +18,7 @@ vpnte-servers.workspace = true
 | `subscription` | `SubscriptionFetcher` (routes + session route, UA / HWID switch, extra headers, redirects, DoH retry, fallback URL, spare slot, Mihomo providers, relocation), canonical URL, outcome texts |
 | `refresh` | `reconcile`, intervals, `add_from_input`, `refresh_group`, `sweep`, `spawn_scheduler`, `import_legacy_direct` |
 | `legacy` | Electron `server-picker` / `server-groups` / `settings` -> `ServersDoc` + report |
+| `transfer` | configuration v2 static key inventory, consented export and offline import planning |
 | `LOCALES` | the crate's locale fragments, `&[(ru_json, en_json)]` |
 
 **Elevation: nothing here needs it.** Files live under the data dir, DPAPI runs as the current user,
@@ -512,6 +513,37 @@ every key is re-sealed and verified; migrated subscriptions keep sending the HWI
 otherwise a non-empty `directVpnInput` is handed on in `direct` for `Servers::import_legacy_direct`.
 Nothing under the old data directory is written.
 
+## Configuration v2 (`vpnte_servers::transfer`)
+
+```rust
+pub fn export(doc: &ServersDoc, with_secrets: bool) -> AppResult<(Value, Value)>;
+pub fn plan(before: &ServersDoc, profiles: Option<&[Value]>, groups: Option<&[Value]>,
+            merge: bool, redacted: bool) -> AppResult<(ServersDoc, u32)>;
+impl Servers {
+    pub fn replace_if_current(&self, expected: &ServersDoc, new: &ServersDoc) -> AppResult<()>;
+}
+```
+
+This is **not** the one-time Electron data-directory migration. The app owns the bounded file,
+selection, preview, confirmation and separate secret-export consent. Run on a blocking thread.
+Never log the arrays returned by `export`: consented output has plaintext keys. The arrays
+are `profiles` and `serverGroups`, not a serialized copy of `profiles.json`. Each is capped at
+5,000 entries. The default inventory contains synthetic references and placeholders only.
+With consent, usable static keys use the familiar v2 profile fields and a single `outbound`
+when possible. The `vpnteKey: 1` extension identifies a typed share, including a
+`vpnteDocument` for graphs, endpoints or a WireGuard configuration. Count `redacted: true`
+entries as omissions even in a secret export. Subscription URLs, request metadata, HWIDs,
+provider controls and archived, hidden or locked credentials never transfer.
+
+`plan` does no network I/O, starts nothing, and does not select a key. It returns a detached
+document and the number of unapplied entries. Absent sections are not cleared. Static keys
+need the singleton manual group, created on demand; an incoming subscription is skipped,
+never activated. Existing subscriptions and protected rows stay put. Merge is by row ID,
+not key identity. A non-empty, fully applicable Replace may remove omitted ordinary manual
+rows; an empty, redacted, damaged or partial list never does. Same-ID edits with valid keys
+can still apply in a partial list. Commit only against the exact previewed document; a stale
+preview fails without overwriting a newer edit.
+
 ## Errors and i18n keys
 
 Register `vpnte_servers::LOCALES` at start (with `vpnte_core::LOCALES` and `vpnte_profiles::LOCALES`:
@@ -534,6 +566,8 @@ timeout the base `errors.*`). Every `Msg` this crate returns has its key under `
 | `servers.group.manualNoDevice` | — | `Validation`: `set_group_device` on the manual group |
 | `servers.group.deviceTaken` | — | `Conflict`: that URL already has a group for the device |
 | `servers.legacy.{groupUnreadable,rowUnreadable,noOutbound,sealFailed}` | — | `LegacySkip::reason` |
+| `servers.transfer.{changed,ambiguous}` | — | `Conflict`: stale preview or ambiguous existing identities |
+| `servers.transfer.tooMany` | `count` | `Validation`: server or group transfer budget |
 | `servers.parse.tooLarge` | `mib` | `Validation`: paste over 1 MiB (`too_large`) |
 | `servers.parse.nothingFound` | — | `Validation`: nothing importable (`no_profiles`, `add` with no profiles) |
 | `servers.parse.allSkipped` | `count` | `Validation`: every entry skipped (`no_profiles`) |
