@@ -271,3 +271,48 @@ fn the_check_uses_the_rows_engine() {
     assert_eq!(env.server_engine(id.as_str()), EnginePref::Xray);
     assert_eq!(env.server_engine("gone"), EnginePref::Auto);
 }
+
+/// A newer or damaged list opens in read-only mode with an empty fallback. That is
+/// not evidence that a profile was removed. Age limits still apply in this mode.
+#[test]
+fn profile_fallback_cannot_erase_receipts_on_start() {
+    use vpnte_core::store::Mode;
+
+    for (name, raw, readonly) in [
+        ("newer", r#"{"schemaVersion":999,"profiles":[]}"#, true),
+        ("damaged", r#"{"schemaVersion":1,"profiles":["#, true),
+        ("empty", r#"{"schemaVersion":1,"profiles":[]}"#, false),
+    ] {
+        let dir = TempDir::new(name);
+        let list = dir.0.join("profiles.json");
+        std::fs::write(&list, raw).unwrap();
+        let servers = Servers::open(&dir.0);
+        assert_eq!(servers.mode() != Mode::Writable, readonly, "{name}");
+        let mut old = row(3, Some("seen"), "203.0.113.20");
+        old.finished_at = now_ms() - 181 * 24 * 60 * 60 * 1000;
+        old.started_at = old.finished_at - 500;
+        let targets = BTreeMap::from([
+            (
+                "profile:seen".to_owned(),
+                vec![row(1, Some("seen"), "203.0.113.20"), old],
+            ),
+            (
+                "host:example.org".to_owned(),
+                vec![row(2, None, "example.org")],
+            ),
+        ]);
+        let history = HistoryStore::open(&dir.0);
+        history.store().replace(LiveHistory { targets }).unwrap();
+        prune_history(&history, &servers);
+        drop(history);
+
+        let next = HistoryStore::open(&dir.0);
+        let receipts = next.list(Some("seen"), None);
+        assert_eq!(receipts.len(), usize::from(readonly), "{name}");
+        if readonly {
+            assert_eq!(receipts[0].id, format!("lc_{:032x}", 1));
+            assert_eq!(std::fs::read_to_string(list).unwrap(), raw);
+        }
+        assert_eq!(next.list(None, Some("example.org")).len(), 1);
+    }
+}

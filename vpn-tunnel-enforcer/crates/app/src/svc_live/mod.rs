@@ -24,17 +24,31 @@ pub fn start(
     servers: &Servers,
 ) -> Option<Arc<LiveCheckService>> {
     let history = Arc::new(HistoryStore::open(root));
-    // Archived rows still exist (and may be restored): only purged servers lose their history.
-    let known: HashSet<String> =
-        servers.read(|doc| doc.profiles.iter().map(|r| r.id.0.clone()).collect());
-    if let Err(e) = history.prune(&known) {
-        tracing::warn!(error = %e, "live-check history not pruned");
-    }
+    prune_history(&history, servers);
     match LiveCheckService::new(env, history) {
         Ok(service) => Some(Arc::new(service)),
         Err(e) => {
             tracing::error!(error = %e, "live check not available");
             None
         }
+    }
+}
+
+fn prune_history(history: &HistoryStore, servers: &Servers) {
+    let known: HashSet<String> = if servers.mode() == vpnte_core::store::Mode::Writable {
+        // Archived rows may be restored: only purged servers lose their history.
+        servers.read(|doc| doc.profiles.iter().map(|r| r.id.0.clone()).collect())
+    } else {
+        // A newer or unreadable profiles.json opens with an empty fallback, not
+        // proof of deletion. Preserve those targets but still enforce age/size caps.
+        history.store().read(|doc| {
+            doc.targets
+                .keys()
+                .filter_map(|key| key.strip_prefix("profile:").map(str::to_owned))
+                .collect()
+        })
+    };
+    if let Err(e) = history.prune(&known) {
+        tracing::warn!(error = %e, "live-check history not pruned");
     }
 }
