@@ -103,13 +103,13 @@ async fn the_running_session_follows_the_list() {
     let journal = Arc::new(Journal::open(&place.dir, hardening::admit));
     let soft = Soft::new(journal.clone(), place.system(&proxy));
     let addr = HostPort::parse("127.0.0.1:20811").unwrap();
-    let session = Applied {
+    let session = Arc::new(Applied {
         soft: soft.clone(),
         journal,
         addr: addr.clone(),
         kind: ProxyKind::Http,
         dev: DevTargets::default(),
-    };
+    });
     let none = DevTargets::default();
 
     sysproxy::set_bypass(list(&["bank.example", "shop.example"]));
@@ -138,7 +138,14 @@ async fn the_running_session_follows_the_list() {
     assert_eq!(*proxy.0.lock(), users_proxy());
 
     // «Вернуть»: the proxy comes back with the list changed meanwhile, not the old one.
-    let took = retake(&soft, Some(&session)).await.unwrap();
+    // A delayed click belongs to one application, even on the same port.
+    let previous = Arc::new((*session).clone());
+    assert_eq!(
+        retake(Some(&previous), Some(&session)).await.unwrap(),
+        Follow::Current
+    );
+    assert_eq!(*proxy.0.lock(), users_proxy());
+    let took = retake(Some(&session), Some(&session)).await.unwrap();
     assert_eq!(took, Follow::Applied);
     let want = sysproxy::applied_with(&addr, &list(&["other.example"]));
     assert_eq!(*proxy.0.lock(), want);
@@ -161,6 +168,32 @@ async fn the_running_session_follows_the_list() {
     assert_eq!(*proxy.0.lock(), users_proxy());
     assert_eq!(env.get("NO_PROXY").unwrap(), None);
     sysproxy::set_bypass(Bypass::default());
+    pending_rollback_is_not_a_session(&soft, &session, &proxy).await;
+}
+
+/// A failed restore leaves a recovery record, never permission to point
+/// WinINet back at the old port. The explicit rollback remains available.
+async fn pending_rollback_is_not_a_session(soft: &Soft, session: &Arc<Applied>, proxy: &MemProxy) {
+    soft.apply(session.addr.clone(), session.kind, session.dev)
+        .await
+        .unwrap();
+    proxy.1.store(true, Ordering::Relaxed);
+    assert!(!soft.rollback().await.unwrap().is_complete());
+    assert!(session.journal.is_applied(Feature::SoftProxy));
+    proxy.1.store(false, Ordering::Relaxed);
+    let changed = ProxyConfig {
+        server: "second.example:8181".into(),
+        ..users_proxy()
+    };
+    *proxy.0.lock() = changed.clone();
+    for request in [Some(session), None] {
+        assert_eq!(retake(request, None).await.unwrap(), Follow::Current);
+        assert_eq!(*proxy.0.lock(), changed);
+    }
+    // The user's changed setting survives a retry of the restoration.
+    assert!(soft.rollback().await.unwrap().is_complete());
+    assert_eq!(*proxy.0.lock(), changed);
+    assert!(!session.journal.is_applied(Feature::SoftProxy));
 }
 
 /// fixlists-b6: a failed write is tried again after a pause that doubles, a few times.

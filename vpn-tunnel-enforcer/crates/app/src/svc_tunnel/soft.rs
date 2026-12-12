@@ -36,7 +36,7 @@ pub(crate) mod taken;
 static WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The running session as applied, for the follower: one per process, like the system proxy.
-static SESSION: Mutex<Option<Applied>> = Mutex::new(None);
+static SESSION: Mutex<Option<Arc<Applied>>> = Mutex::new(None);
 
 /// The follower task (started with the first session; again after its runtime ended).
 static FOLLOWER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
@@ -123,13 +123,13 @@ impl SoftTweaks {
                 "soft: deselected dev tools not restored"
             );
         }
-        *SESSION.lock() = Some(Applied {
+        *SESSION.lock() = Some(Arc::new(Applied {
             soft: self.soft.clone(),
             journal: self.journal.clone(),
             addr,
             kind,
             dev,
-        });
+        }));
         follow();
         self.watch_proxy();
         self.read_back().await;
@@ -143,6 +143,8 @@ impl SoftTweaks {
         // The session ends (or pauses) here, also when a value stays journalled for a retry:
         // only the lifecycle's next apply may point the proxy at a port again.
         *SESSION.lock() = None;
+        // Pending journal entries are rollback obligations, not a live port.
+        taken::publish(false);
         let report = self.soft.rollback().await?;
         self.follow_journal().await;
         if let Some(kept) = report.kept_msg() {
@@ -157,10 +159,15 @@ impl SoftTweaks {
     /// «Вернуть»: points the system proxy at the session's port again after another program
     /// took it; the user's original setting still comes back when the session ends.
     pub async fn reclaim(&self) -> AppResult<()> {
+        // The click may wait behind a stop or an apply reusing the same
+        // port. Re-validate this exact session under the writer lock.
+        let requested = SESSION.lock().clone();
         let _writes = WRITES.lock().await;
-        let session = SESSION.lock().clone();
-        retake(&self.soft, session.as_ref()).await?;
-        self.read_back().await;
+        let current = SESSION.lock().clone();
+        retake(requested.as_ref(), current.as_ref()).await?;
+        if current.is_some() {
+            self.read_back().await;
+        }
         Ok(())
     }
 
@@ -182,17 +189,26 @@ impl SoftTweaks {
 
     /// Starts the system-proxy watch of this session (a no-op while it runs).
     fn watch_proxy(&self) {
-        let (soft, journal) = (self.soft.clone(), self.journal.clone());
-        taken::start(move || taken::publish(is_taken(&soft, &journal)));
+        taken::start(refresh_taken);
     }
 
     /// Publishes the "taken" read-back at once (after an apply or «Вернуть»), not only on the
     /// next registry change.
     async fn read_back(&self) {
-        let (soft, journal) = (self.soft.clone(), self.journal.clone());
-        if let Ok(taken) = tokio::task::spawn_blocking(move || is_taken(&soft, &journal)).await {
-            taken::publish(taken);
-        }
+        let _ = tokio::task::spawn_blocking(refresh_taken).await;
+    }
+}
+
+/// A read begun before rollback must not re-enable the reclaim action
+/// afterwards. Do the actual read without holding the session lock.
+fn refresh_taken() {
+    let Some(requested) = SESSION.lock().clone() else {
+        return;
+    };
+    let taken = is_taken(&requested.soft, &requested.journal);
+    let current = SESSION.lock();
+    if retained(Some(&requested), current.as_ref()).is_some() {
+        taken::publish(taken);
     }
 }
 
@@ -201,17 +217,31 @@ fn is_taken(soft: &Soft, journal: &Journal) -> bool {
     journal.is_applied(Feature::SoftProxy) && soft.proxy_owner_blocking() == ProxyOwner::User
 }
 
+/// Identity of the application of the settings, not their values or address.
+fn retained<'a>(
+    requested: Option<&Arc<Applied>>,
+    current: Option<&'a Arc<Applied>>,
+) -> Option<&'a Applied> {
+    let requested = requested?;
+    current
+        .filter(|s| Arc::ptr_eq(requested, s))
+        .map(Arc::as_ref)
+}
+
 /// Takes the system proxy back and applies a list change skipped while another program held it
 /// (fixlists-a1: the journal's value is the list of the moment the proxy was lost). Call it
 /// holding [`WRITES`].
-async fn retake(soft: &Soft, session: Option<&Applied>) -> AppResult<Follow> {
-    if soft.reclaim_proxy().await? {
+async fn retake(
+    requested: Option<&Arc<Applied>>,
+    current: Option<&Arc<Applied>>,
+) -> AppResult<Follow> {
+    let Some(session) = retained(requested, current) else {
+        return Ok(Follow::Current);
+    };
+    if session.soft.reclaim_proxy().await? {
         tracing::info!("soft: system proxy taken back from another program");
     }
-    Ok(match session {
-        Some(s) => bring_up_to_date(s).await,
-        None => Follow::Current,
-    })
+    Ok(bring_up_to_date(session).await)
 }
 
 /// Starts the list follower unless it runs.
@@ -262,10 +292,7 @@ async fn catch_up() -> Follow {
     };
     let done = bring_up_to_date(&s).await;
     if done == Follow::Applied {
-        let (soft, journal) = (s.soft, s.journal);
-        if let Ok(taken) = tokio::task::spawn_blocking(move || is_taken(&soft, &journal)).await {
-            taken::publish(taken);
-        }
+        let _ = tokio::task::spawn_blocking(refresh_taken).await;
     }
     done
 }
