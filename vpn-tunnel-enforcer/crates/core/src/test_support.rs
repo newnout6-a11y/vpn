@@ -116,7 +116,7 @@ pub(crate) fn package_keys(package: &str) -> BTreeSet<String> {
 fn fragments_are_consistent() {
     let mut owner: BTreeMap<String, String> = BTreeMap::new();
     let all = fragments();
-    assert_eq!(all.len(), 5, "one fragment pair per work package");
+    assert_eq!(all.len(), 6, "one fragment pair per work package");
     for (package, (ru_doc, en_doc)) in all {
         for doc in [&ru_doc, &en_doc] {
             let top: Vec<&String> = doc.as_object().unwrap().keys().collect();

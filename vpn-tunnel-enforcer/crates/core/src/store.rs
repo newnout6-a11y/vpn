@@ -233,6 +233,18 @@ impl<T: Document> Store<T> {
         Ok(out)
     }
 
+    /// A conditional replacement under the writer lock, e.g. for a previewed
+    /// import or its compensation. Never overwrite a newer unrelated edit.
+    pub fn replace_if_current(&self, expected: &T, next: &T) -> AppResult<()> {
+        self.update(|current| {
+            if current != expected {
+                return Err(AppError::conflict(Msg::new("core.transfer.stale")));
+            }
+            current.clone_from(next);
+            Ok(())
+        })?
+    }
+
     /// Replaces the whole document (same rules as [`Store::update`]).
     pub fn replace(&self, next: T) -> AppResult<()> {
         self.update(|doc| *doc = next)

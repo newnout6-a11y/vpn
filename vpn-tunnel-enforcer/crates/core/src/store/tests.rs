@@ -566,3 +566,34 @@ fn an_exact_retry_is_not_a_license_to_overwrite_an_edit() {
     assert!(Store::<Vault>::install_new(root, &Vault::default()).unwrap());
     assert!(!Store::<Vault>::contains_exact(root, &Vault::default()));
 }
+
+#[test]
+fn previewed_replacement_and_rollback_do_not_erase_newer_edits() {
+    let tmp = TempDir::new("store-cas");
+    let store = Store::<Doc>::open(tmp.path());
+    let original = store.snapshot();
+    let proposed = Doc {
+        count: 7,
+        ..original.clone()
+    };
+    let mut changes = store.subscribe();
+    store.replace_if_current(&original, &proposed).unwrap();
+    assert_eq!(*changes.borrow_and_update(), 1);
+    store.update(|d| d.name = "new".into()).unwrap();
+    assert_eq!(*changes.borrow_and_update(), 2);
+    for (expected, next) in [(&original, &proposed), (&proposed, &original)] {
+        assert_eq!(
+            store.replace_if_current(expected, next).unwrap_err().kind,
+            ErrorKind::Conflict
+        );
+    }
+    assert!(!changes.has_changed().unwrap());
+    let latest = Doc {
+        name: "new".into(),
+        ..proposed
+    };
+    assert_eq!(store.snapshot(), latest);
+    assert_eq!(Store::<Doc>::open(tmp.path()).snapshot(), latest);
+    store.replace_if_current(&latest, &original).unwrap();
+    assert_eq!(store.snapshot(), original);
+}

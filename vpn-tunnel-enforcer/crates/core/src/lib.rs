@@ -32,6 +32,10 @@ pub const LOCALES: &[(&str, &str)] = &[
         include_str!("../locales/core-store.ru.json"),
         include_str!("../locales/core-store.en.json"),
     ),
+    (
+        include_str!("../locales/core-transfer.ru.json"),
+        include_str!("../locales/core-transfer.en.json"),
+    ),
 ];
 
 pub mod legacy;
@@ -45,3 +49,4 @@ pub mod secret;
 pub mod settings;
 pub mod socks5;
 pub mod store;
+pub mod transfer;
