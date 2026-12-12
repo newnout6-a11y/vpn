@@ -480,6 +480,10 @@ fn missing_install_dir_refuses() {
         err.to_string(),
         "Installation path is missing; update refused."
     );
+    for dir in ["", ".", "vpn", r"C:\", r"C:\fixture\.."] {
+        let refused = await_shutdown(&os, Some(Path::new(dir)), None, TIMEOUT);
+        assert!(matches!(refused, Err(Refusal::InvalidFolder)));
+    }
     assert_eq!(os.snapshots.get(), 0);
 }
 

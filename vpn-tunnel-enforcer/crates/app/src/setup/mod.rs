@@ -25,7 +25,7 @@ mod tests;
 
 /// `Some(code)` = exit with it without opening the UI.
 pub fn run(args: &Args) -> Option<ExitCode> {
-    if args.version {
+    if args.version && args.setup.is_none() {
         return Some(finish(End::Done(vec![
             env!("CARGO_PKG_VERSION").to_owned(),
         ])));
@@ -96,6 +96,9 @@ fn ascii_line(text: &str) -> String {
 /// `--setup` first (the installer's helper), then `--cleanup`, then `--smoke`.
 fn command(args: &Args) -> Option<End> {
     if let Some(setup) = &args.setup {
+        if args.version {
+            return Some(End::Usage("Cannot combine --setup with --version".into()));
+        }
         return Some(match setup {
             Err(usage) => End::Usage(usage.clone()),
             Ok(setup) => installer(setup),

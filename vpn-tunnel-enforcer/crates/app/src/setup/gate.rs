@@ -87,6 +87,8 @@ pub trait ProcessOs {
 pub enum Refusal {
     #[error("Installation path is missing; update refused.")]
     PathMissing,
+    #[error("Invalid installation folder; update refused.")]
+    InvalidFolder,
     #[error(
         "Cannot identify the installed primary client. Close VPNTE normally and retry; no processes were killed."
     )]
@@ -252,6 +254,9 @@ pub fn await_shutdown(
     timeout: Duration,
 ) -> Result<(), Refusal> {
     let dir = install_dir.ok_or(Refusal::PathMissing)?;
+    if !crate::args::is_install_dir(dir) {
+        return Err(Refusal::InvalidFolder);
+    }
     let scope = Scope::new(dir, legacy_runtime, std::process::id());
     gate(os, &scope, timeout)
 }

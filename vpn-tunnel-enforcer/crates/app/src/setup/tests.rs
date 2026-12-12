@@ -27,6 +27,9 @@ fn exit_code_table() {
 fn usage_errors_exit_2() {
     for list in [
         &["--setup", "nope"][..],
+        &["--setup", "nope", "--version"],
+        &["--version", "--setup", "await-shutdown"],
+        &["--setup", "uninstall", "--install-dir", "--timeout"],
         &["--setup"],
         &["--setup", "await-shutdown", "--timeout", "0"],
         &[

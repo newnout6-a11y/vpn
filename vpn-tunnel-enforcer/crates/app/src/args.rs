@@ -1,7 +1,7 @@
 //! Command line of the application. Unknown arguments are ignored on purpose: an old launcher,
 //! shortcut or scheduled task must never make the app refuse to start. The one exception is the
 //! installer helper (`--setup`), where an unknown command is a usage error and never opens the UI.
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf, Prefix};
 
 /// Default and allowed range of `--setup await-shutdown --timeout <seconds>`.
 pub const AWAIT_SHUTDOWN_TIMEOUT_S: u32 = 120;
@@ -23,6 +23,23 @@ pub enum SetupCommand {
     /// Register the free link schemes for the installed exe (a first install), or point ours at
     /// it again (an upgrade); schemes the user turned off stay off.
     RegisterLinks,
+}
+
+/// The installer passes an absolute directory, never a drive or share root.
+/// Do not silently expand a missing option value relative to our working
+/// directory or broaden process ownership to an entire volume. Pure parsing:
+/// the directory need not exist yet on a first install.
+pub(crate) fn is_install_dir(path: &Path) -> bool {
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return false;
+    };
+    matches!(
+        prefix.kind(),
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) | Prefix::UNC(..) | Prefix::VerbatimUNC(..)
+    ) && matches!(parts.next(), Some(Component::RootDir))
+        && path.file_name().is_some()
+        && parts.all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
 }
 
 /// A parsed `--setup` request.
@@ -126,6 +143,14 @@ impl Args {
                 }
                 (command, _) => command,
             };
+            if install_dir
+                .as_deref()
+                .is_some_and(|dir| !is_install_dir(dir))
+            {
+                return Err(
+                    "Invalid --install-dir: expected an absolute installation folder".into(),
+                );
+            }
             Ok(Setup {
                 command,
                 install_dir,
@@ -208,6 +233,34 @@ mod tests {
                 .command,
             SetupCommand::RegisterLinks
         );
+    }
+
+    #[test]
+    fn setup_dir_must_be_a_specific_absolute_folder() {
+        let request = |dir| setup(&["--setup", "await-shutdown", "--install-dir", dir]);
+        for path in [
+            r"X:\Apps\VPN",
+            r"\\?\X:\Тест\VPN",
+            r"\\workstation\share\VPN",
+            r"\\?\UNC\workstation\share\VPN",
+        ] {
+            assert!(request(path).is_ok(), "{path:?}");
+        }
+        for path in [
+            ".",
+            "..",
+            "vpn",
+            "--timeout",
+            "X:app",
+            r"\app",
+            "X:",
+            r"X:\",
+            r"X:\a\..",
+            r"\\workstation\share\",
+            r"\\.\pipe\fixture",
+        ] {
+            assert!(request(path).unwrap_err().is_ascii(), "{path:?}");
+        }
     }
 
     #[test]
