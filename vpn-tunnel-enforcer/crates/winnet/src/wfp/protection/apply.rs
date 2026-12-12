@@ -131,7 +131,7 @@ impl Inner {
                     .persistent
                     .as_ref()
                     .is_some_and(|p| same_ids(&c.persistent, p));
-                if dynamic_ok && persistent_ok {
+                if dynamic_ok && persistent_ok && !c.unconfirmed_session {
                     self.last_verified = Some(now_ms());
                     return;
                 }

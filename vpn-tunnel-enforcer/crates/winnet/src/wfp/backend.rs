@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_ACTION_BLOCK;
+use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
+    FWP_ACTION_BLOCK, FWPM_FILTER_FLAG_BOOTTIME, FWPM_FILTER_FLAG_DISABLED,
+};
 
 use super::engine::{Engine, Lifetime, ProviderInfo, WfpError};
 use super::filters::{FilterInfo, app_id_of, canonical};
@@ -21,6 +23,8 @@ pub(crate) struct Census {
     /// A non-persistent IPv4 block-all of ours is there: "If the VPN drops" was armed (after a
     /// service crash: the block the restarted service takes over).
     pub session_block: bool,
+    /// Keep these IDs for cleanup but do not claim they protect traffic.
+    pub unconfirmed_session: bool,
 }
 
 /// What [`super::remove_all`] deleted.
@@ -130,22 +134,10 @@ impl Backend for WfpBackend {
 
     fn census(&mut self) -> Result<Census, WfpError> {
         let filters = match &self.dynamic {
-            Some(engine) => engine.owned_filters()?,
-            None => Engine::open_persistent()?.owned_filters()?,
+            Some(engine) => engine.census_rows()?,
+            None => Engine::open_persistent()?.census_rows()?,
         };
-        let (persistent, dynamic): (Vec<_>, Vec<_>) =
-            filters.into_iter().partition(|f| f.is_persistent());
-        Ok(Census {
-            session_block: dynamic.iter().any(is_block_all_v4),
-            dynamic: dynamic.into_iter().map(|f| f.id).collect(),
-            // A disabled or otherwise altered persistent filter protects nothing: left out, so
-            // the read-back mismatches and the set is rewritten.
-            persistent: persistent
-                .into_iter()
-                .filter(|f| f.flags_valid(false))
-                .map(|f| f.id)
-                .collect(),
-        })
+        Ok(census_of(filters))
     }
 
     fn close_dynamic(&mut self) {
@@ -185,9 +177,31 @@ fn change_owned(
     }
 }
 
-/// The IPv4 block-all of "If the VPN drops" (`spec::block4`, connect layer).
-fn is_block_all_v4(f: &FilterInfo) -> bool {
-    f.layer == Layer::Connect4.key() && f.weight == Some(W_BLOCK) && f.action == FWP_ACTION_BLOCK.0
+/// Enumeration intentionally includes disabled and boot-time rows for cleanup.
+/// A matching weight alone does not mean that a crashed service was holding
+/// "If the VPN drops". Only the unconditional, active IPv4 block of our own
+/// sublayer proves it. A genuine hold survives, irrespective of display names.
+fn census_of(filters: Vec<(FilterInfo, u32)>) -> Census {
+    let mut census = Census::default();
+    for (f, conditions) in filters {
+        if f.is_persistent() {
+            if f.flags_valid(false) {
+                census.persistent.push(f.id);
+            }
+            continue;
+        }
+        census.dynamic.push(f.id);
+        let active = f.provider == Some(PROVIDER_KEY)
+            && f.sublayer == SUBLAYER_KEY
+            && f.flags & (FWPM_FILTER_FLAG_DISABLED.0 | FWPM_FILTER_FLAG_BOOTTIME.0) == 0;
+        census.unconfirmed_session |= !active;
+        census.session_block |= active
+            && conditions == 0
+            && f.layer == Layer::Connect4.key()
+            && f.weight == Some(W_BLOCK)
+            && f.action == FWP_ACTION_BLOCK.0;
+    }
+    census
 }
 
 /// One transaction: delete `delete`, add `add`, all or nothing; returns the IDs of `add`.
@@ -225,6 +239,96 @@ mod tests {
     use super::*;
     use crate::test_support::TempDir;
     use crate::wfp::filters::tests::{Objects, harmless, short_name};
+
+    #[test]
+    fn only_a_live_unconditional_owned_block_can_resume_a_paused_session() {
+        use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
+            FWP_ACTION_PERMIT, FWPM_FILTER_FLAG_INDEXED, FWPM_FILTER_FLAG_PERSISTENT,
+        };
+        use windows::core::GUID;
+        let row = FilterInfo {
+            id: 42,
+            key: GUID::zeroed(),
+            layer: Layer::Connect4.key(),
+            sublayer: SUBLAYER_KEY,
+            provider: Some(PROVIDER_KEY),
+            flags: 0,
+            action: FWP_ACTION_BLOCK.0,
+            weight: Some(W_BLOCK),
+            name: String::new(),
+        };
+        let valid = census_of(vec![(row.clone(), 0)]);
+        assert!(valid.session_block && !valid.unconfirmed_session);
+        assert!(
+            census_of(vec![(
+                FilterInfo {
+                    flags: FWPM_FILTER_FLAG_INDEXED.0,
+                    ..row.clone()
+                },
+                0
+            )])
+            .session_block
+        );
+        for (different, count) in [
+            (row.clone(), 1),
+            (
+                FilterInfo {
+                    layer: Layer::Accept4.key(),
+                    ..row.clone()
+                },
+                0,
+            ),
+            (
+                FilterInfo {
+                    weight: Some(11),
+                    ..row.clone()
+                },
+                0,
+            ),
+            (
+                FilterInfo {
+                    action: FWP_ACTION_PERMIT.0,
+                    ..row.clone()
+                },
+                0,
+            ),
+        ] {
+            let report = census_of(vec![(different, count)]);
+            assert!(!report.session_block);
+            assert_eq!(report.dynamic, [42]);
+        }
+        for inactive in [
+            FilterInfo {
+                provider: None,
+                ..row.clone()
+            },
+            FilterInfo {
+                sublayer: GUID::zeroed(),
+                ..row.clone()
+            },
+            FilterInfo {
+                flags: FWPM_FILTER_FLAG_DISABLED.0,
+                ..row.clone()
+            },
+            FilterInfo {
+                flags: FWPM_FILTER_FLAG_BOOTTIME.0,
+                ..row.clone()
+            },
+        ] {
+            let report = census_of(vec![(inactive, 0)]);
+            assert!(report.unconfirmed_session && !report.session_block);
+            assert_eq!(report.dynamic, [42], "still visible to cleanup");
+        }
+        let strict = census_of(vec![(
+            FilterInfo {
+                flags: FWPM_FILTER_FLAG_PERSISTENT.0,
+                ..row
+            },
+            0,
+        )]);
+        assert!(!strict.session_block && strict.dynamic.is_empty());
+        assert_eq!(strict.persistent, [42]);
+    }
 
     /// Review D6 (unelevated): an 8.3 spelling and the long path share one canonical path, one
     /// app ID and one cache entry; a vanished file fails although its ID is cached.

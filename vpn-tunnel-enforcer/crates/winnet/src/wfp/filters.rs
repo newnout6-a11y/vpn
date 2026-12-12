@@ -341,6 +341,14 @@ impl Engine {
     /// Fresh enumeration of one layer, boot-time and disabled filters included (the default
     /// enumeration hides them, and cleanup or verification must not read that as "none").
     pub fn list(&self, q: &ListQuery) -> Result<Vec<FilterInfo>, WfpError> {
+        self.list_mapped(q, info)
+    }
+
+    fn list_mapped<T>(
+        &self,
+        q: &ListQuery,
+        map: fn(&FWPM_FILTER0) -> T,
+    ) -> Result<Vec<T>, WfpError> {
         let mut provider = q.provider.unwrap_or_default();
         let template = FWPM_FILTER_ENUM_TEMPLATE0 {
             providerKey: match q.provider {
@@ -377,7 +385,7 @@ impl Engine {
             for i in 0..n as usize {
                 // SAFETY: `entries` holds `n` valid filter pointers until `_mem` drops.
                 let f = unsafe { &**entries.add(i) };
-                out.push(info(f));
+                out.push(map(f));
             }
             if n < BATCH {
                 return Ok(out);
@@ -387,12 +395,25 @@ impl Engine {
 
     /// Every filter of our provider on our four layers.
     pub fn owned_filters(&self) -> Result<Vec<FilterInfo>, WfpError> {
+        self.owned_mapped(info)
+    }
+
+    /// Take the condition count from the very same BFE row. No second lookup
+    /// after the snapshot, and no ABI change for the public cleanup API.
+    pub(super) fn census_rows(&self) -> Result<Vec<(FilterInfo, u32)>, WfpError> {
+        self.owned_mapped(|f| (info(f), f.numFilterConditions))
+    }
+
+    fn owned_mapped<T>(&self, map: fn(&FWPM_FILTER0) -> T) -> Result<Vec<T>, WfpError> {
         let mut out = Vec::new();
         for layer in Layer::OURS {
-            out.extend(self.list(&ListQuery {
-                layer,
-                provider: Some(PROVIDER_KEY),
-            })?);
+            out.extend(self.list_mapped(
+                &ListQuery {
+                    layer,
+                    provider: Some(PROVIDER_KEY),
+                },
+                map,
+            )?);
         }
         Ok(out)
     }

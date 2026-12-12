@@ -136,6 +136,27 @@ impl ProviderInfo {
     }
 }
 
+/// The client deliberately uses panic=unwind. After a successful Begin the
+/// dynamic handle may outlive a panic in a worker. Release BFE's writer lock in
+/// that case as well as on a normal operation or commit error.
+fn commit_or_abort<R>(
+    work: impl FnOnce() -> Result<R, WfpError>,
+    abort: impl FnOnce(),
+) -> Result<R, WfpError> {
+    struct Rollback<F: FnOnce()>(Option<F>);
+    impl<F: FnOnce()> Drop for Rollback<F> {
+        fn drop(&mut self) {
+            if let Some(abort) = self.0.take() {
+                abort();
+            }
+        }
+    }
+    let mut guard = Rollback(Some(abort));
+    let value = work()?;
+    guard.0 = None;
+    Ok(value)
+}
+
 /// An open WFP engine session; closed on drop (a dynamic session takes its objects with it).
 pub struct Engine {
     handle: HANDLE,
@@ -238,24 +259,26 @@ impl Engine {
         check("FwpmTransactionBegin0", unsafe {
             FwpmTransactionBegin0(self.handle, 0)
         })?;
-        let result = f(self).and_then(|r| {
-            // SAFETY: valid engine handle with a transaction in progress.
-            check("FwpmTransactionCommit0", unsafe {
-                FwpmTransactionCommit0(self.handle)
-            })
-            .map(|()| r)
-        });
-        if result.is_err() {
-            // SAFETY: valid engine handle; BFE may already have ended the transaction.
-            let code = unsafe { FwpmTransactionAbort0(self.handle) };
-            if code != 0 && code != FWP_E_NO_TXN_IN_PROGRESS.0 as u32 {
-                tracing::warn!(
-                    code = format_args!("{code:#010x}"),
-                    "FwpmTransactionAbort0 failed"
-                );
-            }
-        }
-        result
+        commit_or_abort(
+            || {
+                let value = f(self)?;
+                // SAFETY: valid engine handle with a transaction in progress.
+                check("FwpmTransactionCommit0", unsafe {
+                    FwpmTransactionCommit0(self.handle)
+                })?;
+                Ok(value)
+            },
+            || {
+                // SAFETY: engine outlives the guard. BFE may have ended the transaction.
+                let code = unsafe { FwpmTransactionAbort0(self.handle) };
+                if code != 0 && code != FWP_E_NO_TXN_IN_PROGRESS.0 as u32 {
+                    tracing::warn!(
+                        code = format_args!("{code:#010x}"),
+                        "FwpmTransactionAbort0 failed"
+                    );
+                }
+            },
+        )
     }
 
     /// Creates our provider and sublayer when missing (needs a persistent session) and returns
@@ -391,5 +414,32 @@ impl Engine {
             true => Ok(()),
             false => check("FwpmFilterDeleteById0", code),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn rollback_is_once_on_error_or_unwind_never_on_commit() {
+        let releases = AtomicUsize::new(0);
+        let abort = || {
+            releases.fetch_add(1, Ordering::SeqCst);
+        };
+        assert_eq!(commit_or_abort(|| Ok(42), abort), Ok(42));
+        assert_eq!(releases.load(Ordering::SeqCst), 0);
+        let failure = WfpError {
+            op: "fixture",
+            code: 5,
+        };
+        assert_eq!(commit_or_abort::<()>(|| Err(failure), abort), Err(failure));
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
+        let result = std::panic::catch_unwind(|| {
+            let _ = commit_or_abort::<()>(|| panic!("synthetic worker failure"), abort);
+        });
+        assert!(result.is_err());
+        assert_eq!(releases.load(Ordering::SeqCst), 2);
     }
 }

@@ -13,6 +13,7 @@ impl Inner {
     /// A fresh enumeration shows exactly the filters we installed, and nothing is in doubt.
     fn in_sync(&self, c: &Census) -> bool {
         !self.dynamic_dirty
+            && !c.unconfirmed_session
             && same_ids(&c.dynamic, &self.dynamic)
             && self
                 .persistent
@@ -46,7 +47,7 @@ impl Protection {
         // a failed save left Always selected. Neither proves an active set.
         let holds = match level {
             KillSwitchLevel::Strict => g.persistent.as_ref().is_some_and(|p| !p.is_empty()),
-            KillSwitchLevel::Standard => !g.dynamic.is_empty(),
+            KillSwitchLevel::Standard => census.as_ref().is_ok_and(|c| c.session_block),
             KillSwitchLevel::Off => false,
         };
         let kill_switch = match (level, g.conn) {

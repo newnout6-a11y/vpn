@@ -33,6 +33,7 @@ struct World {
     dynamic: BTreeMap<u64, FilterSpec>,
     persistent: BTreeMap<u64, FilterSpec>,
     fail_dynamic: bool,
+    unconfirmed_session: bool,
     fail_persistent: bool,
     /// The next call finds the dynamic session gone (BFE restart).
     lose_session: bool,
@@ -165,6 +166,7 @@ impl Backend for Fake {
         Ok(Census {
             dynamic: w.dynamic.keys().copied().collect(),
             persistent: w.persistent.keys().copied().collect(),
+            unconfirmed_session: w.unconfirmed_session,
             session_block: w
                 .dynamic
                 .values()
@@ -813,6 +815,25 @@ fn an_unarmed_first_connect_stays_unarmed_when_status_is_unreadable() {
     assert_eq!(status.dynamic_filters, None);
     assert_eq!(fake.0.lock().churn, writes);
     assert!(!fake.has(false, "block4"));
+}
+
+#[test]
+fn an_inactive_row_does_not_confirm_a_session_or_change_user_settings() {
+    let (p, fake) = protection(KillSwitchLevel::Standard);
+    p.startup().unwrap();
+    p.connect_begin(&[], &[TUN_V4.into()]).unwrap();
+    p.tun_up(4).unwrap();
+    let before = p.filter_status();
+    assert_eq!(before.kill_switch, KillSwitchState::Engaged);
+    let writes = fake.0.lock().churn.clone();
+    fake.0.lock().unconfirmed_session = true;
+    let stale = p.filter_status();
+    assert_eq!(stale.dynamic_filters, before.dynamic_filters);
+    assert_eq!(stale.kill_switch, KillSwitchState::Failed);
+    assert_eq!(stale.last_verified, before.last_verified);
+    assert_eq!(fake.0.lock().churn, writes);
+    fake.0.lock().unconfirmed_session = false;
+    assert_eq!(p.filter_status().kill_switch, KillSwitchState::Engaged);
 }
 
 mod owners;
