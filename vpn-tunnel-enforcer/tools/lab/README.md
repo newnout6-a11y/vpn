@@ -61,6 +61,8 @@ synthetic rows and proxy hints only, never on a host process table or real
 configuration files. Availability scoring uses synthetic page contents,
 not live sites. Proxy report and snapshot fields, plus app log freshness,
 are checked against in-memory fixtures (no registry reads or real logs).
+Small diagnostic response framing uses in-memory duplex streams and trace
+fixtures, including truncated and chunked replies; no remote trace is requested.
 The tunnel projection includes API, outcome, state machine, switch
 coordinator, bounded switch proof, crash policy, pause policy, capture plan, ProxyCapture,
 wait_passing, and the original egress proof with its loopback echo tests.

@@ -83,6 +83,29 @@ def project_report(core, probes):
         mod.write("\nmod report_items;\n")
 
 
+def project_small_replies(probes):
+    """The response reader and trace parser, no sockets or probe engine."""
+    with (probes / "lib.rs").open("a") as mod:
+        mod.write("#[cfg(test)] mod live;\n#[cfg(test)] mod key_health;\n")
+    (probes / "live/mod.rs").write_text("mod wire;\n")
+    wire = probes / "live/wire.rs"
+    src = wire.read_text()
+    head = "/// Response head cap"
+    if src.count(head) != 1:
+        raise ValueError(f"{wire}: response reader boundary changed")
+    wire.write_text("use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};\n"
+                    + between(probes / "live_stages/http.rs", "pub(crate) trait Io:", "/// The parsed head of one response.")
+                    + between(wire, "pub(crate) type Stream =", "/// Where a connection starts.")
+                    + src[src.index(head):])
+    health = probes / "key_health/mod.rs"
+    health.write_text("use serde::{Serialize, Deserialize};\nmod classify;\nmod tests;\n"
+                      + between(health, "/// Why a key is offline (the old", "impl HealthReason {"))
+    tests = health.with_name("tests.rs")
+    tests.write_text("use std::net::IpAddr;\nuse vpnte_profiles::countries::Iso2;\n"
+                     "use super::classify::parse_trace;\n"
+                     + between(tests, "/// Vector 31", "/// Stored reason strings"))
+
+
 def project_netmode(core, probes):
     """Scripted network diagnostics + local responders, no Windows or live checks."""
     # The scripted gatherer takes the real resolver enum, never a resolver.
@@ -314,6 +337,7 @@ def project(root, dest):
     imports = imports.replace("use super::*;\n", "")
     routing.write_text(imports + between(routing, "/// AT-00-003/004/005", "/// Client listeners for"))
     project_report(core, probes)
+    project_small_replies(probes)
     ping = probes / "ping/mod.rs"
     # TCP sample, fallback policy and scripted SOCKS tests; no adapter lookup,
     # Win32 ICMP call, system DNS or unbound connection to an external server.
