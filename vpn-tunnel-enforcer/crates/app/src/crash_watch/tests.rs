@@ -13,7 +13,7 @@ use vpnte_automation::tweaks::{
 };
 use vpnte_base::types::ProxyKind;
 use vpnte_core::net::HostPort;
-use vpnte_core::store::Store;
+use vpnte_core::store::{Document, Store};
 use vpnte_winnet::env::UserEnv;
 use vpnte_winnet::registry::{self, Access, Hive, Key, View};
 use vpnte_winnet::sysproxy::ProxyConfig;
@@ -103,6 +103,15 @@ impl Place {
         format!(r"{}\RunOnce", self.key)
     }
 
+    fn recover(&self, proxy: &Arc<MemProxy>, logon: &LogonValue) -> u8 {
+        watch::recovery_exit(watch::roll_back(
+            &self.dir,
+            self.system(proxy),
+            APP,
+            Some(logon),
+        ))
+    }
+
     /// The command the logon value holds now (`None`: absent).
     fn logon_command(&self) -> Option<String> {
         Key::open(
@@ -160,7 +169,7 @@ fn the_watcher_rolls_back_what_its_app_left() {
     let logon = place.logon();
     logon.set().unwrap();
 
-    let report = watch::roll_back(&place.dir, place.system(&proxy), APP, Some(&logon));
+    let report = watch::roll_back(&place.dir, place.system(&proxy), APP, Some(&logon)).unwrap();
     assert!(report.is_some_and(|r| r.is_complete()));
     assert_eq!(place.logon_command(), None);
     assert_eq!(proxy.read().unwrap(), users_proxy());
@@ -181,7 +190,7 @@ fn the_watcher_leaves_another_app_s_journal_alone() {
     logon.set().unwrap();
 
     assert_eq!(
-        watch::roll_back(&place.dir, place.system(&proxy), other, Some(&logon)),
+        watch::roll_back(&place.dir, place.system(&proxy), other, Some(&logon)).unwrap(),
         None
     );
     assert_ne!(proxy.read().unwrap(), users_proxy());
@@ -192,4 +201,111 @@ fn the_watcher_leaves_another_app_s_journal_alone() {
         Some(expected),
         "the journal's owner keeps it"
     );
+}
+
+#[test]
+fn watcher_keeps_bad_or_busy_receipts_for_retry() {
+    let place = Place::new();
+    let proxy = Arc::new(MemProxy(Mutex::new(users_proxy())));
+    let logon = place.logon();
+    logon.set().unwrap();
+    let expected = place.logon_command().unwrap();
+    let run = || place.recover(&proxy, &logon);
+    assert_eq!(run(), 0);
+    assert_eq!(std::fs::read_dir(&place.dir).unwrap().count(), 0);
+    let path = place.dir.join(TweakDoc::FILE);
+    for broken in [
+        "{",
+        r#"{"records":[{}]}"#,
+        r#"{"records":[],"schemaVersion":99}"#,
+    ] {
+        std::fs::write(&path, broken).unwrap();
+        assert_eq!(run(), EXIT_INCOMPLETE);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+        assert_eq!(place.logon_command().as_deref(), Some(expected.as_str()));
+    }
+    std::fs::write(&path, r#"{"records":[]}"#).unwrap();
+    let held = watch::open_journal(&place.dir, Duration::ZERO)
+        .unwrap()
+        .unwrap();
+    assert!(watch::open_journal(&place.dir, Duration::ZERO).is_err());
+    drop(held);
+    assert_eq!(run(), 0);
+    assert_eq!(place.logon_command().as_deref(), Some(expected.as_str()));
+    assert_eq!(proxy.read().unwrap(), users_proxy());
+}
+
+#[test]
+fn watcher_requires_both_writer_fields_before_rollback() {
+    let place = Place::new();
+    let proxy = Arc::new(MemProxy(Mutex::new(users_proxy())));
+    session(&place, &proxy, APP);
+    let active = proxy.read().unwrap();
+    let logon = place.logon();
+    logon.set().unwrap();
+    let expected = place.logon_command().unwrap();
+    let run = || place.recover(&proxy, &logon);
+    for (owner, code) in [
+        (None, EXIT_INCOMPLETE),
+        (Some(Writer { started: 0, ..APP }), EXIT_INCOMPLETE),
+        (Some(Writer { pid: 0, ..APP }), EXIT_INCOMPLETE),
+        (
+            Some(Writer {
+                started: APP.started + 1,
+                ..APP
+            }),
+            0,
+        ),
+        (
+            Some(Writer {
+                pid: APP.pid + 1,
+                ..APP
+            }),
+            0,
+        ),
+    ] {
+        Store::<TweakDoc>::open(&place.dir)
+            .update(|d| d.writer = owner)
+            .unwrap();
+        let path = place.dir.join(TweakDoc::FILE);
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(run(), code);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(proxy.read().unwrap(), active);
+        assert_eq!(place.logon_command().as_deref(), Some(expected.as_str()));
+    }
+}
+
+#[test]
+fn watcher_does_not_clear_retry_before_the_retirement_commit() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let place = Place::new();
+    let proxy = Arc::new(MemProxy(Mutex::new(users_proxy())));
+    session(&place, &proxy, APP);
+    let logon = place.logon();
+    logon.set().unwrap();
+    let expected = place.logon_command().unwrap();
+    let path = place.dir.join(TweakDoc::FILE);
+    let bytes = std::fs::read(&path).unwrap();
+    // Reads must succeed; only replacement of our disposable file is denied.
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(&path)
+        .unwrap();
+    let run = || place.recover(&proxy, &logon);
+    assert_eq!(run(), EXIT_INCOMPLETE);
+    assert_eq!(
+        proxy.read().unwrap(),
+        users_proxy(),
+        "rollback ran before the failed commit"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(place.logon_command().as_deref(), Some(expected.as_str()));
+    drop(holder);
+    assert_eq!(run(), 0);
+    assert!(Store::<TweakDoc>::open(&place.dir).read(|d| d.records.is_empty()));
+    assert_eq!(place.logon_command(), None);
 }
