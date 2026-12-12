@@ -7,7 +7,7 @@ use std::net::IpAddr;
 
 use tokio_util::sync::CancellationToken;
 use vpnte_base::types::{ClientDevice, KillSwitchLevel};
-use vpnte_base::{AppError, AppResult, Msg};
+use vpnte_base::{AppResult, Msg};
 use vpnte_probes::diagnostics::{self, RoutingInputs, RoutingVerdict};
 use vpnte_probes::leak::{
     AddrProbe, Reach, SelfTestResult, SelfTestVerdict, SystemEnv, report, run_self_test,
@@ -18,27 +18,26 @@ use vpnte_ui::maintenance::{
     AdapterProbe, LeakTestView, LeakVerdict, ProbeReach, RouteTestView, RouteVerdict, TunnelPhase,
 };
 
-use super::{Shared, project, refused};
+use super::{Shared, observation::Observation, project, refused};
 use crate::svc_tunnel::scope::{self, RunScope};
 
 /// The leak self-test of the running session.
 pub(crate) async fn leak(shared: &Shared, cancel: CancellationToken) -> AppResult<LeakTestView> {
-    let tunnel = session_tunnel(shared)?;
-    let status = tunnel.runtime_status().borrow().clone();
-    let level = if is_tun(&status) {
-        tunnel.kill_switch().await.settings.level
+    let tunnel = shared.backend.tunnel()?.as_ref();
+    let observed = session_run(shared, &cancel)?;
+    let status = &observed.status;
+    let level = if is_tun(status) {
+        observed.during(tunnel.kill_switch()).await?.settings.level
     } else {
         KillSwitchLevel::Off
     };
-    let listed_only = listed_run(&shared.run_scope, &status, || {
+    let listed_only = listed_run(&shared.run_scope, status, || {
         scope::saved_listed(&shared.backend.settings)
     });
-    let result = run_self_test(&SystemEnv, level, &cancel)
-        .await
+    let result = observed
+        .during(run_self_test(&SystemEnv, level, &cancel))
+        .await?
         .with_scope(listed_only);
-    if result.cancelled && cancel.is_cancelled() {
-        return Err(AppError::cancelled());
-    }
     tracing::info!(verdict = ?report(&result).verdict, probes = result.probes.len(),
         "maintenance: leak self-test finished");
     Ok(leak_view(&result))
@@ -46,9 +45,9 @@ pub(crate) async fn leak(shared: &Shared, cancel: CancellationToken) -> AppResul
 
 /// The routing self-test of the running session.
 pub(crate) async fn route(shared: &Shared, cancel: CancellationToken) -> AppResult<RouteTestView> {
-    let tunnel = session_tunnel(shared)?;
-    let status = tunnel.runtime_status().borrow().clone();
-    if !is_tun(&status) {
+    let tunnel = shared.backend.tunnel()?.as_ref();
+    let observed = session_run(shared, &cancel)?;
+    if !is_tun(&observed.status) {
         return Ok(RouteTestView {
             verdict: RouteVerdict::Inconclusive,
             message: Msg::new("app.maintenance.route.softMode"),
@@ -61,9 +60,11 @@ pub(crate) async fn route(shared: &Shared, cancel: CancellationToken) -> AppResu
         tun_source: Some(IpAddr::V4(vpnte_winnet::adapters::TUN_V4.addr())),
         smart_ru: settings.smart_ru_split,
         disable_geo_lookup: settings.disable_geo_lookup,
-        other_vpn: other_vpn().await,
+        other_vpn: observed.during(other_vpn()).await?,
     };
-    let result = diagnostics::routing_test(inputs, cancel).await?;
+    let result = observed
+        .during(diagnostics::routing_test(inputs, cancel.clone()))
+        .await??;
     Ok(RouteTestView {
         verdict: route_verdict(result.verdict),
         message: result.message,
@@ -79,11 +80,25 @@ pub(crate) async fn other_vpn() -> bool {
 }
 
 /// The tunnel, when a session is up (the page asks only then; a session may end meanwhile).
-fn session_tunnel(shared: &Shared) -> AppResult<std::sync::Arc<dyn crate::services::TunnelOps>> {
-    if project::live_phase(shared) != TunnelPhase::On {
+fn session_run<'a>(
+    shared: &'a Shared,
+    cancel: &'a CancellationToken,
+) -> AppResult<Observation<'a>> {
+    let observed = Observation::begin(
+        shared.backend.tunnel()?.as_ref(),
+        shared.epoch.current(),
+        cancel,
+    )?;
+    // A held block or a logical session in recovery is "on" for Repair, but
+    // without a running capture it is not a Soft session to test.
+    if project::live_phase(shared) != TunnelPhase::On
+        || !observed.status.running
+        || observed.status.capture.is_none()
+    {
         return Err(refused("app.maintenance.selfTest.needsSession"));
     }
-    Ok(shared.backend.tunnel()?.clone())
+    observed.current()?;
+    Ok(observed)
 }
 
 fn is_tun(status: &TunStatus) -> bool {

@@ -292,6 +292,47 @@ async fn unavailable_actions_say_so() {
     );
 }
 
+/// Neither a held block nor an open session without a runtime is a Soft capture.
+/// Refuse before starting real diagnostics. A pre-cancelled request never starts work.
+#[tokio::test]
+async fn diagnostics_require_a_current_run_and_honour_pre_cancel() {
+    let r = rig("observation");
+    set_tunnel(&r.tunnel, TunnelState::Blocked, None);
+    r.tunnel.open_session(1);
+    let missing = (
+        ErrorKind::Conflict,
+        "app.maintenance.selfTest.needsSession".to_owned(),
+    );
+    assert_eq!(
+        refusal_key(r.api.routing_self_test(CancellationToken::new()).await),
+        missing
+    );
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    assert_eq!(
+        r.api.leak_self_test(cancel.clone()).await.unwrap_err().kind,
+        ErrorKind::Cancelled
+    );
+    assert_eq!(
+        r.api
+            .routing_self_test(cancel.clone())
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Cancelled
+    );
+    assert_eq!(
+        r.api.check_network(cancel.clone()).await.unwrap_err().kind,
+        ErrorKind::Cancelled
+    );
+    assert_eq!(
+        r.api.system_report(cancel).await.unwrap_err().kind,
+        ErrorKind::Cancelled
+    );
+    assert!(!r.shared.state.borrow().network.running);
+    assert!(r.shared.last_report.lock().is_none());
+}
+
 /// The projection follows the tunnel: a transition is published as busy, then off again.
 #[tokio::test]
 async fn tunnel_phase_is_projected() {

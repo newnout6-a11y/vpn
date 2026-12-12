@@ -25,6 +25,8 @@ use super::super::network::{
     Flight, NetEpoch, Scope, direct_out, feed, feed_whitelist, measure, network_changed, publish,
     view,
 };
+use super::super::observation::Observation;
+use crate::api_settings::test_support::FakeTunnel;
 
 fn ok() -> HostFacts {
     HostFacts {
@@ -172,9 +174,12 @@ async fn the_automatic_run_queues() {
     assert!(auto.is_some() && state.borrow().network.running);
     drop(auto);
     // A quitting app stops the wait.
-    let _held = Flight::begin(&state).unwrap();
+    let held = Flight::begin(&state).unwrap();
     cancel.cancel();
     assert!(Flight::queued(&state, &cancel).await.is_none());
+    drop(held);
+    assert!(Flight::queued(&state, &cancel).await.is_none());
+    assert!(!state.borrow().network.running);
 }
 
 /// Review a1/b4: a check that spans a network change publishes nothing and teaches the new
@@ -185,14 +190,23 @@ fn a_check_across_a_network_change_is_dropped() {
     let verdicts = Verdicts::new();
     let epoch = NetEpoch::default();
     let r = report(&udp_cut(), false);
-    let began = epoch.current();
+    let tunnel = FakeTunnel::new(true);
+    let cancel = CancellationToken::new();
+    let observe = || Observation::begin(tunnel.as_ref(), epoch.current(), &cancel).unwrap();
+    let token = epoch.current();
+    let began = observe();
     network_changed(&epoch, &state);
-    assert!(began.is_cancelled(), "the check in flight is told");
+    assert!(token.is_cancelled(), "the check in flight is told");
     let err = publish(&state, Some(&verdicts), &began, &r, None).unwrap_err();
     assert_eq!(err.user_msg().key, "app.maintenance.network.changed");
     assert_eq!(state.borrow().network.last, None);
     assert!(!verdicts.udp_blocked());
-    let shown = publish(&state, Some(&verdicts), &epoch.current(), &r, None).unwrap();
+    let old = observe();
+    tunnel.open_session(1);
+    assert!(publish(&state, Some(&verdicts), &old, &r, None).is_err());
+    assert_eq!(state.borrow().network.last, None);
+    assert!(!verdicts.udp_blocked(), "no evidence from another session");
+    let shown = publish(&state, Some(&verdicts), &observe(), &r, None).unwrap();
     assert_eq!(state.borrow().network.last, Some(shown));
     assert!(verdicts.udp_blocked());
     // The next change clears the shown verdict: it described the network that is gone.
@@ -302,4 +316,23 @@ async fn the_automatic_run_never_touches_the_server() {
         assert_eq!(reached.is_empty(), !touched, "{scope:?}");
         assert_eq!(facts.servers.len(), usize::from(touched));
     }
+}
+
+#[tokio::test]
+async fn a_cancelled_button_never_starts_a_lookup() {
+    let probe = Answering::default();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let called = AtomicBool::new(false);
+    let lookup = || {
+        called.store(true, Ordering::SeqCst);
+        std::future::ready(Vec::new())
+    };
+    assert!(
+        measure(&probe, Scope::Button, lookup, &cancel)
+            .await
+            .is_err()
+    );
+    assert!(!called.load(Ordering::SeqCst));
+    assert!(probe.reached.lock().unwrap().is_empty());
 }

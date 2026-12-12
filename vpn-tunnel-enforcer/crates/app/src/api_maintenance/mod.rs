@@ -13,6 +13,7 @@ mod export;
 mod extras;
 mod legacy;
 mod network;
+mod observation;
 mod project;
 mod protection;
 mod repair;

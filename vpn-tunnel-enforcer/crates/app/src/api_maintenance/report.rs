@@ -16,7 +16,7 @@ use vpnte_servers::store::Servers;
 use vpnte_tunnel::api::{CaptureKind, TunStatus};
 use vpnte_ui::maintenance::{DiagCategory, DiagItem, SystemReport, TunnelPhase};
 
-use super::{Shared, project};
+use super::{Shared, observation::Observation, project};
 use crate::services::TunnelOps;
 
 /// Bytes of the engine log handed to the report (its log item reads the last lines).
@@ -27,17 +27,22 @@ pub(crate) async fn run(shared: &Shared, cancel: CancellationToken) -> AppResult
     let backend = &shared.backend;
     let tunnel = backend.tunnel()?.clone();
     let settings = backend.settings.snapshot();
-    let status = tunnel.runtime_status().borrow().clone();
-    let session_up = project::live_phase(shared) == TunnelPhase::On;
-    let (proxy, routing, local) = tokio::join!(
-        local_proxy(&settings, &status),
-        routing_items(tunnel.as_ref(), session_up, cancel.clone()),
-        read_local(
-            backend.dirs.logs.clone(),
-            backend.servers.clone(),
-            settings.connection_mode
-        ),
-    );
+    let observed = Observation::begin(tunnel.as_ref(), shared.epoch.current(), &cancel)?;
+    let status = &observed.status;
+    let session_up = status.running && project::live_phase(shared) == TunnelPhase::On;
+    let (proxy, routing, local) = observed
+        .during(async {
+            tokio::join!(
+                local_proxy(&settings, status),
+                routing_items(tunnel.as_ref(), session_up, cancel.clone()),
+                read_local(
+                    backend.dirs.logs.clone(),
+                    backend.servers.clone(),
+                    settings.connection_mode
+                ),
+            )
+        })
+        .await?;
     let (engine_log, profile) = local;
     let tun = status.running && status.capture == Some(CaptureKind::Tun);
     let inputs = ReportInputs {
@@ -46,7 +51,7 @@ pub(crate) async fn run(shared: &Shared, cancel: CancellationToken) -> AppResult
         settings,
         tunnel: TunnelFacts {
             running: tun,
-            upstream: upstream(&status),
+            upstream: upstream(status),
             luid: status
                 .session
                 .as_ref()
@@ -60,8 +65,15 @@ pub(crate) async fn run(shared: &Shared, cancel: CancellationToken) -> AppResult
         extra: Vec::new(),
         own_pids: status.pid.into_iter().collect(),
     };
-    let report = diagnostics::system_report(inputs, cancel).await?;
-    *shared.last_report.lock() = serde_json::to_value(&report).ok();
+    let report = observed
+        .during(diagnostics::system_report(inputs, cancel.clone()))
+        .await??;
+    let value = serde_json::to_value(&report).ok();
+    {
+        let mut cached = shared.last_report.lock();
+        observed.current()?;
+        *cached = value;
+    }
     // A fresh run may have logged a new fault.
     shared.touch();
     Ok(to_view(report))

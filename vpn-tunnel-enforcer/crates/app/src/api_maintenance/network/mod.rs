@@ -32,7 +32,7 @@ use vpnte_view::netmode::NetMode;
 
 pub(crate) use auto::{network_key_now, spawn};
 
-use super::{Shared, refused};
+use super::{Shared, observation::Observation, refused};
 
 /// One check at a time (the button and the automatic runs): the flag lives in the snapshot,
 /// so the page shows it, and is cleared however the run ends.
@@ -61,6 +61,9 @@ impl<'a> Flight<'a> {
     ) -> Option<Self> {
         let mut rx = state.subscribe();
         loop {
+            if cancel.is_cancelled() {
+                return None;
+            }
             if let Ok(flight) = Self::begin(state) {
                 return Some(flight);
             }
@@ -114,6 +117,9 @@ pub(super) enum Scope {
 
 /// Runs the check now (the button), publishes and feeds its result.
 pub(crate) async fn check(shared: &Shared, cancel: CancellationToken) -> AppResult<NetCheckView> {
+    if cancel.is_cancelled() {
+        return Err(AppError::cancelled());
+    }
     let flight = Flight::begin(&shared.state)?;
     run(shared, flight, Scope::Button, cancel).await
 }
@@ -128,14 +134,20 @@ async fn run(
     scope: Scope,
     cancel: CancellationToken,
 ) -> AppResult<NetCheckView> {
-    let epoch = shared.epoch.current();
+    let observed = Observation::begin(
+        shared.backend.tunnel()?.as_ref(),
+        shared.epoch.current(),
+        &cancel,
+    )?;
     let measured = async {
         let network = identity::read().await;
-        let status = shared.backend.tunnel()?.runtime_status().borrow().clone();
+        let status = &observed.status;
         let capture = status.running.then_some(status.capture).flatten();
         let own_tun = status.session.as_ref().and_then(|s| s.tun_luid);
-        let probe = in_session::CheckProbe(LiveProbe::new(direct_out(&status), own_tun).await?);
+        let probe = in_session::CheckProbe(LiveProbe::new(direct_out(status), own_tun).await?);
+        observed.current()?;
         let facts = measure(&probe, scope, || server_address(shared), &cancel).await?;
+        observed.current()?;
         let canary = match capture {
             Some(CaptureKind::Tun) => Some(dns_canary(&WireLookup).await),
             // Proxy mode takes no DNS: say so, never run a check that could read as protection.
@@ -148,18 +160,11 @@ async fn run(
         }
         Ok((netmode::report(&facts, probe.0.via_session()), canary))
     };
-    let (report, canary) = tokio::select! {
-        biased;
-        () = epoch.cancelled() => return Err(changed()),
-        measured = measured => measured?,
-    };
-    if cancel.is_cancelled() {
-        return Err(AppError::cancelled());
-    }
+    let (report, canary) = observed.during(measured).await??;
     publish(
         &shared.state,
         shared.verdicts.as_deref(),
-        &epoch,
+        &observed,
         &report,
         canary,
     )
@@ -179,7 +184,11 @@ where
     F: Future<Output = Vec<SocketAddr>>,
 {
     let servers = match scope {
-        Scope::Button => server().await,
+        Scope::Button => tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(AppError::cancelled()),
+            result = async { server().await } => result,
+        },
         Scope::Automatic => Vec::new(),
     };
     netmode::gather(probe, &servers, cancel).await
@@ -226,28 +235,26 @@ pub(super) fn direct_out(status: &TunStatus) -> Option<Loopback> {
     })
 }
 
-/// Publishes `report` and feeds what it proved about UDP, unless the network changed since
-/// `epoch` was taken. Checked under the snapshot's lock: a change's clearing of `last` can
+/// Publishes the report and feeds what it proved only for the same network and run.
+/// Checked under the snapshot's lock: a change's clearing of the last result can
 /// never be overwritten by the old network's result.
 pub(super) fn publish(
     state: &watch::Sender<MaintenanceState>,
     verdicts: Option<&Verdicts>,
-    epoch: &CancellationToken,
+    observed: &Observation<'_>,
     report: &NetReport,
     canary: Option<Canary>,
 ) -> AppResult<NetCheckView> {
     let view = view(report, canary);
-    let mut current = false;
+    let mut current = Ok(());
     state.send_if_modified(|s| {
-        current = !epoch.is_cancelled();
-        if current {
+        current = observed.current();
+        if current.is_ok() {
             s.network.last = Some(view.clone());
         }
-        current
+        current.is_ok()
     });
-    if !current {
-        return Err(changed());
-    }
+    current?;
     if let Some(verdicts) = verdicts {
         feed(verdicts, report.udp);
         feed_whitelist(verdicts, report);
