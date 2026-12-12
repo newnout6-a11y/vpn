@@ -1,7 +1,7 @@
 //! User settings: level, exceptions, switches and the maintenance reset.
 use vpnte_base::types::KillSwitchLevel;
 
-use super::{Persist, Protection, persist_failed};
+use super::{Inner, Persist, Protection, ProtectionSettings, Target, persist_failed};
 use crate::wfp::backend::RemoveReport;
 use crate::wfp::model::{KillSwitchException, ProtectionError, Toggles, Unconfirmed};
 use crate::wfp::validate;
@@ -25,33 +25,58 @@ impl Protection {
         if same && (!always || g.last_error.is_none()) {
             return Ok(());
         }
-        let prev = g.target();
-        let mut next = prev.clone();
+        let mut next = g.target();
         next.settings.level = level;
-        if always {
-            if !same {
+        self.commit_settings(&mut g, next, persist, false)
+    }
+
+    /// Apply one complete, validated policy as one logical change. The service
+    /// must not persist the new exceptions with the old level or leave toggles
+    /// applied when a later step of the same request fails.
+    pub fn apply_settings(
+        &self,
+        mut settings: ProtectionSettings,
+        persist: Persist,
+    ) -> Result<(), ProtectionError> {
+        let mut g = self.inner.lock();
+        settings.exceptions = g.checked_list(settings.exceptions)?;
+        let mut next = g.target();
+        next.settings = settings;
+        self.commit_settings(&mut g, next, persist, true)
+    }
+
+    fn commit_settings(
+        &self,
+        g: &mut Inner,
+        next: Target,
+        persist: Persist,
+        save_unchanged: bool,
+    ) -> Result<(), ProtectionError> {
+        let prev = g.target();
+        let persistent = g.persistent_block(next.settings.level);
+        let same = prev.settings == next.settings;
+        // Entering Always is intentionally different: once accepted on disk
+        // it remains the objective even when the engine is temporarily down.
+        // A retry of the same level must not depend on a second write.
+        if persistent && (prev.settings.level != next.settings.level || same) {
+            if !same || save_unchanged {
                 persist(&next.settings).map_err(persist_failed)?;
-                g.settings.level = level;
+                g.settings.clone_from(&next.settings);
             }
             let (d, skipped) = g
                 .plan(&next)
                 .inspect_err(|e| g.last_error = Some(e.clone()))?;
             g.sync(&d, true)?;
-            self.note_skipped(&mut g, skipped);
+            self.note_skipped(g, skipped);
             return Ok(());
         }
-        let applied = g
-            .plan(&next)
-            .and_then(|(d, skipped)| g.sync(&d, false).map(|()| skipped));
-        let skipped = match applied {
-            Ok(skipped) => skipped,
-            Err(e) => {
-                if let Err(again) = g.restore(&prev) {
-                    tracing::warn!(error = %again, "restoring the previous level failed");
-                }
-                return Err(e);
+        let (d, skipped) = g.plan(&next)?;
+        if let Err(e) = g.sync(&d, persistent) {
+            if let Err(again) = g.restore(&prev) {
+                tracing::warn!(error = %again, "restoring the previous protection failed");
             }
-        };
+            return Err(e);
+        }
         if let Err(e) = persist(&next.settings) {
             let err = persist_failed(e);
             return match g.restore(&prev) {
@@ -59,8 +84,8 @@ impl Protection {
                 Err(_) => Err(g.unconfirmed(Unconfirmed::Level)),
             };
         }
-        g.settings.level = level;
-        self.note_skipped(&mut g, skipped);
+        g.settings = next.settings;
+        self.note_skipped(g, skipped);
         Ok(())
     }
 

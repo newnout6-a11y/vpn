@@ -86,10 +86,9 @@ impl KillSwitch for WfpKillSwitch {
         let (protection, store) = (self.protection.clone(), self.store.clone());
         blocking(move || {
             let persist = |s: &ProtectionSettings| save_settings(&store, s);
-            protection.update_settings(settings.toggles())?;
-            protection.set_exceptions(settings.exceptions, &persist)?;
-            protection.set_level(settings.level, &persist)?;
-            save_settings(&store, &protection.settings())
+            protection
+                .apply_settings(settings, &persist)
+                .map_err(AppError::from)
         })
         .await?
     }
