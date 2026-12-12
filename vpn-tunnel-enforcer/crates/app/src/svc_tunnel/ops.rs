@@ -421,8 +421,13 @@ impl TunnelOps for TunnelService {
         let settings = self.settings.snapshot();
         let status = self.status();
         let evidence = self.ip.ip.evidence();
-        let self_test = self.ip.leaks.as_ref().and_then(|l| l.latest.lock().clone());
-        let logs = probe::EngineLogs::of(&status, self.runtime.in_service());
+        let in_service = self.runtime.in_service();
+        let self_test = self
+            .ip
+            .leaks
+            .as_ref()
+            .and_then(|l| l.samples.latest_for(in_service));
+        let logs = probe::EngineLogs::of(&status, in_service);
         probe::leak_check(
             self.ip.reader(),
             &settings,

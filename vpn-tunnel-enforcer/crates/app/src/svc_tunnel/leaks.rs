@@ -37,16 +37,38 @@ const NET_SETTLE: Duration = Duration::from_millis(1500);
 /// Routes and the TUN resolver settle after a wake or a network change before the canary asks.
 const RECHECK_DELAY: Duration = Duration::from_secs(3);
 
+/// The helper publishes the shown run already. A local monitor starting
+/// later must not erase it. Keep the channels separate even when their
+/// timestamps or complete result values happen to match.
+pub(super) struct Samples {
+    local: Arc<Mutex<Option<SelfTestResult>>>,
+    service: watch::Receiver<Option<SelfTestResult>>,
+}
+
+impl Samples {
+    pub(super) fn started(&self) {
+        self.local.lock().take();
+    }
+
+    pub(super) fn latest_for(&self, in_service: bool) -> Option<SelfTestResult> {
+        if in_service {
+            let sample = self.service.borrow().clone();
+            self.service.has_changed().ok()?;
+            sample
+        } else {
+            self.local.lock().clone()
+        }
+    }
+}
+
 /// The running watch and the latest result (for the leak check card).
 pub(super) struct Leaks {
     /// This process's own runs (idle unless it holds the filters).
     pub watch: LeakWatch,
-    pub latest: Arc<Mutex<Option<SelfTestResult>>>,
+    pub samples: Samples,
     status: watch::Receiver<TunStatus>,
     /// Woken by [`Leaks::resumed`].
     resume: Arc<Notify>,
-    /// The helper service's runs.
-    service: watch::Receiver<Option<SelfTestResult>>,
     /// Only the listed apps use this process's VPN (p-app-split): its own runs' default-route
     /// read goes around it (the service marks its runs itself).
     listed_only: ListedOnly,
@@ -88,10 +110,12 @@ impl Leaks {
         };
         Self {
             watch: LeakWatch::spawn(tester, WatchConfig::default(), gate, kill_switch, changes),
-            latest: Arc::new(Mutex::new(None)),
+            samples: Samples {
+                local: Arc::new(Mutex::new(None)),
+                service: remote.self_tests(),
+            },
             status,
             resume: Arc::new(Notify::new()),
-            service: remote.self_tests(),
             listed_only,
         }
     }
@@ -111,13 +135,13 @@ impl Leaks {
         protection: Option<Arc<Protection>>,
         cancel: CancellationToken,
     ) {
-        let mut service = self.service.clone();
+        let mut service = self.samples.service.clone();
         service.mark_changed(); // A take-over may have published its first result already.
         let results = Results {
             own: self.watch.subscribe(),
             service: Some(service),
-            latest: self.latest.clone(),
-            displayed_service: None,
+            latest_local: self.samples.local.clone(),
+            forwarded_service: None,
             listed_only: self.listed_only.clone(),
         };
         tokio::spawn(forward(
@@ -148,23 +172,13 @@ struct Results {
     own: broadcast::Receiver<LeakEvent>,
     /// `None` once the service's channel closed.
     service: Option<watch::Receiver<Option<SelfTestResult>>>,
-    latest: Arc<Mutex<Option<SelfTestResult>>>,
-    /// Which service sample, if any, this forwarder put on the card. The
-    /// timestamp alone cannot distinguish a replacement session or a local run.
-    displayed_service: Option<SelfTestResult>,
+    latest_local: Arc<Mutex<Option<SelfTestResult>>>,
+    /// Deduplicate notifications only. The card reads the helper watch directly.
+    forwarded_service: Option<SelfTestResult>,
     listed_only: ListedOnly,
 }
 
 impl Results {
-    fn clear_service(&mut self) {
-        if let Some(previous) = self.displayed_service.take() {
-            let mut shown = self.latest.lock();
-            if shown.as_ref() == Some(&previous) {
-                *shown = None;
-            }
-        }
-    }
-
     /// The next finished run; `None` once this process's watch is gone (shutdown).
     async fn next(&mut self) -> Option<LeakEvent> {
         loop {
@@ -172,8 +186,7 @@ impl Results {
                 event = self.own.recv() => match event {
                     Ok(event) => {
                         let result = event.result.with_scope((self.listed_only)());
-                        self.displayed_service = None;
-                        *self.latest.lock() = Some(result.clone());
+                        *self.latest_local.lock() = Some(result.clone());
                         let verdict = verdict(&result);
                         return Some(LeakEvent { verdict, result, ..event });
                     }
@@ -182,14 +195,13 @@ impl Results {
                 },
                 result = next_service(&mut self.service) => {
                     let Some(result) = result else {
-                        self.clear_service();
+                        self.forwarded_service = None;
                         continue;
                     };
-                    if self.displayed_service.as_ref() == Some(&result) {
+                    if self.forwarded_service.as_ref() == Some(&result) {
                         continue;
                     }
-                    self.displayed_service = Some(result.clone());
-                    *self.latest.lock() = Some(result.clone());
+                    self.forwarded_service = Some(result.clone());
                     let verdict = verdict(&result);
                     return Some(LeakEvent { reason: "service", verdict, result });
                 }
@@ -490,8 +502,8 @@ mod tests {
         let mut results = Results {
             own: own_rx,
             service: Some(service.subscribe()),
-            displayed_service: None,
-            latest: Arc::new(Mutex::new(None)),
+            forwarded_service: None,
+            latest_local: Arc::new(Mutex::new(None)),
             listed_only: Arc::new(|| false),
         };
         service.send_replace(Some(run(1, true)));
@@ -534,8 +546,8 @@ mod tests {
         let mut results = Results {
             own: own_rx,
             service: Some(service.subscribe()),
-            displayed_service: None,
-            latest: Arc::new(Mutex::new(None)),
+            forwarded_service: None,
+            latest_local: Arc::new(Mutex::new(None)),
             listed_only: Arc::new(|| false),
         };
         service.send_replace(Some(run(1, false)));
@@ -550,17 +562,63 @@ mod tests {
         service.send_replace(None);
         consume_clear(&mut results);
         assert_eq!(
-            *results.latest.lock(),
+            *results.latest_local.lock(),
             Some(local),
             "even identical local data belongs to the local source"
         );
         service.send_replace(Some(run(2, false)));
         next(&mut results).await;
-        *results.latest.lock() = Some(run(3, false));
+        *results.latest_local.lock() = Some(run(3, false));
         drop(service);
         consume_clear(&mut results);
-        assert_eq!(*results.latest.lock(), Some(run(3, false)));
+        assert_eq!(*results.latest_local.lock(), Some(run(3, false)));
         assert!(results.service.is_none());
+    }
+
+    /// The helper may report the adopted run before monitor.start. Starting
+    /// the monitor must not drop that sample or wait for a duplicate event.
+    #[tokio::test]
+    async fn a_takeover_sample_survives_monitor_start_and_follows_loss_and_resume() {
+        let (_own, own_rx) = broadcast::channel(4);
+        let service = watch::channel(None).0;
+        let samples = Samples {
+            local: Arc::new(Mutex::new(Some(run(1, true)))),
+            service: service.subscribe(),
+        };
+        let mut results = Results {
+            own: own_rx,
+            service: Some(samples.service.clone()),
+            forwarded_service: None,
+            latest_local: samples.local.clone(),
+            listed_only: Arc::new(|| false),
+        };
+        service.send_replace(Some(run(2, false)));
+        assert_eq!(next(&mut results).await.result, run(2, false));
+        assert_eq!(samples.latest_for(false), Some(run(1, true)));
+        samples.started();
+        assert_eq!(samples.latest_for(true), Some(run(2, false)));
+        assert_eq!(samples.latest_for(false), None);
+        service.send_replace(None);
+        assert_eq!(
+            samples.latest_for(true),
+            None,
+            "lost before the forwarder ran"
+        );
+        consume_clear(&mut results);
+        service.send_replace(Some(run(2, true)));
+        samples.started();
+        assert_eq!(
+            samples.latest_for(true),
+            Some(run(2, true)),
+            "same timestamp"
+        );
+        assert_eq!(next(&mut results).await.result, run(2, true));
+        drop(service);
+        assert_eq!(
+            samples.latest_for(true),
+            None,
+            "closed, even with a last value"
+        );
     }
 
     #[tokio::test]
@@ -570,8 +628,8 @@ mod tests {
         let mut results = Results {
             own: own_rx,
             service: Some(service.subscribe()),
-            displayed_service: None,
-            latest: Arc::new(Mutex::new(None)),
+            forwarded_service: None,
+            latest_local: Arc::new(Mutex::new(None)),
             listed_only: Arc::new(|| false),
         };
         service.send_replace(Some(run(5, false)));
@@ -580,12 +638,12 @@ mod tests {
         assert_eq!(next(&mut results).await.verdict, SelfTestVerdict::Leak);
         service.send_replace(None);
         consume_clear(&mut results);
-        assert!(results.latest.lock().is_none());
+        assert!(results.latest_local.lock().is_none());
         service.send_replace(Some(run(5, true)));
         assert_eq!(next(&mut results).await.result, run(5, true));
         drop(service);
         consume_clear(&mut results);
-        assert!(results.latest.lock().is_none());
+        assert!(results.latest_local.lock().is_none());
     }
 
     /// p-app-split (a): with only the listed apps on this process's VPN, an own run's
@@ -597,8 +655,8 @@ mod tests {
         let mut results = Results {
             own: own_rx,
             service: None,
-            displayed_service: None,
-            latest: Arc::new(Mutex::new(None)),
+            forwarded_service: None,
+            latest_local: Arc::new(Mutex::new(None)),
             listed_only: Arc::new(|| true),
         };
         let local = LeakEvent {
@@ -632,8 +690,8 @@ mod tests {
         let mut results = Results {
             own: own_rx,
             service: Some(service.subscribe()),
-            displayed_service: None,
-            latest: Arc::new(Mutex::new(None)),
+            forwarded_service: None,
+            latest_local: Arc::new(Mutex::new(None)),
             listed_only: Arc::new(|| false),
         };
         drop(service);

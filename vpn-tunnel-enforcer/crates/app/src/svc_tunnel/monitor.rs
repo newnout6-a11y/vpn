@@ -201,8 +201,8 @@ impl Monitor for IpWatch {
         };
         let conn = self.conn.fetch_add(1, Ordering::Relaxed) + 1;
         if let Some(leaks) = &self.leaks {
-            // The leak check card shows this session's self-test only.
-            leaks.latest.lock().take();
+            // Reset local evidence, not a helper sample that arrived during take-over.
+            leaks.samples.started();
         }
         self.ip
             .start(conn, exit, check_interval(&self.settings.snapshot()));
