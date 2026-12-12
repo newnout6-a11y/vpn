@@ -11,13 +11,12 @@
 //! service restarted and resumes its session) is shown as ended, then re-attached the same way
 //! (`reattach`, p-follow); a drop the kill switch held stays paused meanwhile, and the resumed
 //! run joins that pause as its recovery (`adopt`, fix-follow).
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use vpnte_base::types::{Notice, OutboundFault};
 use vpnte_base::{AppError, ErrorKind, Msg};
@@ -34,6 +33,7 @@ use vpnte_tunnel::runtime::InputsSource;
 use crate::boot::service::Presence;
 use crate::svc_core::docs::ProtectionDoc;
 
+mod calls;
 #[cfg(test)]
 mod elevated;
 mod failover;
@@ -110,7 +110,6 @@ struct Inner {
     /// Counts links lost without the app asking (the service restarted): each one re-attaches.
     losses: watch::Sender<u64>,
     link: tokio::sync::Mutex<Option<Link>>,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Result<Reply, WireError>>>>,
     state: Mutex<State>,
     shutdown: CancellationToken,
     /// The selected server's names resolved before the click (S3-09 (b)): a start's hints.
@@ -119,10 +118,24 @@ struct Inner {
     servers: std::sync::OnceLock<Arc<vpnte_servers::store::Servers>>,
 }
 
-/// A live connection: its writing half and a token cancelled when its reader ends.
+type Replies = calls::Calls<Result<Reply, WireError>>;
+
+/// A live connection and its own request namespace. Do not pass the requests
+/// half alone to a delayed task: a new link starts numbering from scratch.
+#[derive(Clone)]
 struct Link {
     requests: Requests,
+    calls: Arc<Replies>,
+    /// Cancelled if the owner drops the in-progress handshake.
+    aborted: CancellationToken,
+    /// Cancelled only after this reader has finished all state changes.
     gone: CancellationToken,
+}
+
+impl Link {
+    fn live(&self) -> bool {
+        !self.aborted.is_cancelled() && !self.calls.closed()
+    }
 }
 
 #[derive(Default)]
@@ -277,7 +290,6 @@ impl Remote {
             self_test: watch::channel(None).0,
             losses: watch::channel(0).0,
             link: tokio::sync::Mutex::new(None),
-            pending: Mutex::new(HashMap::new()),
             state: Mutex::new(State::default()),
             shutdown,
             ahead: std::sync::OnceLock::new(),
@@ -382,10 +394,16 @@ impl Remote {
     /// The current connection, or a new one (the pipe's server checked first). A service the
     /// SCM reports as starting or running gets [`START_WAIT`] to open its pipe; a failure says
     /// what is true: not installed, still starting, stopped, or another program on its pipe.
-    async fn link(&self) -> Result<Requests, CallError> {
+    async fn link(&self) -> Result<Link, CallError> {
         let mut slot = self.0.link.lock().await;
-        if let Some(link) = slot.as_ref().filter(|l| !l.gone.is_cancelled()) {
-            return Ok(link.requests.clone());
+        if let Some(link) = slot.as_ref() {
+            if link.live() {
+                return Ok(link.clone());
+            }
+            // Never let an old reader publish a loss into a new session. The
+            // dispatcher finishes without acquiring the link mutex.
+            link.gone.cancelled().await;
+            *slot = None;
         }
         let deadline = tokio::time::Instant::now() + START_WAIT;
         let mut pause = START_PAUSES.0;
@@ -415,22 +433,37 @@ impl Remote {
         let (protocol, _) = hello.map_err(outdated)?;
         self.0.protocol.store(protocol, Ordering::Relaxed);
         let (requests, frames) = client.split().await?;
-        let gone = CancellationToken::new();
+        let link = Link {
+            requests,
+            calls: Arc::new(Replies::default()),
+            aborted: CancellationToken::new(),
+            gone: CancellationToken::new(),
+        };
+        // Hold the slot across setup, but keep the reader reachable even if
+        // the caller is cancelled midway through Steps / RuleProof / Status.
+        let setup = link.aborted.clone().drop_guard();
+        *slot = Some(link.clone());
         {
             let mut st = self.0.state.lock();
             st.gens.relink();
             // Nothing is shown until the service's view is in (`settle`).
             st.attaching = true;
         }
-        tokio::spawn(dispatch(self.0.clone(), frames, gone.clone()));
+        tokio::spawn(dispatch(
+            self.0.clone(),
+            frames,
+            link.calls.clone(),
+            link.aborted.clone(),
+            link.gone.clone(),
+        ));
         // p-connect-live: the status carries the operation steps from now on (before the first
         // view, so it has them). An older service answers `badRequest`: the start page then
         // shows its caption and ruler as before.
         // Independent, id-matched calls. An older service can refuse either
         // capability; that never blocks the connection or changes routing.
         let (steps, rules) = tokio::join!(
-            self.send(&requests, Request::Steps),
-            self.send(&requests, Request::RuleProof),
+            self.send(&link, Request::Steps),
+            self.send(&link, Request::RuleProof),
         );
         if let Err(err) = rules {
             tracing::debug!(error = ?err, "the service sends no rule snapshot proof");
@@ -438,22 +471,22 @@ impl Remote {
         if let Err(err) = steps {
             tracing::debug!(error = ?err, "the service sends no operation steps");
         }
-        let view = self.send(&requests, Request::Status).await;
-        self.settle(view);
+        let view = self.send(&link, Request::Status).await;
+        self.settle(view, &link)?;
+        let _ = setup.disarm();
         // The Hello made this connection the controller: the user's own lists go now.
-        self.hand_over(requests.clone());
-        *slot = Some(Link {
-            requests: requests.clone(),
-            gone,
-        });
-        Ok(requests)
+        self.hand_over(link.clone());
+        Ok(link)
     }
 
     /// The first view of a new connection: a session the service kept for this user (his app's
     /// window crashed) is parked for a take-over instead of shown — the lifecycle's connect would
     /// stop a running one first; otherwise what arrived meanwhile is shown.
-    fn settle(&self, view: Result<Reply, CallError>) {
+    fn settle(&self, view: Result<Reply, CallError>, link: &Link) -> Result<(), CallError> {
         let mut st = self.0.state.lock();
+        if !link.live() {
+            return Err(lost());
+        }
         st.attaching = false;
         if let Ok(Reply::Status(reply)) = view {
             absorb(&mut st, &reply);
@@ -464,32 +497,35 @@ impl Remote {
                 st.kept = reply.kept;
                 st.parked = Some(reply.tunnel.into());
                 st.waiting = false;
-                return;
+                return Ok(());
             }
         }
-        if st.waiting {
-            return;
-        }
-        if let Some(status) = st.parked.take() {
-            drop(st);
+        if !st.waiting
+            && let Some(status) = st.parked.take()
+        {
             self.0.status.send_replace(status);
         }
+        Ok(())
     }
 
-    /// One request and its answer; the events it caused are published before it returns.
     /// speed3 S3-06 (b): the user's routing inputs (his Smart RU lists among them) handed to the
     /// service while it is idle: right after this connection became the controller and after
     /// every list update, so the service checks the lists before the click, not inside the first
     /// start (lab live-10 L10-3: 4.6-4.8 s). The service stores and checks them; it restarts
     /// nothing, and a start still carries its own inputs.
-    fn hand_over(&self, requests: Requests) {
+    fn hand_over(&self, link: Link) {
         let this = self.clone();
         tokio::spawn(async move {
-            let Ok(inputs) = this.0.inputs.snapshot().await else {
+            let inputs = tokio::select! {
+                biased;
+                () = link.gone.cancelled() => return,
+                result = this.0.inputs.snapshot() => result,
+            };
+            let Ok(inputs) = inputs else {
                 return;
             };
             let routing = Box::new(start::routing(&inputs));
-            if let Err(err) = this.send(&requests, Request::Inputs(routing)).await {
+            if let Err(err) = this.send(&link, Request::Inputs(routing)).await {
                 tracing::debug!(error = %err, "routing inputs not handed over");
             }
         });
@@ -510,31 +546,27 @@ impl Remote {
                     changed = lists.changed() => if changed.is_err() { return },
                 }
                 let link = this.0.link.lock().await;
-                let live = link.as_ref().filter(|l| !l.gone.is_cancelled());
-                if let Some(requests) = live.map(|l| l.requests.clone()) {
-                    this.hand_over(requests);
+                if let Some(live) = link.as_ref().filter(|l| l.live()) {
+                    this.hand_over(live.clone());
                 }
             }
         });
     }
 
+    /// One request and its answer; the events it caused are published before it returns.
     async fn call(&self, request: Request) -> Result<Reply, CallError> {
-        let requests = self.link().await?;
-        self.send(&requests, request).await
+        let link = self.link().await?;
+        self.send(&link, request).await
     }
 
-    async fn send(&self, requests: &Requests, request: Request) -> Result<Reply, CallError> {
-        let id = requests.id();
-        let (tx, rx) = oneshot::channel();
-        self.0.pending.lock().insert(id, tx);
-        if let Err(err) = requests.send(id, request).await {
-            self.0.pending.lock().remove(&id);
-            return Err(err);
-        }
-        match rx.await {
-            Ok(Ok(reply)) => Ok(reply),
-            Ok(Err(wire)) => Err(CallError::Service(wire)),
-            Err(_) => Err(lost()),
+    async fn send(&self, link: &Link, request: Request) -> Result<Reply, CallError> {
+        let id = link.requests.id();
+        let ticket = link.calls.register(id).ok_or_else(lost)?;
+        link.requests.send(id, request).await?;
+        match ticket.receive().await {
+            Some(Ok(reply)) => Ok(reply),
+            Some(Err(wire)) => Err(CallError::Service(wire)),
+            None => Err(lost()),
         }
     }
 
@@ -623,9 +655,7 @@ impl Remote {
     /// The token of the link that is up, if one is.
     async fn live_link(&self) -> Option<CancellationToken> {
         let slot = self.0.link.lock().await;
-        slot.as_ref()
-            .filter(|l| !l.gone.is_cancelled())
-            .map(|l| l.gone.clone())
+        slot.as_ref().filter(|l| l.live()).map(|l| l.gone.clone())
     }
 
     async fn resumed_session(&self) -> Option<KeptSession> {
@@ -770,14 +800,21 @@ fn absorb(st: &mut State, reply: &StatusReply) {
 /// caller after the events before it. Not stopped by the app's shutdown token: the quit cancels
 /// it before the tunnel's last stop, which must still reach the service and hear its answer
 /// (owner logs O-1: else Quit left the service's session running and read as a failed stop).
-async fn dispatch(inner: Arc<Inner>, mut frames: Frames, gone: CancellationToken) {
+async fn dispatch(
+    inner: Arc<Inner>,
+    mut frames: Frames,
+    calls: Arc<Replies>,
+    aborted: CancellationToken,
+    gone: CancellationToken,
+) {
     loop {
-        match frames.next().await {
-            Ok(Incoming::Answer { id, result }) => {
-                if let Some(tx) = inner.pending.lock().remove(&id) {
-                    let _ = tx.send(result);
-                }
-            }
+        let frame = tokio::select! {
+            biased;
+            () = aborted.cancelled() => break,
+            frame = frames.next() => frame,
+        };
+        match frame {
+            Ok(Incoming::Answer { id, result }) => calls.resolve(id, result),
             Ok(Incoming::Event(Event::Status(wire))) => on_status(&inner, *wire),
             Ok(Incoming::Event(Event::Tunnel(wire))) => on_tunnel(&inner, wire),
             Ok(Incoming::Event(Event::Notice(notice))) => {
@@ -789,8 +826,12 @@ async fn dispatch(inner: Arc<Inner>, mut frames: Frames, gone: CancellationToken
             }
         }
     }
-    gone.cancel();
+    calls.close();
     on_lost(&inner);
+    gone.cancel();
+    if !aborted.is_cancelled() && !inner.shutdown.is_cancelled() {
+        inner.losses.send_modify(|n| *n += 1);
+    }
 }
 
 fn on_status(inner: &Inner, mut wire: StatusWire) {
@@ -836,9 +877,9 @@ fn on_tunnel(inner: &Inner, wire: TunnelEventWire) {
 /// shown as ended (the service is out of reach; it never reads as running). Unless the app is
 /// closing, the loss is counted: the tunnel re-attaches (`reattach`).
 fn on_lost(inner: &Inner) {
-    inner.pending.lock().clear();
     {
         let mut st = inner.state.lock();
+        st.attaching = false;
         st.kept = None;
         st.parked = None;
     }
@@ -864,8 +905,5 @@ fn on_lost(inner: &Inner) {
             let open = s.steps.as_ref().is_some_and(|o| o.end.is_none());
             open && s.steps.take().is_some()
         });
-    }
-    if !inner.shutdown.is_cancelled() {
-        inner.losses.send_modify(|n| *n += 1);
     }
 }
