@@ -29,13 +29,17 @@ impl Meter {
         let mut open = HashMap::with_capacity(flows.len());
         let vpn = |f: &&Connection| f.chains.last().is_some_and(|out| out == PROXY_OUT);
         for flow in flows.iter().filter(vpn) {
-            let (up, down) = self.flows.get(&flow.id).copied().unwrap_or_default();
-            self.up += flow.upload.saturating_sub(up);
-            self.down += flow.download.saturating_sub(down);
-            open.insert(
-                flow.id.clone(),
-                (flow.upload.max(up), flow.download.max(down)),
-            );
+            // A snapshot can repeat an ID, even out of order. Advance each direction's
+            // high-water mark in the new map, starting from the previous snapshot only once.
+            let (up, down) = open
+                .entry(flow.id.clone())
+                .or_insert_with(|| self.flows.get(&flow.id).copied().unwrap_or_default());
+            self.up = self.up.saturating_add(flow.upload.saturating_sub(*up));
+            self.down = self
+                .down
+                .saturating_add(flow.download.saturating_sub(*down));
+            *up = (*up).max(flow.upload);
+            *down = (*down).max(flow.download);
         }
         self.flows = open;
         (self.up, self.down)

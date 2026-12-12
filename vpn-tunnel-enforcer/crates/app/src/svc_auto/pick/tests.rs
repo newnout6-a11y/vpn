@@ -156,6 +156,42 @@ fn the_meter_counts_only_traffic_through_the_server() {
     assert_eq!(meter.add(&next, &[flow("v", 7, 1, "proxy-out")]), (7, 1));
 }
 
+#[test]
+fn the_meter_charges_duplicate_ids_once_per_direction() {
+    let run = ClashEndpoint {
+        port: 9090,
+        secret: "a".repeat(32),
+    };
+    let mut meter = Meter::default();
+    assert_eq!(meter.add(&run, &[flow("v", 50, 10, "proxy-out")]), (50, 10));
+    let repeated = [
+        flow("v", 80, 30, "proxy-out"),
+        flow("v", 70, 40, "proxy-out"),
+        flow("v", 99, 99, "direct-out"),
+        flow("v", 60, 20, "proxy-out"),
+        flow("w", 5, 3, "proxy-out"),
+    ];
+    assert_eq!(meter.add(&run, &repeated), (85, 43));
+    assert_eq!(meter.add(&run, &repeated), (85, 43));
+    // A stale last item must not lower the high-water mark for the next read.
+    assert_eq!(meter.add(&run, &[flow("v", 82, 31, "proxy-out")]), (87, 43));
+}
+
+#[test]
+fn the_meter_saturates_total_bytes_instead_of_wrapping() {
+    let run = ClashEndpoint {
+        port: 9090,
+        secret: "a".repeat(32),
+    };
+    let mut meter = Meter::default();
+    let open = [
+        flow("v", 1, u64::MAX, "proxy-out"),
+        flow("w", u64::MAX, 1, "proxy-out"),
+    ];
+    assert_eq!(meter.add(&run, &open), (u64::MAX, u64::MAX));
+    assert_eq!(meter.add(&run, &[]), (u64::MAX, u64::MAX));
+}
+
 /// Review fixes a8/b7/b10: what traffic does follows the live state, the capture and the
 /// kill-switch level; with the kill switch off and the session gone it goes direct.
 #[test]
