@@ -401,3 +401,69 @@ async fn a_held_drop_whose_resume_fails_ends_the_pause() {
         .expect("a connect is admitted again");
     second.cancel();
 }
+
+/// A read can finish before the waiting task runs. Subsequent pushes have
+/// precedence, but only the reply can confer a hand-over receipt.
+#[test]
+fn newer_push_carries_a_confirmed_run_but_cannot_recreate_it() {
+    use super::super::{Snapshot, State, absorb};
+    use vpnte_service::proto::{StartReceiptWire, StatusReply, StatusWire};
+    let engine = EngineRun {
+        kind: Engine::SingBox,
+        reason: None,
+    };
+    let receipt = StartReceipt {
+        generation: 10,
+        pid: 7,
+        started_at: 1,
+        engine,
+        warnings: vec![],
+    };
+    let tunnel = StatusWire::from(&TunStatus {
+        running: true,
+        capture: Some(CaptureKind::Tun),
+        pid: Some(receipt.pid),
+        started_at: Some(receipt.started_at),
+        engine: Some(engine),
+        ..Default::default()
+    });
+    let reply = StatusReply {
+        tunnel: tunnel.clone(),
+        last_exit: None,
+        recent_fault: None,
+        protection: ProtectionWire::unknown(KillSwitchLevel::Standard),
+        kept: Some(KeptSession {
+            receipt: StartReceiptWire::from(&receipt),
+            server_id: Some("fixture".to_owned()),
+            local_proxy: None,
+        }),
+    };
+    let mut state = State {
+        attaching: true,
+        ..Default::default()
+    };
+    absorb(&mut state, &reply);
+    let mut next = Snapshot::from(tunnel.clone());
+    next.status.proxy_reachable = false;
+    next.follow(state.parked.take());
+    state.parked = Some(next);
+    assert!(state.park_confirmed());
+    assert_eq!(state.kept, reply.kept);
+    assert!(!state.parked.as_ref().unwrap().status.proxy_reachable);
+
+    for changed in [
+        StatusWire::default(),
+        StatusWire {
+            pid: Some(8),
+            ..tunnel.clone()
+        },
+    ] {
+        absorb(&mut state, &reply);
+        let mut different = Snapshot::from(changed);
+        different.follow(state.parked.take());
+        let mut reused = Snapshot::from(tunnel.clone());
+        reused.follow(Some(different));
+        state.parked = Some(reused);
+        assert!(!state.park_confirmed(), "a fresh receipt is needed");
+    }
+}

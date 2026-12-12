@@ -157,10 +157,26 @@ struct State {
     rule_sets: Option<RuleSetsWire>,
 }
 
+impl State {
+    /// A reply and the pushes following it have already been applied in
+    /// receive order. Only the still confirmed run may be parked for adoption.
+    fn park_confirmed(&mut self) -> bool {
+        let Some(kept) = self.parked.as_ref().and_then(|s| s.confirmed.clone()) else {
+            return false;
+        };
+        self.kept = Some(kept);
+        self.waiting = false;
+        true
+    }
+}
+
 /// The sample is evidence for this status, not a cache across sessions.
 struct Snapshot {
     status: TunStatus,
     sample: Option<SelfTestResult>,
+    /// Only a solicited Status reply can confirm a kept session. A later
+    /// push can refresh its evidence, but cannot create or revive a receipt.
+    confirmed: Option<KeptSession>,
 }
 
 impl From<StatusWire> for Snapshot {
@@ -173,11 +189,26 @@ impl From<StatusWire> for Snapshot {
         Self {
             status: wire.into(),
             sample,
+            confirmed: None,
         }
     }
 }
 
 impl Snapshot {
+    fn follow(&mut self, previous: Option<Self>) {
+        if let Some(old) = previous
+            && self.status.running
+            && self.status.pid.is_some()
+            && old.status.pid == self.status.pid
+            && old.status.started_at == self.status.started_at
+            && old.status.capture == self.status.capture
+            && old.status.session == self.status.session
+            && old.status.engine == self.status.engine
+        {
+            self.confirmed = old.confirmed;
+        }
+    }
+
     fn show(self, inner: &Inner) {
         // Frequent pushes of unchanged status must not wake the dashboard.
         inner.status.send_if_modified(|shown| {
@@ -536,18 +567,10 @@ impl Remote {
             return Err(lost());
         }
         st.attaching = false;
-        if let Ok(Reply::Status(reply)) = view {
-            absorb(&mut st, &reply);
-            if reply.kept.is_some() {
-                tracing::info!(
-                    "the service kept a session for this user: waiting for the take-over"
-                );
-                st.kept = reply.kept;
-                st.parked = Some(reply.tunnel.into());
-                self.0.show_test(None);
-                st.waiting = false;
-                return Ok(());
-            }
+        if matches!(view, Ok(Reply::Status(_))) && st.park_confirmed() {
+            tracing::info!("the service kept a session for this user: waiting for the take-over");
+            self.0.show_test(None);
+            return Ok(());
         }
         if !st.waiting
             && let Some(status) = st.parked.take()
@@ -631,7 +654,10 @@ impl Remote {
         cancel: Option<&CancellationToken>,
     ) -> Result<Reply, CallError> {
         let id = link.requests.id();
-        let ticket = link.calls.register(id).ok_or_else(lost)?;
+        let ticket = link
+            .calls
+            .register(id, matches!(request, Request::Status))
+            .ok_or_else(lost)?;
         link.requests
             .send_unless_cancelled(id, request, cancel)
             .await?;
@@ -654,11 +680,9 @@ impl Remote {
             Reply::Status(reply) => *reply,
             other => return Err(unexpected(&other)),
         };
-        let mut st = self.0.state.lock();
         if !link.live() {
             return Err(lost());
         }
-        absorb(&mut st, &reply);
         Ok((link, reply))
     }
 
@@ -759,17 +783,14 @@ impl Remote {
             if !self.pause().await {
                 return None;
             }
-            let (link, reply) = self.refresh_link().await.ok()?;
+            let (link, _) = self.refresh_link().await.ok()?;
             let mut st = self.0.state.lock();
             if !link.live() {
                 return None;
             }
             // Not after an operation of the app began: its own start's events must flow.
-            if reply.kept.is_some() && st.waiting {
-                st.kept = reply.kept;
-                st.parked = Some(reply.tunnel.into());
+            if st.waiting && st.park_confirmed() {
                 self.0.show_test(None);
-                st.waiting = false;
             }
         }
         self.0.state.lock().kept.clone()
@@ -885,6 +906,13 @@ fn absorb(st: &mut State, reply: &StatusReply) {
     }
     st.recent_fault = reply.recent_fault;
     st.rule_sets = reply.tunnel.rule_sets.clone();
+    if st.attaching || st.waiting || st.kept.is_some() {
+        let mut view = Snapshot::from(reply.tunnel.clone());
+        if view.status.running {
+            view.confirmed = reply.kept.clone();
+        }
+        st.parked = Some(view);
+    }
 }
 
 /// Reads the connection until it ends: events are published in order, each answer reaches its
@@ -905,7 +933,13 @@ async fn dispatch(
             frame = frames.next() => frame,
         };
         match frame {
-            Ok(Incoming::Answer { id, result }) => calls.resolve(id, result),
+            // A oneshot wakes its caller, but the next buffered push can
+            // be read first. Apply Status here; the caller must not replay it.
+            Ok(Incoming::Answer { id, result }) => calls.resolve(id, result, |answer| {
+                if let Ok(Reply::Status(reply)) = answer {
+                    absorb(&mut inner.state.lock(), reply);
+                }
+            }),
             Ok(Incoming::Event(Event::Status(wire))) => on_status(&inner, *wire),
             Ok(Incoming::Event(Event::Tunnel(wire))) => on_tunnel(&inner, wire),
             Ok(Incoming::Event(Event::Notice(notice))) => {
@@ -932,8 +966,9 @@ fn on_status(inner: &Inner, mut wire: StatusWire) {
     }
     st.recent_fault = wire.recent_fault.take();
     st.rule_sets = wire.rule_sets.take();
-    let view = Snapshot::from(wire);
+    let mut view = Snapshot::from(wire);
     if st.attaching || st.waiting || st.kept.is_some() {
+        view.follow(st.parked.take());
         st.parked = Some(view);
         inner.show_test(None);
         return;

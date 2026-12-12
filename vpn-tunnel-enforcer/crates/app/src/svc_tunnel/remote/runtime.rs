@@ -189,7 +189,7 @@ impl Remote {
     /// one the runtime brought back by itself: [`Remote::adopt`]).
     pub(super) async fn take_over(&self) -> Result<StartReceipt, TunError> {
         let expected = self.0.state.lock().kept.clone();
-        let (link, reply) = self.refresh_link().await.map_err(tun_error)?;
+        let (link, _) = self.refresh_link().await.map_err(tun_error)?;
         let mut st = self.0.state.lock();
         if !link.live() {
             return Err(tun_error(super::lost()));
@@ -206,7 +206,9 @@ impl Remote {
         if st.kept.as_ref() != Some(&expected) {
             return Err(not_running().into());
         }
-        let Some(kept) = reply.kept.filter(|_| reply.tunnel.running) else {
+        // A newer push may already have updated or ended this run between
+        // receipt of the answer and polling this future again.
+        let Some(kept) = st.parked.as_mut().and_then(|view| view.confirmed.take()) else {
             st.kept = None;
             st.parked = None;
             self.0.show_test(None);
@@ -215,13 +217,13 @@ impl Remote {
         if expected.server_id != kept.server_id || expected.local_proxy != kept.local_proxy {
             return Err(not_running().into());
         }
+        let view = st.parked.take().ok_or_else(not_running)?;
         st.kept = None;
-        st.parked = None;
         let generation = st.gens.native(kept.receipt.generation);
         tracing::info!(generation, "kept session taken over");
         let events = &self.0.events;
         let _ = events.send(TunnelEvent::StartBegan { generation });
-        super::Snapshot::from(reply.tunnel).show(&self.0);
+        view.show(&self.0);
         let _ = events.send(TunnelEvent::Status(TunStatusKind::Running));
         let _ = events.send(TunnelEvent::StartFinished {
             generation,
