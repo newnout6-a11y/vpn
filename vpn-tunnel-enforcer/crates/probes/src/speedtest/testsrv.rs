@@ -201,20 +201,22 @@ async fn read_head(reader: &mut BufReader<TcpStream>) -> std::io::Result<Option<
 }
 
 /// Takes a request body through the line (an aborted upload ends here with an error).
-async fn read_body(
-    reader: &mut BufReader<TcpStream>,
+async fn read_body<F: Future<Output = ()>>(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
     len: u64,
-    shared: &Shared,
+    mut take: impl FnMut(u64) -> F,
 ) -> std::io::Result<()> {
     let mut buf = vec![0u8; PIECE as usize];
     let mut left = len;
     while left > 0 {
         let want = left.min(PIECE) as usize;
-        shared.shaper.take(want as u64).await;
         let n = reader.read(&mut buf[..want]).await?;
         if n == 0 {
             return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
+        // A buffered header tail or a short TCP read need not fill the requested slice.
+        // Reserve bandwidth for the bytes actually received, never the unread remainder.
+        take(n as u64).await;
         left -= n as u64;
     }
     Ok(())
@@ -265,7 +267,7 @@ async fn serve(stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
         shared.log.lock().push(request.clone());
         let reply = (shared.route)(&request);
         if let Some(len) = request.content_length {
-            read_body(&mut reader, len, shared).await?;
+            read_body(&mut reader, len, |n| shared.shaper.take(n)).await?;
         }
         tokio::time::sleep(line.rtt).await;
         let close = if line.keep_alive {
@@ -332,4 +334,39 @@ pub(crate) fn bytes_param(target: &str) -> Option<u64> {
     target
         .split(['?', '&'])
         .find_map(|kv| kv.strip_prefix("bytes=")?.parse().ok())
+}
+
+#[tokio::test]
+async fn upload_shaping_charges_only_the_actual_buffered_fragment() {
+    let data = vec![0u8; PIECE as usize + 1];
+    let mut reader = BufReader::with_capacity(4096, data.as_slice());
+    // As after parsing a header: part of the body is already in the read buffer.
+    assert_eq!(reader.fill_buf().await.unwrap().len(), 4096);
+    let mut charges = Vec::new();
+    read_body(&mut reader, PIECE, |n| {
+        charges.push(n);
+        std::future::ready(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(charges, [4096, PIECE - 4096]);
+    assert_eq!(
+        reader.read_u8().await.unwrap(),
+        0,
+        "keep the following byte"
+    );
+}
+
+#[tokio::test]
+async fn an_aborted_upload_never_bills_an_unread_tail() {
+    let mut reader = &b"abc"[..];
+    let mut charges = Vec::new();
+    let err = read_body(&mut reader, PIECE, |n| {
+        charges.push(n);
+        std::future::ready(())
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    assert_eq!(charges, [3]);
 }
