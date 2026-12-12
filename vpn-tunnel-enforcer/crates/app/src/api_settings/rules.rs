@@ -1,5 +1,5 @@
 //! DNS profiles and domain rules (`rules.json`). Every change is one `Store::update`; the
-//! tunnel regenerates its routing fragments from the store change (app-tunnel).
+//! tunnel reads the saved routing inputs on engine start. Saving here does not restart it.
 use std::path::PathBuf;
 use std::sync::Arc;
 

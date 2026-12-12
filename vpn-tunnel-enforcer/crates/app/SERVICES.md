@@ -3,23 +3,26 @@
 `crate::services` holds the shared types; `crate::svc_core` builds them. Everything the API
 packages (`api_*`), `svc_tunnel` and `boot` / `root` share goes through one `Arc<Backend>`.
 Add a field or a `TunnelOps` method only additively, re-reading `services.rs` right before the
-edit. Privileged operations exist only when the process is elevated (NOADMIN §0): otherwise they
-return `svc_core::needs_admin()` (`Permission`, `app.base.needsAdmin`: «Доступно, только если
-приложение запущено от имени администратора») and the UI shows them as unavailable, never as
-working.
+edit. An installed helper can own TUN and WFP for an unelevated desktop. Local privileged
+operations still require elevation (`svc_core::needs_admin`); if neither route is available,
+a request for Hard never silently becomes a proxy session. An installed helper that is still
+starting or fails to answer is not evidence of a working connection.
 
 ## Start order (`root::run`, app-main)
 0. `main`: `--crash-watch <pid>` (ks-b) returns into `crash_watch::run` before anything below:
    the crash watcher holds no instance mutex, no log, no data-dir lock, no UI. `--restore-proxy`
    (p-proxy-restore) returns into `restore::run` the same way.
-1. `crate::setup::run(&args)`; `Some(code)` = exit. Then the single-instance check (a second
+1. `crate::setup::run(&args)`; `Some(code)` = exit. `--smoke` checks installed resources and
+   uses a fresh scratch data directory without importing old user data. It does not test a live
+   tunnel or render a window. Ordinary launches continue to the single-instance check (a second
    launch hands over and exits before touching the data dir).
 2. `let backend = svc_core::build(&args)?;` — blocking, **no tokio runtime needed**: data dir +
    `lock` (a second holder gets `Conflict` `core.store.dataDirLocked`), `logging::init`,
-   `import::import_if_needed` (before any store is opened), every store, server list, operation
-   registry, engine paths, notifier. No network activity, no system change. A first start without
-   legacy import writes `routing_mode = Soft` unless the process is elevated. `build` installs
-   the global log subscriber and its panic hook: never call `logging::init` again.
+   `store::recover_batch`, then `import::import_if_needed` (before opening the stores), server
+   list, operation registry, engine paths, notifier. Unresolved batch recovery retains its record
+   and skips automatic import, rather than layering new values over conflicting data. A clean first
+   start without imported settings uses Soft when neither a helper nor elevation is available.
+   `build` installs the global log subscriber and its panic hook: never call `logging::init` again.
 3. Inside the tokio runtime: `let built = svc_tunnel::build(&backend)?;` (`Built { tunnel,
    automation, domains, feed, journal, run_scope }`)
    `let _ = backend.tunnel.set(built.tunnel);` (`Backend::tunnel()` returns `Internal`
@@ -63,11 +66,11 @@ quit's stop still reaches the service and hears its answer (p-owner-logs O-1).
 | `elevated` | process elevated: TUN / WFP available in-process | everyone who labels a privileged feature; `TunnelOps::tun_available` |
 | `engines` | `sing-box.exe` / `xray.exe`, canonical when present | app-tunnel (`RealEngines`, WFP `EnginePaths`); `probe_ctx` |
 | `settings` | `Store<Settings>` (`settings.json`) | Settings, Wizard, Dashboard (`soft_mode`, `smart_ru`), Apps (a Happ routing import turns `smart_ru_split` on), Tray (`minimize_to_tray`), app-tunnel (`InputsSource`, `LifecycleDeps::settings`), notifier |
-| `protection` | `Store<ProtectionDoc>` (`protection.json`): level, leak protection, public Wi-Fi, LAN, exceptions | written only by app-tunnel through `TunnelOps` (WFP `Persist` callbacks); read by Settings (`KillSwitchView`) |
+| `protection` | `Store<ProtectionDoc>` (`protection.json`): level, leak protection, public Wi-Fi, LAN, exceptions | ordinary updates via app-tunnel `TunnelOps` (WFP `Persist`); settings transfer uses the same policy gate before `Batch` publication; read by Settings (`KillSwitchView`) |
 | `themes` | `Store<ThemesDoc>` (`themes.json`): custom themes; `theme(id) -> Theme` resolves an id | Settings (`set_theme`, `themes` list), app-main (initial theme) |
-| `soft` | `Store<SoftDoc>` (`soft.json`): `DevTargets` of a Soft session (`soft_git` / `soft_gradle` / `soft_studio`) | Settings (save); app-tunnel reads it at every Soft apply and re-applies on change while a Soft session runs (subscribe) |
+| `soft` | `Store<SoftDoc>` (`soft.json`): `DevTargets` of a Soft session (`soft_git` / `soft_gradle` / `soft_studio`) | Settings (save); app-tunnel reads it at Soft apply; `soft::follow` updates proxy bypass, not these developer targets |
 | `cleanup` | `Store<CleanupMarker>` (`legacy-network-cleanup.json`): the old version's network cleanup | app-tunnel (elevated start-up run, skipped while the per-machine 1.x is installed); Maintenance (failures, "run again") |
-| `rules` | `Store<RulesDoc>` (`rules.json`): split tunnel, DNS profiles + active, domain rules | Settings (`dns`, `domains` sections); Apps (split tunnel; a Happ routing import appends domain rules on the user's click); app-tunnel (`InputsSource`; the tunnel regenerates fragments on change) |
+| `rules` | `Store<RulesDoc>` (`rules.json`): split tunnel, DNS profiles + active, domain rules | Settings (`dns`, `domains` sections); Apps (split tunnel; a Happ routing import appends domain rules on the user's click); app-tunnel (`InputsSource`; engine inputs are rebuilt at an engine start, not automatically restarted by these writes) |
 | `rule_sets` | `RuleSetService` over `cache/rulesets.json` | Settings (`refresh_rule_sets`, `RuleSetView`); app-tunnel (`active(..)`, `prune()` before an engine start; the auto refresh goes through `svc_tunnel::session_route` first and retries when a session starts; a service start carries the active files, `remote/start.rs`) |
 | `history` | connection history (`history/connections.json`) | Logs (`snapshot`, `export_history`, `clear_history`; new rows become session-end events, p-logs); app-tunnel (`LifecycleDeps::history`) |
 | `servers`, `refresh` | server list; subscription fetcher + registry (`RefreshCtx`) | Servers (all list actions, `add_from_input`, `refresh_group`), Dashboard panels (`servers`, `select_server`), Wizard (`check_key`, key import), Apps (routing offers from `controls.routing`, read only), app-tunnel (`ProfileSource`) |
@@ -189,6 +192,28 @@ every other one (all of a failed call's, all of a connect's or switch's) into a 
   gives `RealEngines` the mihomo exe next to sing-box plus `<data>\lab\runs` for its run homes.
   AmneziaWG then connects in Proxy mode through mihomo chained behind sing-box (tunnel API "WP-12").
 
+## Settings v2 transfer and saved configuration
+
+The existing Settings controls call `api_settings::transfer`. Native dialogs return a bounded,
+immutable selection; the view gets one opaque preview ID (10 min, single use even on failure).
+The redacted export is not a complete backup. Full exports can contain usable keys. The
+credential and policy confirmations default to **No**. Restoring a list does not restore a
+subscription endpoint or turn on imported schedules, rotation, or a connection.
+
+Before publishing, the plan checks the selected sections and their dependencies against the
+preview snapshot. Publication requires an idle session and holds the writers and rotation guard.
+`TunnelOps::apply_config_transfer` checks the effective protection policy. A local batch may
+cover settings, protection, themes, rules, servers, schedules and rotation. The DPAPI-protected
+`config-import.pending` record is for compensating local document writes on interruption;
+it cannot make changes in a separate Windows service part of the same disk transaction.
+
+Startup registration repair (`actions::start_autostart`) is serialized with Settings writes.
+It requires a usable import receipt, no pending batch or defaults fallback, and an explicit,
+matching boolean in the current settings file before synchronizing the Windows Run entry.
+A change of DNS profile, domain rule or split list is saved for new engine inputs. Do not infer
+that the current tunnel has already switched rules from a successful save. The Windows proxy
+bypass list has a separate, live subscription described below.
+
 ## Notifier (`svc_core::notify`)
 `backend.notifier.notify(notice, Some(category))` (`None` = uncategorised). Owner decision D-12:
 every notice reaches the log and the in-app list (`subscribe()` -> `InAppNotice`); the switches
@@ -255,23 +280,24 @@ CreateProcessW without inherited handles, no window, out of the job when allowed
 system-proxy watch (`soft::taken`: registry change notifications on the per-user Internet
 Settings, the read-back after each change, the start page's `proxy_taken` line). Both stop once
 a rollback left nothing journalled (`crash_watch::disarm` terminates the process the app
-started). The watcher waits on the app's handle; after an exit without rollback it runs
-`Soft::rollback_left_by(app)` on the journal under its file lock, only while the dead app is the
-journal's last writer (the next start's recovery may run at the same moment). Measured working
+started). The watcher waits on the verified app handle. After an exit without rollback it
+uses `CheckedJournal` under the file lock; the writer's PID and creation time must match the
+watched process (the next start's recovery may run at the same moment). Measured working
 set while waiting: `progress/ks-b.md`.
 
 ## Logon restore of a proxy session (`restore`, package p-proxy-restore, RU-2026 14c)
 No watcher survives a logoff or a power loss, and with autostart off nothing starts the app
 again, so `crash_watch::arm` / `disarm` also keep `HKCU\…\RunOnce\VPN Tunnel Enforcer proxy
 restore` = `"<exe>" --restore-proxy` in step with the journal. At the next sign-in Windows
-deletes the value and starts that process: `Soft::rollback_orphaned` under the journal lock,
-only while the journal's last writer no longer runs (an app autostarted at the same sign-in
+deletes the value and starts that process: `roll_back_orphaned` under the checked journal lock,
+only when its writer is confirmed dead (an app autostarted at the same sign-in
 keeps its session); no window, mutex or log; nothing created without a `tweaks.json`; the
 `RunOnce` key is never written while Windows works through it (what a failed rollback leaves
 waits for the next start). The watcher updates the value inside the same journal lock as its
 rollback (complete = removed, incomplete = kept for the next sign-in), so it never removes the
-value of a newer session. `root::run` calls `restore::at_start(root)` after `svc_core::build`: an earlier
-run's value goes (the start-up recovery owns what is left) and a hidden top-level window rolls
+value of a newer session. `root::run` calls `restore::at_start(root)` after `svc_core::build`: ordinary
+startup retires a retry only after confirming no Soft obligation remains. A locked, unreadable or
+still occupied journal is not proof of rollback. A hidden top-level window rolls
 the Soft values back at `WM_ENDSESSION(TRUE)` (logoff, shutdown) without the variables
 broadcast. A process on an overridden data dir (`VPNTE_DATA_DIR`) never touches the value: the
 sign-in process would read the default journal. `--setup uninstall` and `--cleanup` remove the
