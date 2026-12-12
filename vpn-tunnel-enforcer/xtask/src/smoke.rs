@@ -69,6 +69,8 @@ pub fn run(root: &Path) -> Result<()> {
     })?;
     check_installed(&dir, &stage, &version)?;
     check_links_registered(&dir, &free)?;
+    check_engines(root, &dir)?;
+    check_app(&dir, &version)?;
     service::check_running(&dir)?;
     step("uninstall", || uninstall(&dir))?;
     check_removed(&dir)?;
@@ -346,7 +348,11 @@ fn check_app(dir: &Path, version: &str) -> Result<()> {
     let exe = dir.join(EXE);
     let scratch = Scratch::new()?;
     let data = scratch.path().to_str().context("smoke path is not UTF-8")?;
-    let envs = [("VPNTE_NO_ELEVATE", "1"), ("VPNTE_DATA_DIR", data)];
+    let envs = [
+        ("VPNTE_NO_ELEVATE", "1"),
+        ("VPNTE_DATA_DIR", data),
+        ("VPNTE_LEGACY_DIR", data),
+    ];
     let result = run_bounded(
         &exe,
         &["--no-elevate", "--smoke"],
@@ -355,17 +361,21 @@ fn check_app(dir: &Path, version: &str) -> Result<()> {
     )?;
     match result {
         Some((0, out)) => {
-            let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
             ensure!(
-                lines.len() == 1 && lines[0].contains(version),
-                "--smoke must print exactly one line with version {version}, printed {lines:?}"
+                matches_smoke(&out, version),
+                "--smoke did not report exactly one success for {version}"
             );
-            println!("  app --smoke: {}", lines[0]);
+            println!("  app --smoke: {}", out.trim());
             Ok(())
         }
         Some((code, out)) => bail!("--no-elevate --smoke exited with {code}: {}", out.trim()),
         None => bail!("--no-elevate --smoke did not exit within 60 s"),
     }
+}
+
+/// A version banner or an error line mentioning the expected version is not a smoke pass.
+fn matches_smoke(out: &str, version: &str) -> bool {
+    out.trim() == format!("{PRODUCT} {version} smoke ok")
 }
 
 /// Nothing of the product is left: install dir, both HKCU keys, both shortcuts; and nothing machine-wide appeared.
@@ -500,6 +510,20 @@ fn ci_guard(ci: Option<&str>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_smoke_success_line_acknowledges_the_installed_build() {
+        let line = "VPN Tunnel Enforcer 2.0.0 smoke ok";
+        assert!(matches_smoke(&format!("{line}\r\n"), "2.0.0"));
+        for other in [
+            "2.0.0",
+            "failed 2.0.0",
+            "VPN Tunnel Enforcer 2.0.01 smoke ok",
+            &format!("{line}\n{line}"),
+        ] {
+            assert!(!matches_smoke(other, "2.0.0"));
+        }
+    }
 
     #[test]
     fn refuses_outside_ci() {

@@ -66,7 +66,13 @@ pub(crate) fn build_in(args: &Args, dirs: DataDirs) -> AppResult<Arc<Backend>> {
             if recovered {
                 tracing::info!("recovered an interrupted settings transfer");
             }
-            crate::import::import_if_needed(&dirs)
+            // The legacy importer also consults the user's separate Soft
+            // receipts. A smoke run is never a first real launch.
+            if args.smoke {
+                None
+            } else {
+                crate::import::import_if_needed(&dirs)
+            }
         }
         Err(_) => {
             tracing::warn!("settings transfer needs review; retained recovery record");

@@ -132,8 +132,10 @@ $INSTDIR\licenses\sing-box.txt GPL-3.0.txt xray.txt wintun.txt OFL-InterTight.tx
 - `--no-elevate --smoke` (CI `smoke-install`; env `VPNTE_NO_ELEVATE=1` and `VPNTE_DATA_DIR=<temp>` are also set):
   initialise without UI and without elevation (resources dir `<exe dir>\resources`, engine files present, data
   dir usable), print exactly ONE line to stdout (e.g. `VPN Tunnel Enforcer 2.0.0 smoke ok`), exit `0` within 60 s;
-  any failure → non-zero + one stderr line. Until it exists CI accepts `--version` (exit 0 within 30 s, stdout
-  containing the workspace version) after killing the `--smoke` run it started (by PID).
+  any failure → non-zero + one stderr line. Both install and same-version upgrade require the exact success line;
+  no version-only fallback. The data check uses a fresh private child folder, never the user's settings, engine
+  cache, import receipts or legacy profile. The four installed engine files must be regular, readable and nonempty.
+  This is not a signature check or a live VPN test.
 - Identity the installer writes and the app must use: AUMID `com.vpntunnelenforcer.app` (release builds), exe
   name `VPN Tunnel Enforcer.exe`, resources dir `<exe dir>\resources`.
 
