@@ -329,8 +329,12 @@ impl Host {
         // between authorization and collecting session data.
         let protection = self.deps.kill_switch.status().await;
         let runtime = &self.deps.runtime;
-        let mut tunnel = StatusWire::from(&*runtime.status().borrow());
-        tunnel.self_test = self.self_test_for(&client.user, &tunnel);
+        let (mut tunnel, session) = {
+            let rx = runtime.status();
+            let current = rx.borrow();
+            (StatusWire::from(&*current), current.native_tun())
+        };
+        tunnel.self_test = self.self_test_for(&client.user, &tunnel, session);
         self.steps_for(&client.user, &mut tunnel.steps);
         tunnel.rule_sets = self.deps.inputs.rule_sets();
         let own = self.owns_status(&client.user);

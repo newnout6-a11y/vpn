@@ -20,24 +20,35 @@ fn sample(at: UnixMs) -> SelfTestResult {
     }
 }
 
-/// A started TUN session of the connected client, and a self-test channel the host reports.
-async fn tun_session(h: &Harness, c: &mut Raw) -> watch::Sender<Option<SelfTestResult>> {
+fn measured(at: UnixMs) -> SessionTest {
+    SessionTest {
+        session: NativeSession::started(1).expect("first session"),
+        active: CancellationToken::new(),
+        result: sample(at),
+    }
+}
+
+/// Register before opening the pipe, as in the service. An already connected
+/// client would see fresh results only when some other status event arrived.
+async fn tun_session(h: &Harness) -> (Raw, watch::Sender<Option<SessionTest>>) {
     let results = watch::channel(None).0;
     h.host.report_self_tests(results.subscribe());
+    let mut c = Raw::open(h).await;
     c.send(2, local_start(KillSwitchLevel::Standard)).await;
     assert!(matches!(c.answer(2).await, ServerFrame::Reply { .. }));
     h.runtime
         .status
         .send_modify(|s| s.capture = Some(CaptureKind::Tun));
-    results
+    (c, results)
 }
 
 /// The next pushed status that carries a self-test, within 5 s.
-async fn pushed_self_test(c: &mut Raw) -> SelfTestResult {
+async fn pushed_self_test(c: &mut Raw, expected: UnixMs) -> SelfTestResult {
     loop {
         if let ServerFrame::Event { event } = c.next().await
             && let Event::Status(status) = *event
             && let Some(result) = status.self_test
+            && result.at == expected
         {
             return result;
         }
@@ -60,10 +71,9 @@ async fn status_reply(c: &mut Raw, id: u64) -> crate::proto::StatusReply {
 #[tokio::test]
 async fn the_self_test_reaches_its_sessions_user() {
     let h = harness();
-    let mut c = Raw::open(&h).await;
-    let results = tun_session(&h, &mut c).await;
-    results.send_replace(Some(sample(7)));
-    assert_eq!(pushed_self_test(&mut c).await.at, 7);
+    let (mut c, results) = tun_session(&h).await;
+    results.send_replace(Some(measured(7)));
+    assert_eq!(pushed_self_test(&mut c, 7).await.at, 7);
     let reply = status_reply(&mut c, 3).await;
     assert_eq!(reply.tunnel.self_test.map(|r| r.at), Some(7));
     // Not a TUN session any more (proxy capture): nothing to show.
@@ -79,12 +89,11 @@ async fn the_self_test_reaches_its_sessions_user() {
 #[tokio::test]
 async fn the_self_test_takes_the_scope_the_run_reports() {
     let h = harness();
-    let mut c = Raw::open(&h).await;
-    let results = tun_session(&h, &mut c).await;
+    let (mut c, results) = tun_session(&h).await;
     // The run was built for the listed apps only; the stored inputs say every app.
     h.runtime.status.send_modify(|s| s.listed_only = Some(true));
-    results.send_replace(Some(sample(8)));
-    let pushed = pushed_self_test(&mut c).await;
+    results.send_replace(Some(measured(8)));
+    let pushed = pushed_self_test(&mut c, 8).await;
     assert!(
         pushed.default_direct,
         "the listed-only run's read went direct"
@@ -93,8 +102,8 @@ async fn the_self_test_takes_the_scope_the_run_reports() {
     h.runtime
         .status
         .send_modify(|s| s.listed_only = Some(false));
-    results.send_replace(Some(sample(9)));
-    let pushed = pushed_self_test(&mut c).await;
+    results.send_replace(Some(measured(9)));
+    let pushed = pushed_self_test(&mut c, 9).await;
     assert_eq!(pushed.at, 9);
     assert!(!pushed.default_direct);
 }
@@ -135,14 +144,53 @@ async fn a_version_1_client_never_gets_the_self_test() {
 #[tokio::test]
 async fn a_test_older_than_the_current_run_is_not_its_result() {
     let h = harness();
-    let mut c = Raw::open(&h).await;
-    let results = tun_session(&h, &mut c).await;
+    let (mut c, results) = tun_session(&h).await;
     h.runtime.status.send_modify(|s| s.started_at = Some(100));
-    results.send_replace(Some(sample(99)));
+    results.send_replace(Some(measured(99)));
     assert!(status_reply(&mut c, 3).await.tunnel.self_test.is_none());
-    results.send_replace(Some(sample(101)));
+    results.send_replace(Some(measured(101)));
     assert_eq!(
         status_reply(&mut c, 4).await.tunnel.self_test.map(|r| r.at),
         Some(101)
     );
+}
+
+#[tokio::test]
+async fn only_the_current_native_run_and_upstream_can_supply_a_self_test() {
+    let h = harness();
+    let (mut c, results) = tun_session(&h).await;
+    results.send_replace(Some(measured(20)));
+    assert_eq!(pushed_self_test(&mut c, 20).await.at, 20);
+
+    // Same PID and uptime, and the old run finished *after* the new start.
+    // The completion time alone would still have passed the original test.
+    h.runtime
+        .status
+        .send_modify(|s| s.native_session = NativeSession::started(2));
+    results.send_replace(Some(measured(200)));
+    assert!(status_reply(&mut c, 3).await.tunnel.self_test.is_none());
+
+    let mut next = measured(201);
+    next.session = NativeSession::started(2).expect("new run");
+    results.send_replace(Some(next.clone()));
+    assert_eq!(pushed_self_test(&mut c, 201).await.at, 201);
+    h.runtime
+        .status
+        .send_modify(|s| s.native_session.as_mut().expect("same start").switch = 1);
+    assert!(status_reply(&mut c, 4).await.tunnel.self_test.is_none());
+
+    next.session.switch = 1;
+    next.result.at = 202;
+    results.send_replace(Some(next.clone()));
+    assert_eq!(
+        status_reply(&mut c, 5).await.tunnel.self_test.map(|r| r.at),
+        Some(202)
+    );
+    next.active.cancel();
+    assert!(status_reply(&mut c, 6).await.tunnel.self_test.is_none());
+
+    next.active = CancellationToken::new();
+    results.send_replace(Some(next));
+    h.runtime.status.send_modify(|s| s.native_session = None);
+    assert!(status_reply(&mut c, 7).await.tunnel.self_test.is_none());
 }

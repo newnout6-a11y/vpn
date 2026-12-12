@@ -858,7 +858,11 @@ impl Actor {
                 Phase::Running(s) => s.exit,
                 _ => None,
             };
+            let committed_switch = self.switches;
             self.publish(|st| {
+                if let Some(session) = &mut st.native_session {
+                    session.switch = committed_switch;
+                }
                 st.profile_name = Some(name);
                 st.protocol = Some(protocol);
                 st.engine = engine.or(st.engine);
@@ -963,6 +967,8 @@ mod exit_tests {
         .expect("start");
         let start = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42));
         assert_eq!(h.status().borrow().proven_exit, Some(start));
+        let before = h.status().borrow().native_session.expect("local start");
+        assert_eq!(before.switch, 0);
         let owner: OwnerCheck = Arc::new(|| true);
         let next = vpn_req(XRAY_KEY_2, EnginePref::Xray);
         let sw = h
@@ -972,5 +978,8 @@ mod exit_tests {
         assert!(sw.committed, "{sw:?}");
         let exit = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 43));
         assert_eq!(h.status().borrow().proven_exit, Some(exit));
+        let after = h.status().borrow().native_session.expect("still running");
+        assert_eq!(before.start, after.start);
+        assert_ne!(before.switch, after.switch);
     }
 }

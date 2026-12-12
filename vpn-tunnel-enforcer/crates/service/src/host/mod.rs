@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use vpnte_base::Msg;
 use vpnte_base::types::{KillSwitchLevel, UnixMs};
 use vpnte_probes::leak::SelfTestResult;
-use vpnte_tunnel::api::{CaptureKind, OpSteps, Runtime, StopOptions, TunnelEvent};
+use vpnte_tunnel::api::{CaptureKind, NativeSession, OpSteps, Runtime, StopOptions, TunnelEvent};
 
 use crate::pipe::{ClientCheck, Listener};
 use crate::proto::{ErrorCode, Reply, StatusWire, UpdateAsk, WireError};
@@ -59,6 +59,16 @@ pub struct HostDeps {
     pub refuse_tunnel: Option<Msg>,
 }
 
+/// The transient origin stays inside the service. Only the result can cross the pipe.
+#[derive(Clone)]
+pub struct SessionTest {
+    pub session: NativeSession,
+    pub active: CancellationToken,
+    pub result: SelfTestResult,
+}
+
+type SelfTests = watch::Receiver<Option<SessionTest>>;
+
 /// The host (shared by every connection).
 pub struct Host {
     deps: HostDeps,
@@ -86,7 +96,7 @@ pub struct Host {
     /// Where the last started session is kept for a resume ([`Host::keep_sessions_in`]).
     memory: OnceLock<PathBuf>,
     /// The service's leak self-tests ([`Host::report_self_tests`]).
-    self_tests: OnceLock<watch::Receiver<Option<SelfTestResult>>>,
+    self_tests: OnceLock<SelfTests>,
     /// The service's own updater ([`Host::serve_updates`]).
     updates: OnceLock<Arc<dyn UpdateDesk>>,
 }
@@ -134,7 +144,7 @@ impl Host {
     }
 
     /// The status carries the latest of these self-test results (set once, at start-up).
-    pub fn report_self_tests(&self, results: watch::Receiver<Option<SelfTestResult>>) {
+    pub fn report_self_tests(&self, results: watch::Receiver<Option<SessionTest>>) {
         let _ = self.self_tests.set(results);
     }
 
@@ -163,7 +173,13 @@ impl Host {
 
     /// The latest self-test for `user`'s running TUN session; nobody else's (it names the
     /// machine's adapters and the session's exit address).
-    fn self_test_for(&self, user: &str, tunnel: &StatusWire) -> Option<SelfTestResult> {
+    fn self_test_for(
+        &self,
+        user: &str,
+        tunnel: &StatusWire,
+        session: Option<NativeSession>,
+    ) -> Option<SelfTestResult> {
+        let session = session?;
         let own = self.session_user.lock().user() == Some(user);
         let tun = tunnel.running && tunnel.capture == Some(CaptureKind::Tun);
         if !(own && tun) {
@@ -175,12 +191,17 @@ impl Host {
         let listed_only = tunnel
             .listed_only
             .unwrap_or_else(|| self.deps.inputs.get().only_listed.is_some());
-        let result = self.self_tests.get()?.borrow().clone()?;
-        // The self-test watch need not yet have been cleared when a new session starts.
+        let sample = self.self_tests.get()?.borrow();
+        let sample = sample.as_ref()?;
+        if sample.session != session || sample.active.is_cancelled() {
+            return None;
+        }
+        let result = &sample.result;
+        // Keep the earlier time check as a secondary sanity check, never as identity.
         if tunnel.started_at.is_some_and(|start| result.at < start) {
             return None;
         }
-        Some(result.with_scope(listed_only))
+        Some(result.clone().with_scope(listed_only))
     }
 
     /// Accepts connections until `cancel`; each runs on its own task.

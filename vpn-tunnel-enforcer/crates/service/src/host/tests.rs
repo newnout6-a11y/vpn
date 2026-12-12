@@ -77,6 +77,7 @@ impl Runtime for FakeRuntime {
         self.starts.lock().push(req);
         let _ = self.events.send(TunnelEvent::StartBegan { generation: 1 });
         self.status.send_modify(|s| {
+            s.native_session = NativeSession::started(1);
             s.pid = Some(4242);
             s.started_at = Some(1);
             s.engine = Some(EngineRun {

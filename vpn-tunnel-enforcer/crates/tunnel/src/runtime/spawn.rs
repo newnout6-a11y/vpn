@@ -14,7 +14,7 @@ use super::capture::{CapturePlan, EngineParts};
 use super::config;
 use super::engines::CoreProc;
 use super::start::{Planned, Work};
-use crate::api::{Mode, TunStatus, TunStatusKind};
+use crate::api::{Mode, NativeSession, TunStatus, TunStatusKind};
 
 /// Inputs of the sing-box spawn loop.
 pub(super) struct Parts<'a> {
@@ -162,6 +162,7 @@ pub(super) fn running_status(s: &Session, attempt: u8) -> TunStatus {
     };
     TunStatus {
         running: true,
+        native_session: NativeSession::started(s.generation),
         mode: Some(s.req.mode.kind()),
         proxy_addr,
         proxy_type,

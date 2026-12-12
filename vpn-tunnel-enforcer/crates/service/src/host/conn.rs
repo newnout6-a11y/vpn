@@ -12,10 +12,10 @@ use tokio::net::windows::named_pipe::NamedPipeServer;
 use tokio::sync::{OwnedSemaphorePermit, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use vpnte_base::ErrorKind;
-use vpnte_probes::leak::SelfTestResult;
+use vpnte_tunnel::api::NativeSession;
 
 use super::engine_log::LogPermit;
-use super::{HELLO_TIMEOUT, Host};
+use super::{HELLO_TIMEOUT, Host, SelfTests};
 use crate::pipe::{ClientInfo, ident};
 use crate::proto::frame::{self, FrameError};
 use crate::proto::{
@@ -23,8 +23,14 @@ use crate::proto::{
     TunnelEventWire, WireError, negotiate,
 };
 
-type Pending =
-    Pin<Box<dyn Future<Output = (u64, Option<LogPermit>, Result<Reply, WireError>)> + Send>>;
+struct Answer {
+    id: u64,
+    permit: Option<LogPermit>,
+    session: Option<NativeSession>,
+    result: Result<Reply, WireError>,
+}
+
+type Pending = Pin<Box<dyn Future<Output = Answer> + Send>>;
 
 /// What the reader task hands over.
 enum Incoming {
@@ -340,18 +346,24 @@ impl Status {
     }
 
     fn take(&mut self) -> StatusWire {
-        let mut wire = StatusWire::from(&*self.rx.borrow_and_update());
+        let (mut wire, session) = {
+            let current = self.rx.borrow_and_update();
+            (StatusWire::from(&*current), current.native_tun())
+        };
         let own = self.host.owns_status(&self.user);
         if own {
             let runtime = &self.host.deps.runtime;
             wire.last_exit = self.host.own_exit();
             wire.recent_fault = runtime.recent_fault();
         }
-        wire.self_test = self.host.self_test_for(&self.user, &wire);
+        wire.self_test = self.host.self_test_for(&self.user, &wire, session);
         self.host.steps_for(&self.user, &mut wire.steps);
         wire.rule_sets = self.host.deps.inputs.rule_sets();
         wire.restrict_to_owner(own);
         wire.restrict_rule_proof(self.rule_proof);
+        if wire.self_test.is_some() && self.rx.borrow().native_tun() != session {
+            wire.self_test = None;
+        }
         let wire = wire.speak(self.protocol);
         if self.steps {
             wire
@@ -361,7 +373,7 @@ impl Status {
     }
 
     /// A reply as this client reads it.
-    fn reply(&self, mut reply: Reply) -> Reply {
+    fn reply(&self, mut reply: Reply, session: Option<NativeSession>) -> Reply {
         // A completed request can wait while queued events are sent. Re-check ownership just
         // before encoding a status reply, not just when the request took its snapshot.
         if let Reply::Status(status) = &mut reply
@@ -373,6 +385,15 @@ impl Status {
             status.kept = None;
         }
         if let Reply::Status(status) = &mut reply {
+            // A queued reply might follow a switch, restart or release. Never
+            // backfill a result from the new run into the already captured status.
+            if status.tunnel.self_test.is_some()
+                && (self.rx.borrow().native_tun() != session
+                    || self.host.self_test_for(&self.user, &status.tunnel, session)
+                        != status.tunnel.self_test)
+            {
+                status.tunnel.self_test = None;
+            }
             status.tunnel.restrict_rule_proof(self.rule_proof);
         }
         let reply = reply.speak(self.protocol);
@@ -385,7 +406,7 @@ impl Status {
 }
 
 /// Resolves when the service has a new self-test result (never without self-tests).
-async fn next_self_test(rx: &mut Option<tokio::sync::watch::Receiver<Option<SelfTestResult>>>) {
+async fn next_self_test(rx: &mut Option<SelfTests>) {
     if let Some(r) = rx
         && r.changed().await.is_ok()
     {
@@ -452,9 +473,14 @@ async fn serve<W: AsyncWrite + Unpin>(
                         Request::EngineLog(log) => host.log_permit(&client.user, *log),
                         _ => None,
                     };
+                    let session = if matches!(f.request, Request::Status) {
+                        status.rx.borrow().native_tun()
+                    } else {
+                        None
+                    };
                     pending.push(Box::pin(async move {
                         let reply = host.handle(&client, f.request, &token, permit.as_ref()).await;
-                        (f.id, permit, reply)
+                        Answer { id: f.id, permit, session, result: reply }
                     }));
                     true
                 }
@@ -469,12 +495,12 @@ async fn serve<W: AsyncWrite + Unpin>(
                 // Not even an id: not our protocol.
                 Some(Incoming::Bad(None)) | None => false,
             },
-            Some((id, permit, result)) = pending.next(), if !pending.is_empty() => {
+            Some(Answer { id, permit, session, result }) = pending.next(), if !pending.is_empty() => {
                 let removing = matches!(result, Ok(Reply::Done { removing: true }));
                 let sent = if drain(&mut writer, &mut status, &mut events).await {
                     // The engine file's owner may have changed while earlier events drained.
                     let frame = match host.check_log_reply(&client.user, permit.as_ref(), result) {
-                        Ok(reply) => ServerFrame::Reply { id, reply: Box::new(status.reply(reply)) },
+                        Ok(reply) => ServerFrame::Reply { id, reply: Box::new(status.reply(reply, session)) },
                         Err(error) => ServerFrame::Failed { id, error },
                     };
                     send(&mut writer, &frame).await

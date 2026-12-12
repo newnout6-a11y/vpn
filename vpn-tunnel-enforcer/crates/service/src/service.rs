@@ -14,8 +14,8 @@ use tokio_util::sync::CancellationToken;
 use vpnte_base::Msg;
 use vpnte_base::types::{Engine, KillSwitchLevel};
 use vpnte_engine::pin;
-use vpnte_probes::leak::{SelfTester, SystemEnv, WatchConfig};
-use vpnte_tunnel::api::{CaptureKind, Runtime, StopOptions, TunStatus};
+use vpnte_probes::leak::{SystemEnv, WatchConfig};
+use vpnte_tunnel::api::{Runtime, StopOptions, TunStatus};
 use vpnte_tunnel::runtime::{
     Capture, EngineExes, ProxyCapture, RealEngines, RuntimeDeps, Timings, TunCapture, TunnelHandle,
 };
@@ -467,18 +467,12 @@ fn restarter(restart: Arc<AtomicBool>, stop: CancellationToken) -> Arc<dyn Fn() 
 /// The re-checks over the real filters, runtime and curl: self-tests while a TUN session runs
 /// with the kill switch on, judged against the level in force.
 fn recheck_for(protection: &Arc<Protection>, runtime: &TunnelHandle) -> Arc<Recheck> {
-    let (tick, gate, level) = (protection.clone(), protection.clone(), protection.clone());
-    let status = runtime.status();
+    let (tick, level) = (protection.clone(), protection.clone());
     Arc::new(Recheck {
         tick: Arc::new(move || tick.watchdog_tick()),
-        tester: Arc::new(SelfTester::new(Arc::new(SystemEnv))),
+        env: Arc::new(SystemEnv),
         config: WatchConfig::default(),
-        gate: Arc::new(move || {
-            let s = status.borrow();
-            s.running
-                && s.capture == Some(CaptureKind::Tun)
-                && gate.level_in_force() != KillSwitchLevel::Off
-        }),
+        status: runtime.status(),
         level: Arc::new(move || level.level_in_force()),
         results: watch::channel(None).0,
         settle: recheck::SETTLE,

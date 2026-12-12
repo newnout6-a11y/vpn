@@ -20,11 +20,32 @@ impl fmt::Debug for RuleSetProof {
     }
 }
 
+/// In-process origin of a diagnostic sample. One nonzero native start and
+/// the last committed in-place upstream switch within that start (zero initially).
+/// Neither wall time nor an observed address identifies a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeSession {
+    pub start: std::num::NonZeroU64,
+    pub switch: u64,
+}
+
+impl NativeSession {
+    pub fn started(generation: u64) -> Option<Self> {
+        Some(Self {
+            start: std::num::NonZeroU64::new(generation)?,
+            switch: 0,
+        })
+    }
+}
+
 /// Runtime status as published on the status watch.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TunStatus {
     pub running: bool,
+    /// Local runtime only. A remote status or an idle run cannot vouch for a sample.
+    #[serde(skip)]
+    pub native_session: Option<NativeSession>,
     pub mode: Option<ModeKind>,
     pub proxy_addr: Option<String>,
     pub proxy_type: Option<ProxyKind>,
@@ -78,6 +99,7 @@ impl Default for TunStatus {
     fn default() -> Self {
         Self {
             running: false,
+            native_session: None,
             mode: None,
             proxy_addr: None,
             proxy_type: None,
@@ -101,6 +123,15 @@ impl Default for TunStatus {
 }
 
 impl TunStatus {
+    /// A running local TUN, not a proxy, an idle runtime or an unstamped remote status.
+    pub fn native_tun(&self) -> Option<NativeSession> {
+        if self.running && self.capture == Some(CaptureKind::Tun) {
+            self.native_session
+        } else {
+            None
+        }
+    }
+
     /// The status names something of ours the runtime still holds although nothing runs: a run
     /// whose exit was not proven, a protection a crash or a stop could not release (its warning
     /// stays until the next start or stop). Review speed2-a1/b1.
@@ -246,5 +277,31 @@ impl TunWarning {
         .into_iter()
         .find(|w| w.msg() == msg)
         .unwrap_or(TunWarning::Other(msg))
+    }
+}
+
+#[cfg(test)]
+mod native_session_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_running_stamped_tun_can_own_a_sample_and_its_stamp_stays_local() {
+        let mut status = TunStatus {
+            running: true,
+            capture: Some(CaptureKind::Tun),
+            native_session: NativeSession::started(0),
+            ..TunStatus::default()
+        };
+        assert_eq!(status.native_tun(), None);
+        let original = serde_json::to_value(&status).expect("unstamped");
+        let key = NativeSession::started(5).expect("nonzero start");
+        status.native_session = Some(key);
+        assert_eq!(status.native_tun(), Some(key));
+        assert_eq!(serde_json::to_value(&status).expect("stamped"), original);
+        status.capture = Some(CaptureKind::Proxy);
+        assert_eq!(status.native_tun(), None);
+        status.capture = Some(CaptureKind::Tun);
+        status.running = false;
+        assert_eq!(status.native_tun(), None);
     }
 }

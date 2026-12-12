@@ -57,6 +57,7 @@ impl From<StatusWire> for TunStatus {
     fn from(w: StatusWire) -> Self {
         Self {
             running: w.running,
+            native_session: None, // local-only origin, never accepted from the wire
             mode: w.mode,
             proxy_addr: w.proxy_addr,
             proxy_type: w.proxy_type,
@@ -148,5 +149,23 @@ impl ProtectionWire {
             windows_firewall_outbound_block: None,
             hyperv_switch_present: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vpnte_tunnel::api::{CaptureKind, NativeSession};
+
+    #[test]
+    fn status_roundtrip_cannot_mint_local_probe_authority() {
+        let status = TunStatus {
+            running: true,
+            capture: Some(CaptureKind::Tun),
+            native_session: NativeSession::started(3),
+            ..TunStatus::default()
+        };
+        let wire = StatusWire::from(&status);
+        assert_eq!(TunStatus::from(wire).native_tun(), None);
     }
 }
