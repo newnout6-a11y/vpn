@@ -66,12 +66,17 @@ pub struct FakeLane {
 pub struct FakeDirect {
     pub online: AtomicBool,
     pub asked: AtomicU64,
+    during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[async_trait]
 impl DirectCheck for FakeDirect {
     async fn online(&self) -> bool {
         self.asked.fetch_add(1, Ordering::SeqCst);
+        let during = self.during.lock().take();
+        if let Some(change) = during {
+            change();
+        }
         self.online.load(Ordering::SeqCst)
     }
 }
@@ -283,6 +288,7 @@ pub fn rig(name: &str) -> Rig {
     let direct = Arc::new(FakeDirect {
         online: AtomicBool::new(true),
         asked: AtomicU64::new(0),
+        during: Mutex::new(None),
     });
     let coord = AppCoordinator::new(
         lane.clone(),
@@ -646,4 +652,105 @@ async fn a_silent_start_on_a_dead_network_blames_no_server() {
     assert_eq!(err.reason().key, "tunnel.runtime.exitSilent");
     assert_eq!(health(&a), None, "no direct check under a held block");
     assert_eq!(r.direct.asked.load(Ordering::SeqCst), 1, "not asked");
+}
+
+/// Mutate the synthetic server list only after a start has failed, while its fake
+/// direct check is pending. No endpoint is contacted.
+async fn finish_silent(
+    r: &Rig,
+    profile_id: Option<String>,
+    during: impl FnOnce() + Send + 'static,
+) {
+    *r.direct.during.lock() = Some(Box::new(during));
+    *r.lane.connect_fails.lock() = Some(ConnError::Failed(vpnte_tunnel::api::TunError::new(
+        ErrorKind::Network,
+        Msg::new("tunnel.runtime.exitSilent"),
+    )));
+    let err = r
+        .coord
+        .start(
+            ConnectTarget::SoftVpn { profile_id },
+            Owner::Manual,
+            vpnte_core::ops::Source::Ui,
+        )
+        .await
+        .expect_err("silent fixture");
+    assert_eq!(err.user_msg().key, "tunnel.runtime.exitSilent");
+    assert_eq!(r.direct.asked.load(Ordering::SeqCst), 1);
+    assert!(r.direct.during.lock().is_none());
+}
+
+#[tokio::test]
+async fn a_silent_start_preserves_a_concurrent_success() {
+    use vpnte_servers::model::HealthRecord;
+    use vpnte_servers::store::HealthUpdate;
+
+    let r = rig("silent-new-health");
+    let id = ProfileId::from(r.ids[0].as_str());
+    let servers = r.servers.clone();
+    let checked = id.clone();
+    finish_silent(&r, Some(id.0.clone()), move || {
+        let update = HealthUpdate {
+            identity: servers.get(&checked).unwrap().identity().unwrap(),
+            id: checked,
+            record: HealthRecord {
+                online: true,
+                at: vpnte_base::types::now_ms(),
+                rtt_ms: Some(37),
+                reason: None,
+                egress_ip: None,
+            },
+            country: None,
+        };
+        assert_eq!(servers.record_health(vec![update]).unwrap(), 1);
+    })
+    .await;
+    let health = r.servers.get(&id).unwrap().health.unwrap();
+    assert!(health.online);
+    assert_eq!(health.rtt_ms, Some(37));
+}
+
+#[tokio::test]
+async fn a_silent_start_does_not_blame_a_replaced_key() {
+    use vpnte_core::store::Batch;
+
+    let r = rig("silent-key-change");
+    let id = ProfileId::from(r.ids[0].as_str());
+    let root = r.dir();
+    let servers = r.servers.clone();
+    let changed = id.clone();
+    finish_silent(&r, Some(id.0.clone()), move || {
+        let before = servers.read(Clone::clone);
+        let mut next = before.clone();
+        let row = next.row_mut(&changed).unwrap();
+        let mut key = row.profile().unwrap();
+        key.port = 444;
+        row.set_profile(&key).unwrap();
+        let mut batch = Batch::new(&root);
+        servers.stage_transfer(&mut batch, &before, &next).unwrap();
+        batch.commit().unwrap();
+    })
+    .await;
+    let row = r.servers.get(&id).unwrap();
+    assert_eq!(row.port, 444);
+    assert_eq!(row.health, None);
+}
+
+#[tokio::test]
+async fn a_silent_start_skips_an_ambiguous_implicit_selection() {
+    use vpnte_servers::store::SelectBy;
+
+    let r = rig("silent-selection");
+    let servers = r.servers.clone();
+    let next = ProfileId::from(r.ids[1].as_str());
+    finish_silent(&r, None, move || {
+        servers.select(&next, SelectBy::User).unwrap();
+    })
+    .await;
+    for id in &r.ids {
+        assert_eq!(
+            r.servers.get(&ProfileId::from(id.as_str())).unwrap().health,
+            None
+        );
+    }
 }

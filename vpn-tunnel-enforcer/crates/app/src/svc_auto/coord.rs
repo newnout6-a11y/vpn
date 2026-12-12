@@ -116,29 +116,50 @@ const SILENT_EXIT: &str = "tunnel.runtime.exitSilent";
 /// The same proof asked straight got nothing back either: the network has no internet.
 const NO_INTERNET: &str = "app.dashboard.noInternet";
 
-/// Lab F-4 (p-live2): a start whose exit stayed silent proved the server dead from here. Its
-/// health says so, so the automatic choices (the crash failover, the automatic pick's rank) try
-/// another server first instead of this one again.
-pub(super) fn silent_exit(servers: &Servers, id: &str, at: UnixMs) {
-    let id = ProfileId::from(id);
-    let Some(identity) = servers.get(&id).and_then(|row| row.identity()) else {
-        return;
-    };
-    let record = HealthRecord {
-        online: false,
-        at,
-        rtt_ms: None,
-        reason: Some(HealthReason::Timeout),
-        egress_ip: None,
-    };
-    let update = HealthUpdate {
-        id,
-        identity,
-        record,
-        country: None,
-    };
-    if let Err(e) = servers.record_health(vec![update]) {
-        tracing::warn!(error = %e, "silent server not recorded");
+/// Bind a possible silent-exit verdict to this start, not to whatever key or
+/// health happens to occupy its row after the lane and direct checks finish.
+/// Keep only the fingerprint across awaits, not a second copy of the key.
+struct PendingTimeout {
+    update: HealthUpdate,
+    previous: Option<HealthRecord>,
+    selection: Option<u64>,
+}
+
+impl PendingTimeout {
+    fn capture(servers: &Servers, id: &str, selection: Option<u64>, at: UnixMs) -> Option<Self> {
+        let row = servers.get(&ProfileId::from(id))?;
+        let identity = row.identity()?;
+        let update = HealthUpdate {
+            id: row.id,
+            identity,
+            record: HealthRecord {
+                online: false,
+                at,
+                rtt_ms: None,
+                reason: Some(HealthReason::Timeout),
+                egress_ip: None,
+            },
+            country: None,
+        };
+        Some(Self {
+            update,
+            previous: row.health,
+            selection,
+        })
+    }
+
+    fn record(self, servers: &Servers) {
+        // An implicit target is resolved by the lane, not by us. If the
+        // selection changed while the start was in flight, don't guess.
+        if self
+            .selection
+            .is_some_and(|g| g != servers.geo_generation())
+        {
+            return;
+        }
+        if let Err(e) = servers.record_health_if_unchanged(self.update, self.previous) {
+            tracing::warn!(error = %e, "silent server not recorded");
+        }
     }
 }
 
@@ -214,12 +235,19 @@ impl AppCoordinator {
             self.user_acted(UserAct::Connect);
         }
         let kind = decide::target_kind(&target);
-        let profile = match &target {
+        let (profile, selection) = match &target {
             ConnectTarget::DirectVpn { profile_id } | ConnectTarget::SoftVpn { profile_id } => {
-                profile_id.clone().or_else(|| self.active_server())
+                let generation = profile_id.is_none().then(|| self.servers.geo_generation());
+                (
+                    profile_id.clone().or_else(|| self.active_server()),
+                    generation,
+                )
             }
-            _ => None,
+            _ => (None, None),
         };
+        let timeout = profile.as_deref().and_then(|id| {
+            PendingTimeout::capture(&self.servers, id, selection, vpnte_base::types::now_ms())
+        });
         let mut req = ConnectReq::new(target, owner, source);
         let mut preparation = None;
         if let Some(hooks) = self.hooks.get() {
@@ -232,8 +260,8 @@ impl AppCoordinator {
             });
         }
         let result = match (self.lane.connect(req).await, profile.as_deref()) {
-            (Err(err), Some(id)) if err.user_msg().key == SILENT_EXIT => {
-                Err(self.judge_silent(err, id).await)
+            (Err(err), Some(_)) if err.user_msg().key == SILENT_EXIT => {
+                Err(self.judge_silent(err, timeout).await)
             }
             (result, _) => result,
         };
@@ -256,7 +284,7 @@ impl AppCoordinator {
     /// answer the network has none and the user reads that instead of «try another server».
     /// While anything of ours or a block is held (any state but a clean `Disconnected`) the
     /// direct request could not leave: nothing is recorded, the error stays as it was.
-    async fn judge_silent(&self, err: ConnError, id: &str) -> ConnError {
+    async fn judge_silent(&self, err: ConnError, timeout: Option<PendingTimeout>) -> ConnError {
         let mut snapshot = self.lane.snapshot();
         let settled = snapshot.wait_for(|s| s.transition.is_none());
         let clean = match tokio::time::timeout(Duration::from_secs(5), settled).await {
@@ -267,7 +295,9 @@ impl AppCoordinator {
             return err;
         }
         if self.direct.online().await {
-            silent_exit(&self.servers, id, vpnte_base::types::now_ms());
+            if let Some(timeout) = timeout {
+                timeout.record(&self.servers);
+            }
             return err;
         }
         match err {
