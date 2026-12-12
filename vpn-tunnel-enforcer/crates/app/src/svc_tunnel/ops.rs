@@ -227,6 +227,48 @@ impl TunnelOps for TunnelService {
         }
     }
 
+    async fn apply_config_transfer(
+        &self,
+        expected: vpnte_winnet::wfp::ProtectionSettings,
+        next: vpnte_winnet::wfp::ProtectionSettings,
+        publish: crate::services::PublishConfig,
+    ) -> AppResult<()> {
+        let guard = self.guard.clone();
+        let status = self.runtime.status();
+        let session = self.lifecycle.session();
+        let snapshot = self.lifecycle.snapshot();
+        let pause = self.lifecycle.kill_switch();
+        let changed = next != expected;
+        let result = self
+            .lifecycle
+            .maintenance(move || async move {
+                if status.borrow().running
+                    || session.borrow().is_some()
+                    || pause.borrow().pause.is_some()
+                    || !matches!(
+                        snapshot.borrow().state,
+                        vpnte_tunnel::fsm::TunnelState::Disconnected
+                            | vpnte_tunnel::fsm::TunnelState::Blocked
+                    )
+                {
+                    return Err(AppError::conflict(Msg::new(
+                        "app.settings.transfer.disconnect",
+                    )));
+                }
+                tokio::task::spawn_blocking(move || guard.apply_transfer(&expected, &next, publish))
+                    .await
+                    .map_err(AppError::internal)?
+            })
+            .await?;
+        if result.is_ok() {
+            self.coord.user_acted(UserAct::Change);
+            if changed {
+                self.lifecycle.kill_switch_changed();
+            }
+        }
+        result
+    }
+
     async fn set_kill_switch_level(&self, level: KillSwitchLevel) -> AppResult<()> {
         self.coord.user_acted(UserAct::Change);
         self.guarded(move |g| g.set_level(level)).await?;

@@ -15,8 +15,9 @@ use super::*;
 
 /// Only recognized settings stores are recoverable. No path from a configuration
 /// file or an unsealed record is used as a destination.
-const STORES: [&str; 6] = [
+const STORES: [&str; 7] = [
     "settings.json",
+    "protection.json",
     "profiles.json",
     "schedules.json",
     "rules.json",

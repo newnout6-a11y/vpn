@@ -132,6 +132,15 @@ impl Guard {
     }
 
     fn apply_remote(&self, remote: &Remote, next: &ProtectionSettings) -> AppResult<()> {
+        self.apply_remote_with(remote, next, |undo| self.save_pair(next, undo))
+    }
+
+    fn apply_remote_with(
+        &self,
+        remote: &Remote,
+        next: &ProtectionSettings,
+        publish: impl FnOnce(bool) -> AppResult<()>,
+    ) -> AppResult<()> {
         let prev = self.doc.read(|d| d.settings.clone());
         self.preflight(next)?;
         // A controller slot belongs to this link only. Never replay an old
@@ -144,7 +153,7 @@ impl Guard {
                 .protection_status()
                 .is_ok_and(|s| s.level == prev.level);
         remote.apply_protection(next.clone())?;
-        if let Err(err) = self.save_pair(next, !retain) {
+        if let Err(err) = publish(!retain) {
             if prev == *next {
                 return Err(err);
             }
@@ -160,6 +169,47 @@ impl Guard {
             return Err(err);
         }
         Ok(())
+    }
+
+    /// The v2 transfer UI has shown the exact change and collected explicit
+    /// consent. An ordinary DNS/server import never calls a policy operation.
+    /// Like the live controls, a newly confirmed Always is not silently undone.
+    pub fn apply_transfer(
+        &self,
+        expected: &ProtectionSettings,
+        next: &ProtectionSettings,
+        publish: crate::services::PublishConfig,
+    ) -> AppResult<()> {
+        let _change = self.changes.lock();
+        let stale = || AppError::conflict(Msg::new("core.transfer.stale"));
+        if !self.doc.read(|d| &d.settings == expected) || next.toggles() != expected.toggles() {
+            return Err(stale());
+        }
+        if expected == next {
+            return publish(expected);
+        }
+        self.preflight(next)?;
+        if let Some(remote) = self.service() {
+            if remote.protection_status()?.level != expected.level {
+                return Err(stale());
+            }
+            return self.apply_remote_with(remote, next, |_| publish(next));
+        }
+        if next.level == KillSwitchLevel::Strict || expected.level == KillSwitchLevel::Strict {
+            return Err(needs_service());
+        }
+        if let Some(wfp) = &self.wfp {
+            if &wfp.settings() != expected {
+                return Err(stale());
+            }
+            return wfp
+                .apply_settings(next.clone(), publish.as_ref())
+                .map_err(AppError::from);
+        }
+        if next.exceptions != expected.exceptions {
+            return Err(needs_admin());
+        }
+        publish(next)
     }
 
     /// For an in-process protection owner, a failed save makes it restore

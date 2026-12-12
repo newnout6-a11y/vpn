@@ -88,3 +88,45 @@ async fn failed_primary_write_does_not_leave_the_service_changed() {
     assert_eq!(s.protection.snapshot().settings.level, KillSwitchLevel::Off);
     assert_eq!(settings.snapshot().kill_switch, KillSwitchLevel::Off);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_config_transaction_restores_remote_standard_without_writing_the_primary() {
+    let s = service();
+    let (guard, settings) = guard(&s);
+    let previous = s.protection.snapshot().settings;
+    let mut next = previous.clone();
+    next.level = KillSwitchLevel::Standard;
+    let err = tokio::task::spawn_blocking(move || {
+        guard.apply_transfer(
+            &previous,
+            &next,
+            Box::new(|_| Err(vpnte_base::AppError::new(vpnte_base::ErrorKind::Internal))),
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(err.kind, vpnte_base::ErrorKind::Internal);
+    assert_eq!(*s.kill.level.lock(), KillSwitchLevel::Off);
+    assert_eq!(settings.snapshot().kill_switch, KillSwitchLevel::Off);
+    assert_eq!(s.protection.snapshot().settings.level, KillSwitchLevel::Off);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transfer_cannot_apply_a_stale_or_implied_protection_toggle() {
+    let s = service();
+    let (guard, _) = guard(&s);
+    let expected = s.protection.snapshot().settings;
+    let mut next = expected.clone();
+    next.allow_lan = !expected.allow_lan;
+    for (a, b) in [(&expected, &next), (&next, &next)] {
+        assert_eq!(
+            guard
+                .apply_transfer(a, b, Box::new(|_| panic!("not authorized")))
+                .unwrap_err()
+                .kind,
+            vpnte_base::ErrorKind::Conflict
+        );
+    }
+    assert_eq!(*s.kill.level.lock(), KillSwitchLevel::Off);
+}

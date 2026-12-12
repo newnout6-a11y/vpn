@@ -55,6 +55,8 @@ pub struct Automation {
     pub scheduler: Arc<AppScheduler>,
     pub reactions: Arc<AppReactions>,
     pub rotation: Arc<AppRotation>,
+    /// The same instance the timer observes; transfers never open a second writer.
+    pub rotation_doc: Arc<Store<RotationConfig>>,
     pub adaptive: Arc<AppAdaptive>,
     /// Browser policies (HKLM): only an elevated process may apply or roll them back.
     pub browsers: Browsers,
@@ -97,7 +99,7 @@ impl Automation {
         ));
         let rotation_doc = Arc::new(Store::<RotationConfig>::open(&b.dirs.root));
         let rotation = Arc::new(
-            Rotation::new(rotation_doc, coord.clone(), host.clone())
+            Rotation::new(rotation_doc.clone(), coord.clone(), host.clone())
                 .with_verdicts(reactions.verdicts()),
         );
         let learning = Arc::new(Store::<AdaptiveDoc>::open(&b.dirs.root));
@@ -123,6 +125,7 @@ impl Automation {
             scheduler,
             reactions,
             rotation,
+            rotation_doc,
             adaptive,
             browsers,
             privacy,

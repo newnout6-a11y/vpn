@@ -131,6 +131,10 @@ pub struct KillSwitchStatus {
     pub wfp: Option<ProtectionStatus>,
 }
 
+/// Final checked publication of a user-confirmed configuration. Invoked at most
+/// once under the lifecycle lane and only with the policy the user approved.
+pub type PublishConfig = Box<dyn Fn(&ProtectionSettings) -> AppResult<()> + Send + Sync>;
+
 /// The tunnel as the application uses it. Lane operations (connect, disconnect, switch, settings
 /// restart) go through the lifecycle actor, so admission, history and notices stay in one place.
 /// Every method may be called from any task; futures are `Send`.
@@ -167,6 +171,18 @@ pub trait TunnelOps: Send + Sync + 'static {
     fn runtime_status(&self) -> watch::Receiver<TunStatus>;
     /// The kill switch now: saved settings plus, when this process hosts WFP, a fresh read-back.
     async fn kill_switch(&self) -> KillSwitchStatus;
+    /// Network-affecting changes are admitted only while idle. Implementations
+    /// without a policy owner must not silently write a replacement.
+    async fn apply_config_transfer(
+        &self,
+        _expected: ProtectionSettings,
+        _next: ProtectionSettings,
+        _publish: PublishConfig,
+    ) -> AppResult<()> {
+        Err(crate::support::unavailable(
+            "app.settings.transferUnavailable",
+        ))
+    }
     /// Applies, verifies and persists the kill-switch level; `Permission` when this process cannot
     /// enforce it (strict needs WFP; without it only Soft's off / standard behaviour exists).
     async fn set_kill_switch_level(&self, level: KillSwitchLevel) -> AppResult<()>;
