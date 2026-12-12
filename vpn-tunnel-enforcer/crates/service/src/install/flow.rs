@@ -1,5 +1,5 @@
 //! The order of install / uninstall and what follows a failed step, over [`Machine`] (real:
-//! `install::System`; tests: a recording fake). Reviews 4555679947 (an install that fails after
+//! `install::System` and `scm::manage::Removal`; tests: a recording fake). Reviews 4555679947 (an install that fails after
 //! stopping the old service starts it again) and 4555679938 (an uninstall whose WFP clean-up
 //! failed keeps the service, so strict filters left behind can still be removed).
 use std::path::PathBuf;
@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use vpnte_base::{AppError, AppResult, ErrorKind, Msg};
 
 /// `uninstall` / the last user's removal could not remove our WFP filters: the service stays
-/// (registration, files, automatic start) so a retry or its own start-up can remove them.
+/// (registration, files, original start type) so a retry or its own start-up can remove them.
 pub const FILTERS_KEPT: &str = "service.uninstall.filtersKept";
 /// `install` failed after stopping the old service and could not start it again.
 pub const NOT_RESTARTED: &str = "service.install.notRestarted";
@@ -19,7 +19,7 @@ pub const EXIT_FILTERS_KEPT: u8 = 3;
 pub const EXIT_NOT_RESTARTED: u8 = 4;
 pub const EXIT_FILES_LEFT: u8 = 6;
 
-/// The machine effects of install / uninstall, each one step.
+/// The machine effects of install, each one step.
 pub(crate) trait Machine {
     /// Start type: `false` = disabled, so the SCM's recovery cannot start the old exe while its
     /// files change; `true` = automatic again. Nothing to do when the service is not installed.
@@ -31,6 +31,21 @@ pub(crate) trait Machine {
     /// Everything between the stop and the start of an install: the files, the trusted-folder
     /// check, the data folder, the installing user, the registration. Returns the installed exe.
     fn place(&self) -> AppResult<PathBuf>;
+}
+
+/// Holds the original registration open until all files are gone. An absent
+/// service may have leftovers; a replacement is never part of this removal.
+pub(crate) trait Removal {
+    type Start: Copy + Eq;
+    const DISABLED: Self::Start;
+
+    /// None only when absent throughout; a different binary is an error.
+    fn mode(&self) -> AppResult<Option<Self::Start>>;
+    fn set_mode(&self, expected: Self::Start, mode: Self::Start) -> AppResult<()>;
+    /// True only after our stop of a running service reached STOPPED.
+    fn stop_for_removal(&self) -> AppResult<bool>;
+    fn stopped(&self) -> AppResult<bool>;
+    fn restart(&self) -> AppResult<()>;
     /// Removes every WFP object of ours, strict filters included.
     fn remove_wfp(&self) -> AppResult<()>;
     /// Removes the Windows Firewall rules sing-box made for the engines (lab F-8).
@@ -77,33 +92,60 @@ fn start_again(m: &dyn Machine, err: AppError) -> AppError {
     }
 }
 
-/// Disable, stop, remove the WFP objects and the engines' firewall rules, delete, remove the
-/// folders. Every step is tried even
-/// when one before it failed (the first failure is returned: a rerun finishes what is left),
-/// except a failed WFP clean-up: strict filters left behind would block traffic with nothing
-/// left to remove them, so the registration and the files stay, the service runs again (its
-/// start-up removes leftovers of a level no longer in force) and [`FILTERS_KEPT`] is returned.
-pub(crate) fn uninstall(m: &dyn Machine) -> AppResult<()> {
-    let mut first = None;
-    let mut step = |done: AppResult<()>| {
-        if let Err(err) = done {
-            tracing::warn!(error = ?err.source, key = %err.user_msg().key, "uninstall step failed");
-            first.get_or_insert(err);
-        }
-    };
-    step(m.set_enabled(false));
-    step(m.stop());
-    if let Err(err) = m.remove_wfp() {
-        let _ = m.set_enabled(true);
-        if let Err(e) = m.start() {
-            tracing::warn!(error = ?e.source, "service not started again after the kept filters");
-        }
-        return Err(filters_kept(err));
+/// Do not remove protection, the registration or recovery data underneath a
+/// service still stopping. Restore only the exact start type we changed and
+/// restart only a running instance we stopped, not one already idle/disabled.
+pub(crate) fn uninstall<M: Removal>(m: &M) -> AppResult<()> {
+    let original = m.mode()?;
+    let paused = original.map(|_| M::DISABLED);
+    let changed = original.filter(|&mode| mode != M::DISABLED);
+    if let Some(before) = changed {
+        m.set_mode(before, M::DISABLED)?;
     }
-    step(m.remove_rules());
-    step(m.delete());
-    step(m.remove_folders());
-    first.map_or(Ok(()), Err)
+    let confirm = || {
+        if m.mode()? != paused || !m.stopped()? {
+            return Err(AppError::internal(std::io::Error::other(
+                "service changed during uninstall",
+            )));
+        }
+        Ok(())
+    };
+    let mut restart = false;
+    let guarded = (|| {
+        let ours = m.stop_for_removal()?;
+        confirm()?;
+        restart = ours;
+        m.remove_wfp().map_err(filters_kept)?;
+        confirm()?;
+        // Independent leftovers can still be cleaned up after a failed
+        // rule cleanup. A failed delete, however, must keep the binary.
+        let rules = m.remove_rules();
+        confirm()?;
+        m.delete()?;
+        Ok(rules)
+    })();
+    match guarded {
+        Ok(rules) => rules.and(m.remove_folders()),
+        Err(err) => {
+            if let Some(start) = changed
+                && let Err(e) = restore(m, start, restart)
+            {
+                tracing::warn!(error = ?e.source, "service rollback incomplete");
+            }
+            Err(err)
+        }
+    }
+}
+
+fn restore<M: Removal>(m: &M, start: M::Start, restart: bool) -> AppResult<()> {
+    if m.mode()? != Some(M::DISABLED) {
+        return Ok(()); // Another administrator owns the newer choice.
+    }
+    m.set_mode(M::DISABLED, start)?;
+    if restart && m.mode()? == Some(start) && m.stopped()? {
+        m.restart()?;
+    }
+    Ok(())
 }
 
 /// The kept-filters error, with the WFP failure as its source.

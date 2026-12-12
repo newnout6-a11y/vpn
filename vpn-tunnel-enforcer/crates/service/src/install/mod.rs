@@ -108,13 +108,10 @@ pub fn install(source: &Source) -> AppResult<PathBuf> {
 
 /// Stops and deletes the service, removes every WFP object of ours (strict filters included) and
 /// deletes the program and data folders ([`flow::uninstall`]: a failed WFP clean-up keeps the
-/// service, every other step is tried even when one before it failed).
+/// service; an unconfirmed stop or refused deletion never removes the files).
 pub fn uninstall() -> AppResult<()> {
     require_elevation()?;
-    flow::uninstall(&System {
-        files: &[],
-        exe: &[],
-    })
+    flow::uninstall(&manage::Removal::open().map_err(failed)?)
 }
 
 /// The real machine: the SCM, the files and WFP. `files` / `exe` are what an install copies.
@@ -145,6 +142,37 @@ impl flow::Machine for System<'_> {
     fn place(&self) -> AppResult<PathBuf> {
         place(self.files, self.exe)
     }
+}
+
+impl flow::Removal for manage::Removal {
+    type Start = windows::Win32::System::Services::SERVICE_START_TYPE;
+    const DISABLED: Self::Start = windows::Win32::System::Services::SERVICE_DISABLED;
+
+    fn mode(&self) -> AppResult<Option<Self::Start>> {
+        self.mode().map_err(failed)
+    }
+
+    fn set_mode(&self, expected: Self::Start, to: Self::Start) -> AppResult<()> {
+        self.change(expected, to).map_err(failed)
+    }
+
+    fn stop_for_removal(&self) -> AppResult<bool> {
+        let (done, ours) = self.stop(SCM_WAIT).map_err(failed)?;
+        stopped(Ok(done))?;
+        Ok(ours)
+    }
+
+    fn stopped(&self) -> AppResult<bool> {
+        self.stopped().map_err(failed)
+    }
+
+    fn restart(&self) -> AppResult<()> {
+        if self.restart(SCM_WAIT).map_err(failed)? {
+            Ok(())
+        } else {
+            Err(failed(std::io::Error::other("restart timed out")))
+        }
+    }
 
     fn remove_wfp(&self) -> AppResult<()> {
         vpnte_winnet::wfp::remove_all().map(drop).map_err(failed)
@@ -157,7 +185,7 @@ impl flow::Machine for System<'_> {
     }
 
     fn delete(&self) -> AppResult<()> {
-        manage::delete().map_err(failed)?;
+        self.delete().map_err(failed)?;
         unlist();
         Ok(())
     }
