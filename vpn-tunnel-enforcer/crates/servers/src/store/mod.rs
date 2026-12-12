@@ -393,7 +393,7 @@ impl Servers {
     }
 }
 
-fn resolve_active(doc: &ServersDoc) -> Option<(&ServerRow, bool)> {
+pub(crate) fn resolve_active(doc: &ServersDoc) -> Option<(&ServerRow, bool)> {
     let selected = doc
         .active_profile_id
         .as_ref()

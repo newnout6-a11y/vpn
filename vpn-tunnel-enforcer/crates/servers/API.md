@@ -543,7 +543,9 @@ need the singleton manual group, created on demand; an incoming subscription is 
 never activated. Existing subscriptions and protected rows stay put. Merge is by row ID,
 not key identity. A non-empty, fully applicable Replace may remove omitted ordinary manual
 rows; an empty, redacted, damaged or partial list never does. Same-ID edits with valid keys
-can still apply in a partial list. Commit only against the exact previewed document; a stale
+can still apply in a partial list, except that neither the selected ID nor an effective
+fallback may be repointed (including an old selection with no row). Equivalent keys keep
+local preferences. Commit only against the exact previewed document; a stale
 preview fails without overwriting a newer edit.
 For a multi-document operation use `stage_transfer` instead of `replace_if_current`.
 Staging also protects an unchanged server list that the selected schedules depend on.

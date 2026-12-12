@@ -98,6 +98,10 @@ pub fn plan(
     let now = now_ms();
     let mut after = before.clone();
     let old_manual = before.manual_group().map(|g| &g.id);
+    // A stale selection must not acquire a key just because its ID appears
+    // in a file. The actual selection can also be an implicit fallback.
+    let selected = before.active_profile_id.as_ref().map(ProfileId::as_str);
+    let effective = crate::store::resolve_active(before).map(|(r, _)| r.id.as_str());
     let positions: HashMap<_, _> = before
         .profiles
         .iter()
@@ -126,6 +130,11 @@ pub fn plan(
                 .is_some_and(|p| wire::equivalent(&p, profile))
         {
             row = old.clone();
+        } else if selected == Some(id) || effective == Some(id) {
+            // The account identity deliberately omits some operational
+            // settings, e.g. TLS verification. Permit an equivalent replay
+            // above, but never redirect or reconfigure a selected row by ID.
+            continue;
         } else {
             row.profile
                 .verify()
@@ -141,24 +150,34 @@ pub fn plan(
         return Ok((after, count(skipped)));
     }
     let group_id = after.ensure_manual_group(now);
-    let replace = complete && skipped == 0;
-    if replace {
-        after.profiles.retain(|r| !editable(r, old_manual));
+    // Preserve positions for retained IDs, including protected rows. Removing
+    // and re-appending every manual key would silently change a fallback to
+    // the first subscription row even on a repeat of the same backup.
+    let mut omitted = HashSet::new();
+    if complete && skipped == 0 {
+        omitted.extend(
+            before
+                .profiles
+                .iter()
+                .filter(|r| editable(r, old_manual))
+                .map(|r| &r.id),
+        );
     }
     for (pos, mut row) in incoming {
         row.group_id = group_id.clone();
+        omitted.remove(&row.id);
         match pos {
-            Some(index) if !replace => after.profiles[index] = row,
-            _ => after.profiles.push(row),
+            Some(index) => after.profiles[index] = row,
+            None => after.profiles.push(row),
         }
     }
+    after.profiles.retain(|r| !omitted.contains(&r.id));
     // No new selection or import-driven connection. Only forget a selection
     // that an explicitly complete Replace actually removed.
-    if replace
-        && before
-            .active_profile_id
-            .as_ref()
-            .is_some_and(|id| before.row(id).is_some() && after.row(id).is_none())
+    if before
+        .active_profile_id
+        .as_ref()
+        .is_some_and(|id| omitted.contains(id))
     {
         after.active_profile_id = None;
     }

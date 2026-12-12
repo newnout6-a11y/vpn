@@ -221,7 +221,9 @@ fn legacy_static_key_never_imports_url_automation_or_remote_identity() {
 
 #[test]
 fn partial_replace_cannot_erase_live_rows_or_accept_damaged_keys() {
-    let old = sample();
+    let mut old = sample();
+    // Exercise invalid key parsing independently of the active-key guard.
+    old.active_profile_id = Some("key2".into());
     let mut bad = vec![Value::Null, json!({"id":"key1"}), json!("not a key")];
     for (ptr, val) in [
         ("/outbound/uuid", json!("REDACTED")),
@@ -406,7 +408,8 @@ fn omitted_ids_do_not_collide_with_real_references() {
 
 #[test]
 fn legacy_disagreements_and_unspecified_addresses_do_not_replace_good_keys() {
-    let old = sample();
+    let mut old = sample();
+    old.active_profile_id = Some("key2".into());
     let mut mixed = legacy("key1");
     mixed["sourceUri"] = json!(format!(
         "vless://{UUID_A}@new.test:443?security=tls&sni=new.test"
@@ -424,14 +427,75 @@ fn legacy_disagreements_and_unspecified_addresses_do_not_replace_good_keys() {
 }
 
 #[test]
+fn transfer_never_retargets_selected_fallback_or_dangling_references() {
+    for selected in [Some("key1"), None, Some("missing")] {
+        let mut old = sample();
+        old.active_profile_id = selected.map(ProfileId::from);
+        for merge in [true, false] {
+            let mut incoming = vec![legacy("key1"), legacy("additional")];
+            let dangling = selected == Some("missing");
+            if dangling {
+                incoming.push(legacy("missing"));
+            }
+            let (new, skipped) = plan(&old, Some(&incoming), None, merge, false).unwrap();
+            assert_eq!(skipped, 1 + u32::from(dangling));
+            assert_eq!(new.active_profile_id, old.active_profile_id);
+            assert!(new.profiles.starts_with(&old.profiles));
+            assert_eq!(new.profiles.len(), 3);
+            assert!(new.row(&"additional".into()).is_some());
+            assert!(new.row(&"missing".into()).is_none());
+        }
+    }
+}
+
+#[test]
+fn same_account_cannot_change_active_transport_policy_through_config_import() {
+    let old = sample();
+    let mut edited = old.clone();
+    let mut changed = edited.profiles[0].profile().unwrap();
+    changed.tls.as_mut().unwrap().insecure = true;
+    edited.profiles[0].set_profile(&changed).unwrap();
+    assert_eq!(old.profiles[0].identity(), edited.profiles[0].identity());
+    let (keys, _) = export(&edited, true).unwrap();
+    assert!(keys[0]["redacted"].is_null());
+    for merge in [true, false] {
+        let (new, skipped) = plan(&old, items(&keys), None, merge, false).unwrap();
+        assert_eq!(skipped, 1);
+        assert!(new == old);
+    }
+}
+
+#[test]
+fn reimporting_selected_sections_preserves_interleaved_fallback_order() {
+    let mut old = with_subscription();
+    old.active_profile_id = None;
+    old.profiles.swap(1, 2);
+    // Only the two manual entries, reversed in the file. A Replace that
+    // prepends protected rows would accidentally activate the feed instead.
+    let (keys, _) = export(&sample(), true).unwrap();
+    let entries = [keys[1].clone(), keys[0].clone()];
+    let (new, skipped) = plan(&old, Some(&entries), None, false, false).unwrap();
+    assert_eq!(skipped, 0);
+    assert_eq!(
+        crate::store::resolve_active(&new).unwrap().0.id.as_str(),
+        "key1"
+    );
+    assert!(new == old);
+}
+
+#[test]
 fn importing_our_own_backup_keeps_metadata_and_preferences() {
     let mut old = sample();
     old.profiles[0].engine = vpnte_base::types::EnginePref::Xray;
     let (profiles, groups) = export(&old, true).unwrap();
-    for merge in [true, false] {
-        let (new, skipped) = plan(&old, items(&profiles), items(&groups), merge, false).unwrap();
-        assert_eq!(skipped, 0);
-        assert!(new == old);
+    for selected in [Some("key1"), None] {
+        old.active_profile_id = selected.map(ProfileId::from);
+        for merge in [true, false] {
+            let (new, skipped) =
+                plan(&old, items(&profiles), items(&groups), merge, false).unwrap();
+            assert_eq!(skipped, 0);
+            assert!(new == old);
+        }
     }
 }
 
@@ -449,7 +513,8 @@ fn commit_is_compare_and_swap_and_round_trips_via_real_store() {
         ServersEvent::ActiveChanged(old.active_profile_id.clone())
     );
     let generation = servers.geo_generation();
-    let (proposed, _) = plan(&old, Some(&[legacy("key1")]), None, true, false).unwrap();
+    // Replace omits the selected ID instead of repointing that ID at a new key.
+    let (proposed, _) = plan(&old, Some(&[legacy("key2")]), None, false, false).unwrap();
     let (concurrent, _) = plan(&old, None, Some(&[group("manual")]), true, false).unwrap();
     servers.replace_if_current(&old, &concurrent).unwrap();
     assert_eq!(events.try_recv().unwrap(), ServersEvent::Changed);
@@ -457,7 +522,7 @@ fn commit_is_compare_and_swap_and_round_trips_via_real_store() {
     assert_eq!(err.kind, ErrorKind::Conflict);
     assert!(events.try_recv().is_err());
     assert!(servers.read(|current| current == &concurrent));
-    let (final_doc, _) = plan(&concurrent, Some(&[legacy("key1")]), None, true, false).unwrap();
+    let (final_doc, _) = plan(&concurrent, Some(&[legacy("key2")]), None, false, false).unwrap();
     servers.replace_if_current(&concurrent, &final_doc).unwrap();
     assert!(servers.geo_generation() > generation);
     assert_eq!(events.try_recv().unwrap(), ServersEvent::Changed);
@@ -465,7 +530,8 @@ fn commit_is_compare_and_swap_and_round_trips_via_real_store() {
     assert!(!stored.contains(UUID_C));
     let opened = Servers::open(&temp.0);
     assert!(opened.read(|current| current == &final_doc));
-    assert_eq!(opened.active().unwrap().row.id.as_str(), "key1");
+    assert!(opened.active().unwrap().fallback);
+    assert_eq!(opened.active().unwrap().row.id.as_str(), "key2");
 }
 
 #[test]
