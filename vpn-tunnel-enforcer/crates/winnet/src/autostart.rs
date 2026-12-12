@@ -89,6 +89,10 @@ impl AutostartOs for RunValue {
         set(enabled, &self.exe)
     }
     fn read(&self) -> Result<AutostartState> {
+        // A missing current_exe is not evidence that an entry is stale.
+        if !self.exe.is_absolute() {
+            return Err(windows::Win32::Foundation::E_INVALIDARG.into());
+        }
         state(&self.exe)
     }
     fn remove_legacy_task(&self) -> Result<bool> {
@@ -186,14 +190,16 @@ pub fn set_checked(
 /// as a mismatch; an entry switched off in Task Manager does not. Returns whether it changed
 /// anything; the caller logs a failure and carries on.
 pub fn sync(os: &impl AutostartOs, enabled: bool) -> Result<bool> {
-    let legacy = os.remove_legacy_task();
-    let acted = if satisfies(os.read()?, enabled) {
-        false
-    } else {
+    let acted = !satisfies(os.read()?, enabled);
+    if acted {
         os.apply(enabled)?;
-        true
-    };
-    Ok(legacy? | acted)
+        if !satisfies(os.read()?, enabled) {
+            return Err(windows::Win32::Foundation::E_FAIL.into());
+        }
+    }
+    // Do not retire 1.x until the replacement (or explicit off) is
+    // confirmed. A failed migration must still have a retryable source.
+    Ok(os.remove_legacy_task()? | acted)
 }
 
 /// The state a successful `apply(enabled)` reads back as (for messages).
@@ -242,8 +248,9 @@ const REAL: Place<'static> = Place {
 impl Place<'_> {
     fn set(&self, enabled: bool, exe: &Path) -> Result<()> {
         if enabled {
+            let value = checked_command(exe)?;
             let (key, _) = Key::create(Hive::CurrentUser, self.run, View::Native)?;
-            return key.set_string(self.name, &command(exe));
+            return key.set_string(self.name, &value);
         }
         if let Some(key) = Key::open(Hive::CurrentUser, self.run, Access::ReadWrite, View::Native)?
         {
@@ -284,6 +291,22 @@ impl Place<'_> {
     }
 }
 
+/// Same Windows logon limit as RunOnce. Do not create a value that the
+/// registry accepts but Windows cannot launch, or one with a lossy path.
+const MAX_COMMAND: usize = 260;
+
+fn checked_command(exe: &Path) -> Result<String> {
+    let invalid = windows::Win32::Foundation::E_INVALIDARG;
+    if !exe.is_absolute() || exe.to_str().is_none_or(|v| v.contains(['"', '\0'])) {
+        return Err(invalid.into());
+    }
+    let value = command(exe);
+    if value.encode_utf16().count() > MAX_COMMAND {
+        return Err(invalid.into());
+    }
+    Ok(value)
+}
+
 /// The data of our `Run` value: the quoted exe and the flag.
 fn command(exe: &Path) -> String {
     format!("\"{}\" {AUTOSTART_ARG}", exe.display())
@@ -291,6 +314,9 @@ fn command(exe: &Path) -> String {
 
 /// The command line runs `exe` with exactly [`AUTOSTART_ARG`].
 fn runs_exe(command: &str, exe: &Path) -> bool {
+    if command.encode_utf16().count() > MAX_COMMAND {
+        return false;
+    }
     let command = command.trim();
     let (path, args) = match command.strip_prefix('"') {
         Some(rest) => rest.split_once('"').unwrap_or((rest, "")),

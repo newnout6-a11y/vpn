@@ -311,6 +311,40 @@ fn sync_acts_only_on_a_mismatch() {
     };
     assert!(sync(&os, false).is_err(), "unknown state: no blind delete");
     assert!(os.applied.borrow().is_empty());
+    assert_eq!(os.legacy_calls.get(), 0);
+}
+
+#[test]
+fn sync_keeps_legacy_until_the_new_entry_is_usable() {
+    for refused in [true, false] {
+        let os = Fake {
+            refuse: refused.then_some(true),
+            ignore_applies: !refused,
+            ..Fake::new(AutostartState::Absent)
+        };
+        assert!(sync(&os, true).is_err());
+        assert_eq!(os.legacy_calls.get(), 0);
+    }
+}
+
+#[test]
+fn sync_refuses_lossy_missing_or_too_long_commands_before_registration() {
+    use std::os::windows::ffi::OsStringExt;
+    assert!(checked_command(Path::new("")).is_err());
+    assert!(checked_command(Path::new("app.exe")).is_err());
+    let mut lossy = PathBuf::from(r"C:\apps");
+    lossy.push(std::ffi::OsString::from_wide(&[0xd800]));
+    assert!(checked_command(&lossy).is_err());
+    let dir = Path::new(r"C:\apps");
+    let size = MAX_COMMAND - command(&dir.join("a.exe")).encode_utf16().count();
+    let exactly = dir.join(format!("{}a.exe", "b".repeat(size)));
+    assert_eq!(
+        checked_command(&exactly).unwrap().encode_utf16().count(),
+        MAX_COMMAND
+    );
+    let too_long = dir.join(format!("{}🚀.exe", "b".repeat(size)));
+    assert!(checked_command(&too_long).is_err());
+    assert!(!runs_exe(&command(&too_long), &too_long));
 }
 
 /// A failing removal of the 1.x task does not stop the sync of the value; it is reported after.

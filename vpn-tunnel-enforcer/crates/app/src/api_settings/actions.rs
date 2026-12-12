@@ -160,6 +160,55 @@ pub(super) async fn stage_autostart(
     result
 }
 
+/// Read the desired value *inside* the same lane that the wizard and
+/// checkbox use. A delayed worker cannot roll back a just-completed choice
+/// or publish a stale Windows read over a later one.
+pub(super) async fn start_autostart(shared: &Arc<Shared>, repair: bool) {
+    let _writes = shared.writes.lock().await;
+    if repair {
+        let worker = shared.clone();
+        if let Err(err) = blocking(move || reconcile_autostart(&worker)).await {
+            tracing::warn!(%err, "autostart sync failed");
+        }
+    }
+    let actual = read_autostart(shared).await;
+    shared.touch(|l| l.autostart = actual);
+}
+
+fn reconcile_autostart(shared: &Shared) -> AppResult<()> {
+    use vpnte_core::settings::Settings;
+    use vpnte_core::store::{Store, batch_pending};
+
+    #[derive(serde::Deserialize)]
+    struct Saved {
+        autostart: bool,
+    }
+
+    let backend = &shared.backend;
+    let root = &backend.dirs.root;
+    // Fallback defaults, a partial 1.x import, or an unresolved batch must
+    // not erase a real registration or remove the old user's logon task.
+    if backend.settings.notice().is_some()
+        || batch_pending(root)
+        || crate::import::receipt::Marker::read(root).is_none()
+    {
+        return Ok(());
+    }
+    let enabled = backend.settings.read(|s| s.autostart);
+    // Settings is intentionally lenient. Require a real, boolean, still
+    // matching field in the *same* current-schema input before an OS write.
+    let saved = Store::<Settings>::open_checked(root, |bytes, _| {
+        serde_json::from_slice::<Saved>(bytes).is_ok_and(|s| s.autostart == enabled)
+    })?;
+    if saved.is_some() {
+        let os = Os(shared.autostart.as_ref());
+        let acted = autostart::sync(&os, enabled)
+            .map_err(|err| AppError::internal(anyhow::anyhow!("autostart sync: {err}")))?;
+        tracing::info!(enabled, acted, "autostart synced");
+    }
+    Ok(())
+}
+
 /// Reads the `Run` value for the page (on the blocking pool); `None` when unreadable.
 pub async fn read_autostart(shared: &Arc<Shared>) -> Option<bool> {
     let os = shared.autostart.clone();

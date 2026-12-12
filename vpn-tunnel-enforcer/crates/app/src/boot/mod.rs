@@ -1,5 +1,5 @@
 //! Process start and end without Dioxus (work package `app-main`): the WebView2 environment of an
-//! elevated run, the panic hook, the single instance, the app identity (AUMID), autostart sync,
+//! elevated run, the panic hook, the single instance, the app identity (AUMID),
 //! start-up failure boxes, the WebView2 runtime check ([`webview2`]), power events and the exit
 //! codes. The app never runs elevated on purpose and never relaunches itself elevated (NOADMIN §0):
 //! `--no-elevate` / `--elevated-relaunch` are accepted and mean nothing.
@@ -13,8 +13,6 @@ use tokio_util::sync::CancellationToken;
 use vpnte_base::i18n::Lang;
 use vpnte_base::types::{Level, Notice};
 use vpnte_base::{AppError, Msg};
-use vpnte_core::settings::Settings;
-use vpnte_core::store::Store;
 use vpnte_winnet::power::{PowerEvent, PowerMonitor};
 use vpnte_winnet::single_instance::{self, Acquire, Command, InstanceNames, Primary};
 
@@ -151,43 +149,32 @@ pub fn set_identity() {
     }
 }
 
-/// Start-up chores of a shipped (release) build, on their own thread so the window never waits:
-/// the per-user autostart `Run` value follows the setting (re-pointed at this exe; the 1.x logon
-/// task goes), the link schemes are registered on this user's first start (later: ours re-pointed
-/// at this exe), and a stale dev `Electron.lnk` that hijacks the taskbar identity is removed
-/// (lifecycle-app §3.16, §3.24). A debug build skips all three: its exe is a build artifact, and
-/// a development run must not rewrite the user's real `Run` value, link schemes or Start menu.
-pub fn spawn_housekeeping(settings: &Store<Settings>) {
-    if cfg!(debug_assertions) {
-        tracing::info!(
-            "autostart sync, link schemes and taskbar identity heal skipped in a debug build"
-        );
+/// An isolated data/legacy tree is not a request to change the signed-in
+/// user's normal logon, URL handler or Start menu. Neither is a dev build.
+pub(crate) fn repair_registrations_at_start() -> bool {
+    use vpnte_core::paths::{ENV_DATA_DIR, ENV_LEGACY_DIR};
+    !cfg!(any(debug_assertions, test))
+        && [ENV_DATA_DIR, ENV_LEGACY_DIR]
+            .iter()
+            .all(|key| std::env::var_os(key).is_none_or(|v| v.is_empty()))
+}
+
+/// Link schemes and a stale dev Electron taskbar shortcut (lifecycle-app
+/// §3.16, §3.24) do not hold up window creation. Autostart is reconciled in
+/// the Settings write lane, not by a thread with an old copy of the flag.
+pub fn spawn_housekeeping() {
+    if !repair_registrations_at_start() {
+        tracing::info!("start-up registration repair skipped for a dev or isolated run");
         return;
     }
-    let enabled = settings.read(|s| s.autostart);
     let spawned = std::thread::Builder::new()
         .name("housekeeping".into())
-        .spawn(move || {
-            sync_autostart(enabled);
+        .spawn(|| {
             crate::setup::links::sync_at_start();
             heal_taskbar_identity();
         });
     if let Err(err) = spawned {
         tracing::warn!(%err, "start-up housekeeping not started");
-    }
-}
-
-fn sync_autostart(enabled: bool) {
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe,
-        Err(err) => {
-            tracing::warn!(%err, "autostart not synced: own path unknown");
-            return;
-        }
-    };
-    match vpnte_winnet::autostart::sync(&vpnte_winnet::autostart::RunValue { exe }, enabled) {
-        Ok(acted) => tracing::info!(enabled, acted, "autostart synced"),
-        Err(err) => tracing::warn!(%err, enabled, "autostart sync failed"),
     }
 }
 

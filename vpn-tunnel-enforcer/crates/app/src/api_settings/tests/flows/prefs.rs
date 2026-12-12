@@ -160,3 +160,66 @@ async fn unwired_features_report_unavailable() {
         "status unavailable, not idle-and-fine"
     );
 }
+
+fn complete_migration(shared: &super::Shared) {
+    let marker = shared.backend.dirs.root.join("migration.json");
+    std::fs::write(
+        marker,
+        br#"{"schemaVersion":2,"importedAt":1,"source":"none","imported":{},"locked":0,"dropped":0,"skipped":0,"inputs":{}}"#,
+    ).unwrap();
+}
+
+/// Queue the startup job while a Settings action owns the lane. Only
+/// the newly committed choice may be reconciled.
+#[tokio::test]
+async fn startup_uses_the_choice_committed_while_it_was_waiting() {
+    let (shared, _, os, _dir) = setup("run-queued", false, FakeAutostart::default());
+    complete_migration(&shared);
+    let gate = shared.writes.lock().await;
+    let waiting = actions::start_autostart(&shared, true);
+    tokio::pin!(waiting);
+    tokio::select! {
+        biased;
+        () = &mut waiting => panic!("must wait for the active settings writer"),
+        () = tokio::task::yield_now() => ()
+    }
+    shared
+        .backend
+        .settings
+        .update(|s| s.autostart = true)
+        .unwrap();
+    drop(gate);
+    waiting.await;
+    assert!(*os.present.lock(), "new value registered");
+    assert_eq!(shared.local.lock().autostart, Some(true));
+}
+
+/// Do not delete a registration just because a fallback, incomplete or
+/// changed settings document happens to look like an explicit "off".
+#[tokio::test]
+async fn startup_does_not_replace_an_unknown_or_uncommitted_registration() {
+    let (shared, _, os, _dir) = setup("run-pending", false, FakeAutostart::default());
+    *os.present.lock() = true;
+    actions::start_autostart(&shared, true).await;
+    assert!(*os.present.lock(), "the Electron receipt is missing");
+    complete_migration(&shared);
+    actions::start_autostart(&shared, false).await;
+    assert!(*os.present.lock(), "isolated or dev run");
+    let file = shared.backend.settings.path();
+    let original = std::fs::read(file).unwrap();
+    for json in [
+        r#"{"schemaVersion":2}"#,
+        r#"{"schemaVersion":2,"autostart":"no"}"#,
+        r#"{"schemaVersion":2,"autostart":true}"#,
+        r#"{"schemaVersion":999,"autostart":false}"#,
+    ] {
+        std::fs::write(file, json).unwrap();
+        actions::start_autostart(&shared, true).await;
+        assert!(*os.present.lock(), "invalid or changed setting: {json}");
+        assert_eq!(std::fs::read_to_string(file).unwrap(), json);
+    }
+    std::fs::write(file, original).unwrap();
+    actions::start_autostart(&shared, true).await;
+    assert!(!*os.present.lock(), "now a committed off value");
+    assert_eq!(shared.local.lock().autostart, Some(false));
+}

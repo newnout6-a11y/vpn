@@ -56,8 +56,7 @@ async fn run(shared: Arc<Shared>, tunnel: Option<Arc<dyn TunnelOps>>) {
     let mut lists = super::bypass::lists_changes();
 
     // Facts read from Windows once at start; the actions refresh them later.
-    let autostart = actions::read_autostart(&shared).await;
-    shared.touch(|l| l.autostart = autostart);
+    actions::start_autostart(&shared, crate::boot::repair_registrations_at_start()).await;
     let _ = actions::check_os_notifications(&shared).await;
     if let Some(auto) = &auto {
         // Read-only, unelevated: what the browsers hold now.
