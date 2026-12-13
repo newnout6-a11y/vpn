@@ -32,3 +32,4 @@ coverage/
 
 # Rust build output
 vpn-tunnel-enforcer/target/
+vpn-tunnel-enforcer/xtask/target/
