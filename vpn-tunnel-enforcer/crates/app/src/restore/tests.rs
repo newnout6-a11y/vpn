@@ -187,6 +187,28 @@ fn the_logon_restore_undoes_only_a_session_whose_app_is_gone() {
     assert_eq!(place.http_proxy(), None);
 }
 
+/// After a power loss and reboot, Windows frequently assigns the old app PID to a
+/// `SYSTEM` or PPL process (such as `System` PID 4 or `svchost.exe`) that denies
+/// `OpenProcess`. The unelevated logon restore must still roll back the dead proxy.
+#[test]
+fn logon_restore_rolls_back_when_old_pid_is_reused_by_system_process() {
+    let place = Place::new();
+    place.session();
+    let current = Writer::current();
+    Store::<TweakDoc>::open(&place.dir)
+        .update(|d| {
+            d.writer = Some(Writer {
+                pid: 4,
+                started: current.started,
+            });
+        })
+        .unwrap();
+    let report = roll_back_orphaned(&place.dir, place.system()).unwrap();
+    assert!(report.is_some_and(|r| r.is_complete()));
+    assert_eq!(place.proxy.read().unwrap(), users_proxy());
+    assert_eq!(place.http_proxy(), None);
+}
+
 /// At logoff the whole session goes back, as at the app's own exit; with nothing journalled
 /// the value is left alone.
 #[test]
