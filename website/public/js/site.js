@@ -1171,7 +1171,8 @@
       if (/^udp[:/]/.test(s)) { udp = true; s = s.replace(/^udp:\/*/, '') }
       s = s.replace(/^https?:\/\//, '').replace(/^tcp:\/*/, '')
       let port = src.startsWith('https') ? 443 : src.startsWith('http') ? 80 : 0
-      const hostPart = s.split('/')[0]
+      // В «dns:example.com» двоеточие относится к схеме, а не к IPv6-адресу.
+      const hostPart = s.replace(/^dns:\/*/, '').split('/')[0]
       // Голый IPv6 («::1») содержит несколько двоеточий и порта не несёт.
       const m = (hostPart.match(/:/g) || []).length > 1 && !hostPart.startsWith('[') ? null : hostPart.match(/^(\[[^\]]+\]|[^:]+)(?::(\d+))?$/)
       const host = m ? m[1] : hostPart
