@@ -1,13 +1,19 @@
-//! Private desktop configuration exports. Both export forms use the same
-//! restrictions; a classification mistake must never weaken file permissions.
-//! No process launch, post-creation ACL repair or path-based replacement.
+//! Desktop configuration exports. Writes atomically via a unique staging file
+//! with `delete_on_close` armed before the first byte and commits through a
+//! handle-pinned `FileRenameInfo` (replacing an existing regular file once the
+//! user confirmed overwrite in the Save dialog). Secret exports on ACL-capable
+//! local volumes (NTFS/ReFS) receive a protected private DACL (`SYSTEM` + user)
+//! at creation time without rejecting normal user folders that carry extra
+//! Windows/sandbox ACEs, OneDrive cloud-file folders, or removable USB drives.
 use std::fs::File;
 use std::io::Write;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 
 use vpnte_base::{AppError, AppResult, ErrorKind, Msg};
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, HANDLE};
+use windows::Win32::Foundation::{
+    ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_SHARING_VIOLATION, HANDLE,
+};
 use windows::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_INFO,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
@@ -28,14 +34,15 @@ use namespace::{Destination, Parent};
 const LIMIT: usize = 16 << 20;
 const CHUNK: usize = 64 << 10;
 
-/// Save to a **new** name on a fixed local NTFS volume. A caller must obtain the
-/// user's consent before supplying secrets. Blocking: use the app's I/O lane.
-/// Cancellation before the final rename leaves the chosen name untouched. A
-/// completed rename wins a concurrent cancellation; no post-commit error.
+/// Save to a user-selected path on a local or removable disk volume. A caller
+/// must obtain the user's consent before supplying secrets. Blocking: use the
+/// app's I/O lane. Cancellation before the final rename leaves any existing
+/// destination untouched. A completed rename wins a concurrent cancellation;
+/// no post-commit error.
 pub fn save(
     path: &Path,
     data: &[u8],
-    _with_secrets: bool,
+    with_secrets: bool,
     cancelled: impl Fn() -> bool,
 ) -> AppResult<()> {
     check(&cancelled)?;
@@ -48,18 +55,23 @@ pub fn save(
         return Err(write_failed());
     }
     let dest = Destination::parse(path)?;
-    let user = crate::single_instance::user_sid().map_err(|_| unsafe_path())?;
-    let parent = Parent::open(&dest, &user, &cancelled)?;
+    let parent = Parent::open(&dest, &cancelled)?;
+    let private_user = if with_secrets && parent.persistent_acls {
+        Some(crate::single_instance::user_sid().map_err(|_| unsafe_path())?)
+    } else {
+        None
+    };
     check(&cancelled)?;
-    let mut stage = Stage::new(&parent, &user)?;
+    let mut stage = Stage::new(&parent, private_user.as_deref())?;
     emit(&mut stage.file, data, &cancelled)?;
     stage.file.sync_all().map_err(|_| write_failed())?;
-    parent.verify(&user, &cancelled)?;
+    parent.verify(&cancelled)?;
+    parent.verify_existing_target(dest.leaf)?;
     // NTFS can discount a pending-delete link. Recheck the complete, synced
     // file only after clearing that flag, with rollback still armed on Drop.
     stage.delete_on_close(false)?;
-    stage.verify(&parent, &user, data.len())?;
-    let target = Rename::new(parent.handle(), dest.leaf)?;
+    stage.verify(&parent, private_user.as_deref(), data.len())?;
+    let target = Rename::new(&format!("{}{}", parent.prefix, dest.leaf))?;
     check(&cancelled)?;
     stage.publish(&target)
 }
@@ -108,22 +120,26 @@ struct Stage {
 }
 
 impl Stage {
-    fn new(parent: &Parent, user: &str) -> AppResult<Self> {
-        let sd = Descriptor::private(user)?;
+    fn new(parent: &Parent, private_user: Option<&str>) -> AppResult<Self> {
+        let sd = private_user.map(Descriptor::private).transpose()?;
         // SAFETY: no inputs; the OS generates the opaque staging name.
         let id = unsafe { CoCreateGuid() }
             .map_err(|_| write_failed())?
             .to_u128();
         let path = HSTRING::from(format!("{}.vpnte-export-{id:032x}.tmp", parent.prefix));
-        let attrs = sd.attributes();
-        // SAFETY: the name and non-inheritable descriptor live through the call.
+        let attrs = sd.as_ref().map(Descriptor::attributes);
+        let access = FILE_GENERIC_WRITE.0
+            | FILE_READ_ATTRIBUTES.0
+            | DELETE.0
+            | if sd.is_some() { READ_CONTROL.0 } else { 0 };
+        // SAFETY: the name and optional non-inheritable descriptor live through the call.
         // CREATE_NEW never acquires a pre-existing staging file.
         let h = unsafe {
             CreateFileW(
                 &path,
-                FILE_GENERIC_WRITE.0 | FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0 | DELETE.0,
+                access,
                 FILE_SHARE_NONE,
-                Some(&attrs),
+                attrs.as_ref().map(std::ptr::from_ref),
                 CREATE_NEW,
                 FILE_FLAG_OPEN_REPARSE_POINT | FILE_ATTRIBUTE_NORMAL,
                 None,
@@ -135,17 +151,20 @@ impl Stage {
             file: unsafe { File::from_raw_handle(h.0) },
             needs_cleanup: true,
         };
-        stage.verify(parent, user, 0)?;
+        stage.verify(parent, private_user, 0)?;
         // Mark for deletion before the first byte: even a process exit during
-        // writing leaves no partial plaintext file behind.
+        // writing leaves no partial file behind.
         stage.delete_on_close(true)?;
         Ok(stage)
     }
 
-    fn verify(&self, parent: &Parent, user: &str, len: usize) -> AppResult<()> {
+    fn verify(&self, parent: &Parent, private_user: Option<&str>, len: usize) -> AppResult<()> {
         let h = handle(&self.file);
         parent.verify_file(h, len)?;
-        Descriptor::query(h)?.verify_file(user)
+        if let Some(user) = private_user {
+            Descriptor::query(h)?.verify_file(user)?;
+        }
+        Ok(())
     }
 
     fn delete_on_close(&mut self, delete: bool) -> AppResult<()> {
@@ -165,19 +184,20 @@ impl Stage {
     }
 
     fn publish(mut self, target: &Rename) -> AppResult<()> {
-        // SAFETY: valid source handle and pinned parent. The structure's
-        // layout is checked below, and the name fits the embedded buffer.
+        // SAFETY: valid source handle, properly aligned `FILE_RENAME_INFO`
+        // buffer sized to hold the header plus full UTF-16 destination path.
         unsafe {
             SetFileInformationByHandle(
                 handle(&self.file),
                 FileRenameInfo,
-                std::ptr::from_ref(target).cast(),
-                size_of::<Rename>() as u32,
+                target.as_ptr(),
+                target.byte_len(),
             )
         }
         .map_err(|err| {
             if err.code() == ERROR_ALREADY_EXISTS.to_hresult()
                 || err.code() == ERROR_FILE_EXISTS.to_hresult()
+                || err.code() == ERROR_SHARING_VIOLATION.to_hresult()
             {
                 AppError::conflict(Msg::new("winnet.configExport.chooseAnother"))
             } else {
@@ -197,39 +217,58 @@ impl Drop for Stage {
     }
 }
 
-/// FILE_RENAME_INFO has a flexible array member. A full NTFS component
-/// fits here with room for a zero, without a reinterpretation of a Vec<u8>.
-#[repr(C)]
+/// Dynamically sized, 8-byte aligned `FILE_RENAME_INFO` buffer.
+///
+/// Win32 `SetFileInformationByHandle(FileRenameInfo)` rejects a non-null
+/// `RootDirectory` with `ERROR_INVALID_PARAMETER (87)` and resolves bare names
+/// relative to CWD, so we always supply the full pinned destination path
+/// (`\\?\Volume{...}\...` or `\\?\X:\...`) with `RootDirectory = NULL`.
 struct Rename {
-    options: FILE_RENAME_INFO_0,
-    directory: HANDLE,
-    bytes: u32,
-    name: [u16; 256],
+    words: Vec<u64>,
+    len: usize,
 }
 
+const RENAME_NAME_OFFSET: usize = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+
 const _: () = {
-    use std::mem::offset_of;
-    assert!(offset_of!(Rename, options) == offset_of!(FILE_RENAME_INFO, Anonymous));
-    assert!(offset_of!(Rename, directory) == offset_of!(FILE_RENAME_INFO, RootDirectory));
-    assert!(offset_of!(Rename, bytes) == offset_of!(FILE_RENAME_INFO, FileNameLength));
-    assert!(offset_of!(Rename, name) == offset_of!(FILE_RENAME_INFO, FileName));
+    assert!(align_of::<u64>() >= align_of::<FILE_RENAME_INFO>());
+    assert!(RENAME_NAME_OFFSET >= size_of::<FILE_RENAME_INFO_0>() + size_of::<HANDLE>() + 4);
 };
 
 impl Rename {
-    fn new(directory: HANDLE, leaf: &str) -> AppResult<Self> {
-        let units = leaf.encode_utf16().collect::<Vec<_>>();
-        if !(1..=255).contains(&units.len()) {
+    fn new(full_path: &str) -> AppResult<Self> {
+        let units: Vec<u16> = full_path.encode_utf16().collect();
+        if units.is_empty() || units.len() > 32_760 {
             return Err(unsafe_path());
         }
-        let mut name = [0; 256];
-        name[..units.len()].copy_from_slice(&units);
-        Ok(Self {
-            // All bits clear, including ReplaceIfExists. Never replace an old
-            // version or a new object that appeared while the dialog was open.
-            options: FILE_RENAME_INFO_0 { Flags: 0 },
-            directory,
-            bytes: (units.len() * 2) as u32,
-            name,
-        })
+        let name_bytes = units.len() * size_of::<u16>();
+        let total = RENAME_NAME_OFFSET + name_bytes + size_of::<u16>();
+        let mut words = vec![0u64; total.div_ceil(size_of::<u64>())];
+        let base = words.as_mut_ptr().cast::<u8>();
+        // SAFETY: `words` is 8-byte aligned (`>= align_of::<FILE_RENAME_INFO>()`)
+        // and allocated for at least `total` bytes covering header + UTF-16 + NUL.
+        unsafe {
+            let info = base.cast::<FILE_RENAME_INFO>();
+            // `Flags: 1` sets `ReplaceIfExists = TRUE` (byte 0 = 1) while
+            // zero-initializing the rest of the 32-bit union. The Save dialog
+            // already prompted via `FOS_OVERWRITEPROMPT`.
+            (*info).Anonymous = FILE_RENAME_INFO_0 { Flags: 1 };
+            (*info).RootDirectory = HANDLE::default();
+            (*info).FileNameLength = name_bytes as u32;
+            std::ptr::copy_nonoverlapping(
+                units.as_ptr(),
+                base.add(RENAME_NAME_OFFSET).cast::<u16>(),
+                units.len(),
+            );
+        }
+        Ok(Self { words, len: total })
+    }
+
+    fn as_ptr(&self) -> *const std::ffi::c_void {
+        self.words.as_ptr().cast()
+    }
+
+    fn byte_len(&self) -> u32 {
+        self.len as u32
     }
 }

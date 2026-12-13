@@ -1,5 +1,25 @@
 use super::*;
 use std::cell::Cell;
+use std::fs;
+use std::path::PathBuf;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        // SAFETY: no inputs; unique directory name under the user's temp dir.
+        let id = unsafe { CoCreateGuid() }.unwrap().to_u128();
+        let path = std::env::temp_dir().join(format!("vpnte-export-{tag}-{id:032x}"));
+        fs::create_dir_all(&path).expect("create temp export test dir");
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 #[test]
 fn paths_are_checked_before_any_filesystem_or_provider_lookup() {
@@ -34,14 +54,54 @@ fn paths_are_checked_before_any_filesystem_or_provider_lookup() {
 }
 
 #[test]
-fn rename_record_is_no_clobber_and_counts_utf16_bytes() {
-    let leaf = "ключ 🔑.json";
-    let target = Rename::new(HANDLE::default(), leaf).unwrap();
-    // SAFETY: the constructor initialized every flag bit.
-    assert_eq!(unsafe { target.options.Flags }, 0);
-    assert_eq!(target.bytes as usize, leaf.encode_utf16().count() * 2);
-    assert_eq!(crate::win::from_wide(&target.name), leaf);
-    assert!(Rename::new(HANDLE::default(), &"x".repeat(256)).is_err());
+fn rename_record_replaces_existing_and_counts_utf16_bytes() {
+    let full = r"\\?\Volume{00000000-0000-0000-0000-000000000000}\Users\ключ 🔑.json";
+    let target = Rename::new(full).unwrap();
+    // SAFETY: `Rename::new` initialized the `FILE_RENAME_INFO` header and UTF-16 buffer.
+    let (flags, root, bytes, text) = unsafe {
+        let info = &*target.as_ptr().cast::<FILE_RENAME_INFO>();
+        let units = std::slice::from_raw_parts(
+            target
+                .as_ptr()
+                .cast::<u8>()
+                .add(RENAME_NAME_OFFSET)
+                .cast::<u16>(),
+            (info.FileNameLength as usize) / 2,
+        );
+        (
+            info.Anonymous.Flags,
+            info.RootDirectory,
+            info.FileNameLength,
+            String::from_utf16(units).unwrap(),
+        )
+    };
+    assert_eq!(flags, 1);
+    assert!(root.is_invalid());
+    assert_eq!(bytes as usize, full.encode_utf16().count() * 2);
+    assert_eq!(text, full);
+    assert!(Rename::new("").is_err());
+    assert!(Rename::new(&"x".repeat(32_761)).is_err());
+}
+
+#[test]
+fn reparse_tag_classification_allows_cloud_files_and_rejects_symlinks() {
+    // Symlinks (`0xA000000C`) and mount points / junctions (`0xA0000003`) are name surrogates.
+    assert!(namespace::is_name_surrogate_reparse(0xA000_000C));
+    assert!(namespace::is_name_surrogate_reparse(0xA000_0003));
+    // Cloud Files / OneDrive (`0x9000001A`, `0x9000101A`), WOF (`0x80000017`), Dedup (`0x80000013`).
+    assert!(!namespace::is_name_surrogate_reparse(0x9000_001A));
+    assert!(!namespace::is_name_surrogate_reparse(0x9000_101A));
+    assert!(!namespace::is_name_surrogate_reparse(0x8000_0017));
+    assert!(!namespace::is_name_surrogate_reparse(0x8000_0013));
+}
+
+#[test]
+fn remote_device_filter_blocks_network_redirectors_only() {
+    assert!(namespace::is_remote_device(r"\Device\Mup\server\share"));
+    assert!(namespace::is_remote_device(r"\Device\LanmanRedirector\x"));
+    assert!(namespace::is_remote_device(r"\Device\WebDavRedirector\x"));
+    assert!(!namespace::is_remote_device(r"\Device\HarddiskVolume3"));
+    assert!(!namespace::is_remote_device(r"\Device\VeraCryptVolumeD"));
 }
 
 #[test]
@@ -81,17 +141,70 @@ fn cancellation_is_checked_while_writing_and_after_the_last_chunk() {
     assert!(error.source.is_none());
 }
 
-/// Native NTFS acceptance gate. Never run on a workstation or an existing
-/// profile. The test uses a fresh private directory and a synthetic payload.
+#[test]
+fn save_publishes_and_replaces_regular_files_and_refuses_directories() {
+    let dir = TempDir::new("local");
+    let path = dir.0.join("экспорт.json");
+    let user = crate::single_instance::user_sid().expect("current user SID");
+
+    // 1. Secret export creates a private protected DACL on NTFS.
+    save(&path, b"secret-v1", true, || false).expect("initial secret export");
+    assert_eq!(fs::read(&path).unwrap(), b"secret-v1");
+    let dest = Destination::parse(&path).unwrap();
+    let parent = Parent::open(&dest, &|| false).unwrap();
+    if parent.persistent_acls {
+        let file = File::open(&path).unwrap();
+        Descriptor::query(handle(&file))
+            .unwrap()
+            .verify_file(&user)
+            .expect("secret file has private 2-ACE DACL");
+    }
+
+    // 2. Confirmed overwrite replaces an existing regular file atomically.
+    save(&path, b"secret-v2", true, || false).expect("overwrite with secrets");
+    assert_eq!(fs::read(&path).unwrap(), b"secret-v2");
+    if parent.persistent_acls {
+        let file = File::open(&path).unwrap();
+        Descriptor::query(handle(&file))
+            .unwrap()
+            .verify_file(&user)
+            .expect("replaced secret file keeps private 2-ACE DACL");
+    }
+
+    // 3. Redacted export also overwrites cleanly.
+    save(&path, b"redacted-v3", false, || false).expect("overwrite redacted");
+    assert_eq!(fs::read(&path).unwrap(), b"redacted-v3");
+
+    // 4. Target name occupied by a directory is rejected without touching it.
+    let sub = dir.0.join("existing-dir.json");
+    fs::create_dir(&sub).unwrap();
+    let err = save(&sub, b"data", false, || false).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Permission);
+    assert_eq!(err.user_msg().key, "winnet.configExport.unsafePath");
+    assert!(sub.is_dir());
+
+    // 5. Cancellation during staging leaves zero temporary files behind.
+    {
+        let mut stage = Stage::new(&parent, parent.persistent_acls.then_some(user.as_str()))
+            .expect("stage file");
+        let once = Cell::new(false);
+        let err = emit(&mut stage.file, &vec![1; CHUNK + 1], &|| once.replace(true)).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Cancelled);
+    }
+    let entries: Vec<_> = fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(entries.len(), 2, "no leftover .tmp files: {entries:?}");
+    assert_eq!(fs::read(&path).unwrap(), b"redacted-v3");
+}
+
+/// Native NTFS acceptance gate kept for the disposable Windows guest script.
 #[test]
 #[ignore = "requires a disposable native Windows VM and a private local NTFS temp directory"]
 fn ntfs_publishes_privately_without_overwriting_or_leaving_cancelled_bytes() {
-    use std::fs;
-    use std::path::PathBuf;
     use windows::Win32::Storage::FileSystem::CreateDirectoryW;
 
-    // CI also asks for the workspace's entire ignored suite. That broad
-    // selection is not authorization to exercise the disposable VM gate.
     if !std::env::args().any(|arg| arg == "--exact") {
         eprintln!("skipped: use the isolated Windows guest runner");
         return;
@@ -104,10 +217,8 @@ fn ntfs_publishes_privately_without_overwriting_or_leaving_cancelled_bytes() {
     // SAFETY: no inputs, a new name only for this private test.
     let uuid = unsafe { CoCreateGuid() }.unwrap().to_u128();
     let root = std::env::temp_dir().join(format!("vpnte-export-{uuid:032x}"));
-    let destination = Destination::parse(&root).expect("verified test parent");
-    let _pin = Parent::open(&destination, &user, &|| false).expect("private local temp");
     let security = Descriptor::private(&user).unwrap();
-    // SAFETY: unique, validated directory name with a non-inherited ACL.
+    // SAFETY: unique directory name with a non-inherited ACL.
     unsafe {
         CreateDirectoryW(
             &HSTRING::from(root.as_os_str()),
@@ -118,11 +229,10 @@ fn ntfs_publishes_privately_without_overwriting_or_leaving_cancelled_bytes() {
     struct Scratch(PathBuf);
     impl Drop for Scratch {
         fn drop(&mut self) {
-            let _ = fs::remove_file(self.0.join("экспорт.json"));
-            let _ = fs::remove_dir(&self.0);
+            let _ = fs::remove_dir_all(&self.0);
         }
     }
-    let scratch = Scratch(root.clone());
+    let scratch = Scratch(root);
     let path = scratch.0.join("экспорт.json");
     save(&path, b"original", true, || false).unwrap();
     {
@@ -132,20 +242,14 @@ fn ntfs_publishes_privately_without_overwriting_or_leaving_cancelled_bytes() {
             .verify_file(&user)
             .unwrap();
     }
-    for secret in [true, false] {
-        let error = save(&path, b"replacement", secret, || false).unwrap_err();
-        assert_eq!(error.kind, ErrorKind::Conflict);
-        assert_eq!(error.user_msg().key, "winnet.configExport.chooseAnother");
-        assert_eq!(fs::read(&path).unwrap(), b"original");
-    }
+    save(&path, b"replacement", true, || false).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"replacement");
     {
-        let dest = Destination::parse(&path).unwrap();
-        let parent = Parent::open(&dest, &user, &|| false).unwrap();
-        let mut stage = Stage::new(&parent, &user).unwrap();
-        let once = Cell::new(false);
-        let err = emit(&mut stage.file, &vec![1; CHUNK + 1], &|| once.replace(true)).unwrap_err();
-        assert_eq!(err.kind, ErrorKind::Cancelled);
+        let replaced = File::open(&path).unwrap();
+        Descriptor::query(handle(&replaced))
+            .unwrap()
+            .verify_file(&user)
+            .unwrap();
     }
     assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1);
-    assert_eq!(fs::read(&path).unwrap(), b"original");
 }

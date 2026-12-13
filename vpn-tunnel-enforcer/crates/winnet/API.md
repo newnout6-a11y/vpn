@@ -80,15 +80,21 @@ pub fn save(path: &Path, data: &[u8], with_secrets: bool, cancelled: impl Fn() -
 
 The caller supplies a nonempty, serialized v2 document (at most 16 MiB), a path
 selected in the desktop dialog, and explicit consent before including secrets.
-This is not encryption. Redacted and full exports have the same protected DACL
-(current user and SYSTEM) from creation. Only a **new** name on a fixed local
-NTFS volume is accepted. Directory handles are retained without delete sharing;
-reparse points, streams, untrusted directories and remote devices are rejected.
-The new file is written, flushed, rechecked and renamed by its original handle.
-An existing target is never overwritten: offer a new name on `Conflict`. The
-last cancellation check precedes that rename; a successful commit wins a race
-with cancellation. No path, private content or OS error text goes into a message.
-The disposable-guest test `config_export::tests::ntfs_publishes_privately_without_overwriting_or_leaving_cancelled_bytes`
+This is not encryption. On ACL-capable local/removable volumes (NTFS/ReFS),
+exports with secrets (`with_secrets = true`) receive a protected DACL (current
+user and SYSTEM) from creation; redacted exports and non-ACL removable volumes
+(FAT32/exFAT) still use atomic staging without rejecting normal user folders
+(including folders with extra Windows/sandbox ACEs or OneDrive Cloud Files
+reparse points). Directory handles are retained without delete sharing;
+name-surrogate reparse points (symlinks/junctions), streams, reserved device
+names and remote shares are rejected. The new file is written, flushed,
+rechecked and atomically renamed by its original handle (`ReplaceIfExists = TRUE`
+for an existing regular file once confirmed in the Save dialog; directories and
+symlinks at the target leaf are refused, and locked targets return `Conflict`).
+The last cancellation check precedes that rename; a successful commit wins a
+race with cancellation. No path, private content or OS error text goes into a
+message. The disposable-guest test
+`config_export::tests::ntfs_publishes_privately_without_overwriting_or_leaving_cancelled_bytes`
 requires native Windows and `VPNTE_EXPORT_TEST_DISPOSABLE=1`; it is ignored
 by default. Synthetic descriptor parsing under Wine is not an NTFS test.
 

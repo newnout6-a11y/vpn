@@ -1,9 +1,9 @@
-//! Verify access on the actual pinned handles. Never broaden or repair the
-//! surrounding directory's ACL. Unsupported grants make the path ineligible.
+//! Construct and verify the private protected DACL placed on exported secret
+//! files when the destination volume supports persistent ACLs (NTFS / ReFS).
 use std::ptr;
 
 use vpnte_base::AppResult;
-use windows::Win32::Foundation::{GENERIC_ALL, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
     SDDL_REVISION_1, SE_FILE_OBJECT,
@@ -11,24 +11,15 @@ use windows::Win32::Security::Authorization::{
 use windows::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce,
     GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
-    INHERIT_ONLY_ACE, IsValidAcl, IsValidSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-    PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+    IsValidAcl, IsValidSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
 };
-use windows::Win32::Storage::FileSystem::{
-    DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS, FILE_DELETE_CHILD,
-    FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA, WRITE_DAC, WRITE_OWNER,
-};
+use windows::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
 use windows::core::{BOOL, HSTRING, PWSTR};
 
 use super::unsafe_path;
 
 const SYSTEM: &str = "S-1-5-18";
-const ADMINISTRATORS: &str = "S-1-5-32-544";
-const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
-
-fn trusted(sid: &str, user: &str) -> bool {
-    sid == user || matches!(sid, SYSTEM | ADMINISTRATORS | TRUSTED_INSTALLER)
-}
 
 /// LocalAlloc owner. Win32 produced the descriptor from SDDL or a kernel
 /// file object, never from untrusted serialized configuration bytes.
@@ -116,18 +107,13 @@ impl Descriptor {
         Ok(acl)
     }
 
-    /// Check every effective grant. Unknown ACE forms are not assumed benign.
-    fn check_grants(
-        &self,
-        file: bool,
-        mut accepts: impl FnMut(&str, u32) -> bool,
-    ) -> AppResult<()> {
+    /// Check every grant on the private file DACL. Unknown ACE forms are rejected.
+    fn check_file_grants(&self, mut accepts: impl FnMut(&str, u32) -> bool) -> AppResult<()> {
         const ALLOW: u8 = 0; // ACCESS_ALLOWED_ACE_TYPE, winnt.h
-        const DENY: u8 = 1; // ACCESS_DENIED_ACE_TYPE
         let acl = self.dacl()?;
         // SAFETY: verified non-null ACL, borrowed for the duration of self.
         let count = unsafe { (*acl).AceCount };
-        if file && count != 2 {
+        if count != 2 {
             return Err(unsafe_path());
         }
         for i in 0..count {
@@ -137,13 +123,8 @@ impl Descriptor {
                 GetAce(acl, u32::from(i), &mut raw).map_err(|_| unsafe_path())?;
                 raw.cast::<ACE_HEADER>().read_unaligned()
             };
-            if file && header.AceFlags != 0 {
+            if header.AceFlags != 0 {
                 return Err(unsafe_path());
-            }
-            if !file
-                && (header.AceType == DENY || u32::from(header.AceFlags) & INHERIT_ONLY_ACE.0 != 0)
-            {
-                continue;
             }
             let sid_offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
             let size = usize::from(header.AceSize);
@@ -177,7 +158,7 @@ impl Descriptor {
             return Err(unsafe_path());
         }
         let (mut me, mut system) = (false, false);
-        self.check_grants(true, |sid, mask| {
+        self.check_file_grants(|sid, mask| {
             me |= sid == user;
             system |= sid == SYSTEM;
             mask == FILE_ALL_ACCESS.0 && (sid == user || sid == SYSTEM)
@@ -186,26 +167,6 @@ impl Descriptor {
             return Err(unsafe_path());
         }
         Ok(())
-    }
-
-    pub(super) fn verify_directory(&self, user: &str, parent: bool) -> AppResult<()> {
-        if !trusted(&self.owner()?, user) {
-            return Err(unsafe_path());
-        }
-        let mut changes = DELETE.0
-            | FILE_DELETE_CHILD.0
-            | WRITE_DAC.0
-            | WRITE_OWNER.0
-            | FILE_WRITE_ATTRIBUTES.0
-            | FILE_WRITE_EA.0
-            | GENERIC_ALL.0
-            | GENERIC_WRITE.0;
-        // A drive root can permit creation of unrelated sibling directories.
-        // The selected folder itself must not be a shared drop location.
-        if parent {
-            changes |= FILE_ADD_FILE.0 | FILE_ADD_SUBDIRECTORY.0;
-        }
-        self.check_grants(false, |sid, mask| trusted(sid, user) || mask & changes == 0)
     }
 }
 
@@ -247,30 +208,6 @@ mod tests {
                 Descriptor::parse(&value)
                     .expect("SDDL")
                     .verify_file(USER)
-                    .is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn only_the_selected_folder_must_exclude_sibling_creators() {
-        let sd =
-            Descriptor::parse("O:BAD:P(A;;FA;;;SY)(A;;FR;;;BU)(A;;0x4;;;AU)(A;OICIIO;FA;;;CO)")
-                .expect("ancestor");
-        assert!(sd.verify_directory(USER, false).is_ok());
-        assert!(sd.verify_directory(USER, true).is_err());
-        for value in [
-            "O:WDD:P(A;;FA;;;SY)",
-            "O:BAD:P(A;;0x40;;;BU)",
-            "O:BAD:P(A;;0x100;;;AU)",
-            "O:BAD:P(A;;WD;;;AU)",
-            "O:BAD:P(A;;GW;;;AU)",
-            "O:BAD:P(A;;GA;;;AU)",
-        ] {
-            assert!(
-                Descriptor::parse(value)
-                    .expect("SDDL")
-                    .verify_directory(USER, false)
                     .is_err()
             );
         }
