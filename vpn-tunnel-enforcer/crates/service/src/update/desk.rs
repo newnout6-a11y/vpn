@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use vpnte_tunnel::api::{CaptureKind, TunStatus, TunnelEvent};
 use vpnte_update::download::Wanted;
 use vpnte_update::feed::{FEED_FILE, PublicKey, SIG_FILE, ServiceEntry};
-use vpnte_update::fetch::{FetchError, Fetched};
+use vpnte_update::fetch::{FetchError, Fetched, Freshness, freshness};
 use vpnte_update::version::Version;
 
 use super::engines::{self, ServiceEngines};
@@ -59,6 +59,19 @@ struct Checked {
 }
 
 impl Checked {
+    /// RECENT bounds repeated work by monotonic time. It cannot extend the
+    /// signed listing's separate wall-clock lifetime after a clock change.
+    fn current(&self, max_seq: u64) -> bool {
+        self.at.elapsed() < RECENT
+            && match &self.read {
+                Read::Feed(f) => {
+                    !f.stale
+                        && freshness(&f.feed, max_seq, jiff::Timestamp::now()) == Freshness::Fresh
+                }
+                Read::Skipped | Read::Failed => true,
+            }
+    }
+
     /// What this check answers an ask for release `version` without a new one: its own result
     /// for the same release; for another, "nothing to do" when the feed it read offers another
     /// release, and "failed" when it could not read one (not read again for each release,
@@ -372,7 +385,7 @@ impl Updates {
             }
         }
         let last = self.checked.lock().clone();
-        let last = last.filter(|c| c.at.elapsed() < RECENT);
+        let last = last.filter(|c| self.record.lock().floor().is_some_and(|seq| c.current(seq)));
         let ok = match last.as_ref().and_then(|c| c.stands_in(version)) {
             Some(ok) => ok,
             None => {

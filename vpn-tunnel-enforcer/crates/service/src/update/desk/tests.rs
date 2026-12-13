@@ -543,6 +543,56 @@ async fn asks_share_one_check_and_an_older_feed_is_not_taken() {
     assert_eq!(s.exe(), b"running exe");
 }
 
+/// A result younger than RECENT may still have outlived its signed listing,
+/// e.g. after a wall-clock correction. The mock mirrors verify the old signed
+/// fixture but retain the fresh flag recorded at the time it was accepted.
+async fn recheck_expired_listing(previous: Version) {
+    let s = setup(true);
+    s.tunnel(true);
+    let earlier = (previous != NEXT).then_some((NEXT, b"previous exe".as_slice()));
+    let mut listing = s.release(8, earlier, SERIES);
+    listing.issued = "2001-02-03T00:00:00Z".to_owned();
+    s.publish(&listing, b"previous exe");
+    let old = s.memory.feed(s.updates.deps.keys, 0).await.unwrap();
+    s.updates
+        .record
+        .lock()
+        .accept(&s.updates.deps.record, listing.seq)
+        .unwrap();
+    *s.updates.checked.lock() = Some(Checked {
+        at: Instant::now(),
+        version: previous,
+        ok: true,
+        read: Read::Feed(Arc::new(old)),
+    });
+    s.publish_next(9, b"fresh exe");
+    s.ask(take(NEXT), false).await;
+    let answer = s.settled().await;
+    assert_eq!(
+        s.memory.reads.load(Ordering::SeqCst),
+        2,
+        "the explicit Take must reread the expired listing"
+    );
+    assert_eq!(phase(&answer), (UpdatePhase::Waiting, Some("2.0.1")));
+    assert_eq!(
+        crate::update::accepted_seq(&s.updates.deps.record).unwrap(),
+        9
+    );
+    assert_eq!(std::fs::read(s.files.staged(NEXT)).unwrap(), b"fresh exe");
+    assert_eq!(s.exe(), b"running exe");
+    assert!(!s.restarted());
+}
+
+#[tokio::test]
+async fn a_repeat_take_cannot_reuse_an_expired_success() {
+    recheck_expired_listing(NEXT).await;
+}
+
+#[tokio::test]
+async fn a_different_take_cannot_reuse_an_expired_listing() {
+    recheck_expired_listing(Version(2, 0, 2)).await;
+}
+
 /// A damaged update receipt cannot be a fresh installation. Recover immediately
 /// on the next explicit ask, without changing the running tunnel or rebooting.
 #[tokio::test]
