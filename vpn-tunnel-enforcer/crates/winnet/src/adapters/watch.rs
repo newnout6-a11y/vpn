@@ -195,11 +195,13 @@ async fn watch_loop<F: Future<Output = windows::core::Result<Vec<GaaRow>>>>(
                 biased;
                 () = cancel.cancelled() => return,
                 () = tx.closed() => return,
+                // Check the settled deadline before `notify` so a notification that
+                // wakes on the same Windows 15.6 ms timer tick cannot starve `read()`.
+                () = tokio::time::sleep(delay) => {}
                 () = notify.notified() => {
                     delay = settle;
                     continue;
                 }
-                () = tokio::time::sleep(delay) => {}
             }
             let result = tokio::select! {
                 biased;
@@ -447,5 +449,50 @@ mod tests {
             .await
             .expect("watch ends even if the snapshot never arrives");
         }
+    }
+
+    #[tokio::test]
+    async fn a_ready_settle_timer_is_not_starved_by_repeated_notifications() {
+        let notify = Arc::new(Notify::new());
+        let cancel = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel(1);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let task = tokio::spawn({
+            let (notify, cancel, reads) = (notify.clone(), cancel.clone(), reads.clone());
+            async move {
+                let read = || {
+                    let n = reads.fetch_add(1, Ordering::SeqCst) + 1;
+                    let ip = format!("10.0.1.{n}");
+                    std::future::ready(Ok(vec![row("Wi-Fi", OPER_UP, 71, &[(&ip, 24)])]))
+                };
+                watch_loop(read, &notify, Vec::new(), &tx, Duration::ZERO, &cancel).await;
+            }
+        });
+        let spam = tokio::spawn({
+            let (notify, cancel) = (notify.clone(), cancel.clone());
+            async move {
+                while !cancel.is_cancelled() {
+                    notify.notify_one();
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+        let change = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("settle timer is not starved by notifications")
+            .expect("one change delivered");
+        assert_eq!(
+            change,
+            NetChange {
+                before: 0,
+                after: 1
+            }
+        );
+        cancel.cancel();
+        let _ = spam.await;
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("watch task stops")
+            .expect("task did not panic");
     }
 }
