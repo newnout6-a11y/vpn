@@ -1,0 +1,71 @@
+# Inert here. Only a separate, reviewed QA child may add this as the single
+# workflow .github/workflows/vpnte-native-lab.yml. See README for the two pins.
+name: VPNTE exact Windows lab
+on:
+  pull_request:
+    branches: [rewrite/rust]
+    types: [opened]
+permissions: {}
+jobs:
+  native:
+    if: >-
+      github.repository == 'newnout6-a11y/vpn' &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.ref == '@QA_BRANCH@' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == 'rewrite/rust' &&
+      github.run_attempt == 1
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TERM_COLOR: never
+      RUSTUP_TOOLCHAIN: '1.99.1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+          submodules: false
+          lfs: false
+      - name: Require reviewed source plus the QA workflow only
+        timeout-minutes: 2
+        env:
+          QA_HEAD: ${{ github.event.pull_request.head.sha }}
+          REVIEWED_SHA: '@REVIEWED_SHA@'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:REVIEWED_SHA -cnotmatch '^[0-9a-f]{40}$' -or
+              (git rev-parse HEAD) -cne $env:QA_HEAD -or
+              (git show -s --format=%P HEAD) -cne $env:REVIEWED_SHA) { throw 'Wrong QA parent' }
+          $edits = @(git diff-tree --no-commit-id --no-renames --name-status -r HEAD^ HEAD)
+          if ($edits.Count -ne 1 -or $edits[0] -cne "A`t.github/workflows/vpnte-native-lab.yml" -or
+              @(git status --porcelain=v1 --untracked-files=all).Count -ne 0) { throw 'Unexpected changes' }
+          Write-Host "Parent $env:REVIEWED_SHA; QA $env:QA_HEAD; tree $(git rev-parse 'HEAD^^{tree}')"
+          "CARGO_HOME=$(Join-Path $env:RUNNER_TEMP 'native-cargo')" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'native-target')" >> $env:GITHUB_ENV
+      - name: Fetch locked dependencies
+        working-directory: vpn-tunnel-enforcer
+        timeout-minutes: 6
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+      - name: Build offline and run only exact cases
+        working-directory: vpn-tunnel-enforcer
+        timeout-minutes: 30
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: ./tools/windows-lab/hosted.ps1

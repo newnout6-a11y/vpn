@@ -1,0 +1,10 @@
+{
+  "winnet": {
+    "configExport": {
+      "chooseAnother": "Could not replace the existing file. Close any app using it or choose another name.",
+      "unsafePath": "Choose a folder on a local or removable drive, not a network share or symbolic link.",
+      "writeFailed": "Could not save the configuration. Check free space and choose a writable folder.",
+      "tooLarge": "The configuration exceeds the 16 MiB export limit."
+    }
+  }
+}

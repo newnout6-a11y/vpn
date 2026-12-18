@@ -1,0 +1,120 @@
+/* ui-dashboard — what the reference start page did with framer-motion, as CSS (spec §2.8), plus
+   one state the reference had no style for. swiss.css stays verbatim; reduced motion is handled
+   globally by base.css. No rule here may put a transform, filter or containment on a page
+   ancestor: the mascot overlay and the toasts are position: fixed (D-22). */
+
+/* Banners enter from above (restart, second TUN, kill-switch). */
+.c-swiss .enter-down { animation: vpnte-enter-down 0.3s cubic-bezier(0.2, 0.9, 0.3, 1) both; }
+@keyframes vpnte-enter-down { from { opacity: 0; transform: translateY(-20px); } }
+
+/* The disconnect confirmation rises into place. */
+.c-swiss .enter-up { animation: vpnte-enter-up 0.3s cubic-bezier(0.2, 0.9, 0.3, 1) both; }
+@keyframes vpnte-enter-up { from { opacity: 0; transform: translateY(10px); } }
+
+/* Power button: slight grow on hover, press-in on click (not while it waits). */
+.c-swiss .swiss-power:not(:disabled) { transition: transform 0.2s; }
+.c-swiss .swiss-power:hover:not(:disabled) { transform: scale(1.01); }
+.c-swiss .swiss-power:active:not(:disabled) { transform: scale(0.99); }
+
+/* A server switch: a signal ring pulses out of the button. One loop only: the slab's stripes
+   already say "in flight", so the button itself no longer breathes (unslop pass). */
+.c-swiss .power-ring { animation: vpnte-power-ring 1.35s ease-out infinite; }
+@keyframes vpnte-power-ring {
+  0%, 100% { transform: scale(0.95); opacity: 0.65; }
+  50% { transform: scale(1.18); opacity: 0.08; }
+}
+
+/* Protection came up: one orange flash, never a loop (the old source test pinned it). */
+.c-swiss .power-flash { animation: vpnte-power-flash 0.6s ease-out both; }
+@keyframes vpnte-power-flash {
+  from { transform: scale(1); opacity: 0.35; }
+  to { transform: scale(1.12); opacity: 0; }
+}
+
+/* D-29: mid-transition or with a faulted tunnel the real address is neither struck through nor
+   "exposed": nothing is proven either way, so it is shown dim (as the exit address is). */
+.c-swiss .swiss-real.is-dim { color: var(--mute); }
+
+/* No address measured yet (before the first session): words at the real address's size, set
+   inside the address's own line box (height 1em of the 24 / 20px address), so nothing moves. */
+.c-swiss .swiss-ip.is-words { height: 1em; }
+.c-swiss .swiss-ip.is-words > span { font-size: 15px; font-weight: 400; line-height: 1; letter-spacing: 0; }
+@media (max-height: 820px) {
+  .c-swiss .swiss-ip.is-words > span { font-size: 14px; }
+}
+
+/* p-connect-live: the steps of the operation in flight, in the ruler's row (28 px, both slab
+   columns, so the slab keeps its height). One cell per step: ink while it runs or is done, mute
+   while it waits or was cut short, the one red only for a failure. Tabular figures: a ticking
+   time never moves its cell. Ended: the operation's line first, the steps folded after it. */
+.c-swiss .swiss-steps {
+  grid-column: 1 / -1;
+  display: flex;
+  height: 28px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow: hidden;
+  border-top: 1px solid var(--rule);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.c-swiss .swiss-step,
+.c-swiss .swiss-steps-line {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px;
+  border-right: 1px solid var(--rule);
+  white-space: nowrap;
+  color: var(--ink);
+}
+.c-swiss .swiss-step:last-child { border-right: 0; }
+.c-swiss .swiss-step-num { flex: none; font-size: 10px; color: var(--mute); }
+.c-swiss .swiss-step-label { min-width: 0; flex: 1 1 auto; }
+.c-swiss .swiss-step-value { flex: none; color: var(--mute); }
+.c-swiss .swiss-step::after {
+  content: '';
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 2px;
+}
+.c-swiss .swiss-step.is-running .swiss-step-value { color: var(--ink); }
+.c-swiss .swiss-step.is-running::after { background: var(--ink); }
+.c-swiss .swiss-step.is-waiting,
+.c-swiss .swiss-step.is-stopped { color: var(--mute); }
+.c-swiss .swiss-step.is-waiting::after {
+  background: repeating-linear-gradient(90deg, var(--mute) 0 4px, transparent 4px 8px);
+}
+/* The failed step keeps at least 40 % of the row for its reason (the whole one in its title). */
+.c-swiss .swiss-step.is-failed { flex: 1 1 40%; color: var(--signal); }
+.c-swiss .swiss-step.is-failed::after { background: var(--signal); }
+.c-swiss .swiss-step.is-failed .swiss-step-label { flex: none; font-weight: 600; }
+.c-swiss .swiss-step.is-failed .swiss-step-value {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--signal);
+}
+.c-swiss .swiss-steps-line { flex: 0 0 auto; max-width: 45%; font-weight: 600; }
+.c-swiss .swiss-steps-line.is-failed { color: var(--signal); }
+.c-swiss .swiss-steps-line.is-stopped { color: var(--mute); }
+.c-swiss .swiss-steps.is-ended .swiss-step { gap: 4px; padding: 0 8px; }
+.c-swiss .swiss-steps.is-ended .swiss-step:not(.is-failed) { color: var(--mute); }
+/* The orange slab of a settled session: everything on-signal, the rules softened. */
+.swiss-slab.is-on .swiss-steps,
+.swiss-slab.is-on .swiss-step,
+.swiss-slab.is-on .swiss-steps-line { border-color: var(--on-rule); color: var(--on-signal); }
+.swiss-slab.is-on .swiss-step-num,
+.swiss-slab.is-on .swiss-step-value,
+.swiss-slab.is-on .swiss-steps.is-ended .swiss-step:not(.is-failed) { color: var(--on-signal); }
+/* connectlive-a3: on the lit slab a failed step's reason and underline go on-signal (the red on
+   the red vanished); the failure reads by its weight and its underline. */
+.swiss-slab.is-on .swiss-step.is-failed .swiss-step-value { color: var(--on-signal); font-weight: 600; }
+.swiss-slab.is-on .swiss-step.is-failed::after { background: var(--on-signal); }
