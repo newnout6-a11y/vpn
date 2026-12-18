@@ -57,7 +57,8 @@ and no swap of it is on trial (`per_user::is_current`: an unsettled `update\swap
 current, so the release installer repairs a fresh exe that crashes before its trial counts) and
 otherwise returns the elevated `install`'s own exit code. `install` copies this exe and
 `sing-box.exe`, `libcronet.dll`, `wintun.dll`, `xray.exe`, `geoip-ru.srs`,
-`geosite-category-gov-ru.srs` (default source `<exe dir>\resources`) into
+`geosite-category-gov-ru.srs`, `geosite-ru-blocked.srs`, `geoip-ru-blocked.srs` (`install::pins::FILES`;
+default source `<exe dir>\resources`) into
 `%ProgramFiles%\VPN Tunnel Enforcer Service\`. Everything is read and checked before anything
 changes: the exe through a locked handle (below), each engine file once, hashed and later written
 from the same buffer (`service.install.fileMismatch(file)` / `fileMissing(file)`); a missing or
