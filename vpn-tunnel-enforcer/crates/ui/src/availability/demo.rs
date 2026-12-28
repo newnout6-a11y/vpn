@@ -17,11 +17,11 @@ use super::model::{
 };
 
 const MINUTE: UnixMs = 60_000;
+const CHECK_DELAY: Duration = Duration::from_millis(1400);
 
 /// The fake backend of the Availability page.
 pub struct DemoAvailability {
     state: watch::Sender<AvailabilityState>,
-    delay: Duration,
     routing_runs: Cell<u32>,
     next_id: Cell<u32>,
 }
@@ -54,28 +54,15 @@ impl DemoAvailability {
     pub fn with_state(state: AvailabilityState) -> Self {
         Self {
             state: watch::Sender::new(state),
-            delay: Duration::from_millis(1400),
             routing_runs: Cell::new(0),
             next_id: Cell::new(1),
         }
     }
 
-    /// How long each fake call takes (zero in tests).
-    #[must_use]
-    pub fn with_delay(mut self, delay: Duration) -> Self {
-        self.delay = delay;
-        self
-    }
-
-    /// Pushes a state change, as the app does when the tunnel or the history changes.
-    pub fn update(&self, change: impl FnOnce(&mut AvailabilityState)) {
-        self.state.send_modify(change);
-    }
-
-    async fn wait(&self, cancel: &CancellationToken) -> AppResult<()> {
+    async fn wait(cancel: &CancellationToken) -> AppResult<()> {
         tokio::select! {
             () = cancel.cancelled() => Err(AppError::cancelled()),
-            () = tokio::time::sleep(self.delay) => Ok(()),
+            () = tokio::time::sleep(CHECK_DELAY) => Ok(()),
         }
     }
 }
@@ -89,7 +76,7 @@ impl AvailabilityApi for DemoAvailability {
     async fn check_url(&self, input: String, cancel: CancellationToken) -> AppResult<UrlCheck> {
         let url = normalize(&input)
             .ok_or_else(|| AppError::validation(Msg::new("ui.tools.demo.badUrl")))?;
-        self.wait(&cancel).await?;
+        Self::wait(&cancel).await?;
         if url.contains("error.test") {
             return Err(AppError::new(ErrorKind::Network));
         }
@@ -106,7 +93,7 @@ impl AvailabilityApi for DemoAvailability {
     }
 
     async fn routing_test(&self, cancel: CancellationToken) -> AppResult<RoutingReport> {
-        self.wait(&cancel).await?;
+        Self::wait(&cancel).await?;
         if !self.state.borrow().tunnel_running {
             return Ok(routing(RoutingVerdict::TunnelOff, None, None, false, None));
         }
@@ -124,7 +111,7 @@ impl AvailabilityApi for DemoAvailability {
     }
 
     async fn clear_history(&self) -> AppResult<()> {
-        tokio::time::sleep(self.delay / 4).await;
+        tokio::time::sleep(CHECK_DELAY / 4).await;
         self.state.send_modify(|state| state.history.clear());
         Ok(())
     }
@@ -360,4 +347,24 @@ fn sample(url: &str, tested_at: UnixMs, tunnel: bool) -> UrlCheck {
         verdict,
         recommendation: Msg::new(reco),
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_check_leaves_history_ready_for_the_next_run() {
+    let demo = DemoAvailability::with_state(AvailabilityState::default());
+    let state = demo.state();
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let url = "https://example.com/";
+    let err = demo.check_url(url.into(), cancelled).await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Cancelled);
+    assert!(state.borrow().history.is_empty());
+
+    let result = demo
+        .check_url(url.into(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(state.borrow().history, [result]);
+    demo.clear_history().await.unwrap();
+    assert!(state.borrow().history.is_empty());
 }

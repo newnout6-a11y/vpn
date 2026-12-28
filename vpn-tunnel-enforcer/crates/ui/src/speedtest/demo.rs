@@ -18,6 +18,7 @@ use super::model::{
 };
 
 const HOUR: UnixMs = 3_600_000;
+const FRAME_DELAY: Duration = Duration::from_millis(160);
 
 /// How the next demo run ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -34,8 +35,7 @@ pub enum DemoOutcome {
 /// The fake backend of the Speed test page.
 pub struct DemoSpeedTest {
     state: watch::Sender<SpeedTestState>,
-    step: Duration,
-    outcome: Cell<DemoOutcome>,
+    outcome: DemoOutcome,
     next_id: Cell<u32>,
 }
 
@@ -100,8 +100,7 @@ impl DemoSpeedTest {
     pub fn with_state(state: SpeedTestState) -> Self {
         Self {
             state: watch::Sender::new(state),
-            step: Duration::from_millis(160),
-            outcome: Cell::new(DemoOutcome::Normal),
+            outcome: DemoOutcome::Normal,
             next_id: Cell::new(6),
         }
     }
@@ -113,28 +112,15 @@ impl DemoSpeedTest {
         self
     }
 
-    /// Pause between two progress events (zero in tests).
-    #[must_use]
-    pub fn with_step(mut self, step: Duration) -> Self {
-        self.step = step;
-        self
-    }
-
     /// How the following runs end.
     #[must_use]
-    pub fn with_outcome(self, outcome: DemoOutcome) -> Self {
-        self.outcome.set(outcome);
+    pub fn with_outcome(mut self, outcome: DemoOutcome) -> Self {
+        self.outcome = outcome;
         self
-    }
-
-    /// Pushes a state change, as the app does when the tunnel or the history changes.
-    pub fn update(&self, change: impl FnOnce(&mut SpeedTestState)) {
-        self.state.send_modify(change);
     }
 
     /// Sends `frame` and waits one step (or the cancellation).
     async fn report(
-        &self,
         progress: &watch::Sender<SpeedProgress>,
         cancel: &CancellationToken,
         frame: SpeedProgress,
@@ -142,7 +128,7 @@ impl DemoSpeedTest {
         progress.send_replace(frame);
         tokio::select! {
             () = cancel.cancelled() => Err(AppError::cancelled()),
-            () = tokio::time::sleep(self.step) => Ok(()),
+            () = tokio::time::sleep(FRAME_DELAY) => Ok(()),
         }
     }
 }
@@ -196,7 +182,7 @@ impl SpeedTestApi for DemoSpeedTest {
             server: Some("speed.cloudflare.com".to_owned()),
             ..SpeedProgress::default()
         };
-        self.report(&progress, &cancel, frame.clone()).await?;
+        Self::report(&progress, &cancel, frame.clone()).await?;
         let mut samples = Vec::new();
         for ms in [41, 38, 44, 39, 40] {
             samples.push(ms);
@@ -207,13 +193,13 @@ impl SpeedTestApi for DemoSpeedTest {
                 jitter_ms: (samples.len() > 1).then_some(3),
                 samples: samples.len() as u8,
             });
-            self.report(&progress, &cancel, frame.clone()).await?;
+            Self::report(&progress, &cancel, frame.clone()).await?;
         }
         let down = f64::from(fastrand::u32(6000..12_000)) / 100.0;
         for i in 0..10 {
             let next = transfer(&frame, SpeedPhase::Download, "Cloudflare", down, i);
-            self.report(&progress, &cancel, next).await?;
-            if self.outcome.get() == DemoOutcome::Fail && i == 5 {
+            Self::report(&progress, &cancel, next).await?;
+            if self.outcome == DemoOutcome::Fail && i == 5 {
                 return Err(AppError::new(ErrorKind::Network));
             }
         }
@@ -221,14 +207,14 @@ impl SpeedTestApi for DemoSpeedTest {
         let up = f64::from(fastrand::u32(2500..6000)) / 100.0;
         for i in 0..10 {
             let next = transfer(&frame, SpeedPhase::Upload, "Cloudflare", up, i);
-            self.report(&progress, &cancel, next).await?;
+            Self::report(&progress, &cancel, next).await?;
         }
         frame.phase = SpeedPhase::Complete;
         frame.percent = 100;
-        self.report(&progress, &cancel, frame).await?;
+        Self::report(&progress, &cancel, frame).await?;
         let id = self.next_id.get();
         self.next_id.set(id + 1);
-        let egress = match self.outcome.get() {
+        let egress = match self.outcome {
             DemoOutcome::Mismatch => Egress::Changed {
                 seen: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))),
             },
@@ -264,5 +250,37 @@ impl SpeedTestApi for DemoSpeedTest {
             state.history.truncate(50);
         });
         Ok(result)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_completed_runs_record_a_result_and_only_our_path_checks_egress() {
+    for (path, outcome) in [
+        (SpeedPath::Tunnel, DemoOutcome::Fail),
+        (SpeedPath::Tunnel, DemoOutcome::Mismatch),
+        (SpeedPath::Direct, DemoOutcome::Mismatch),
+    ] {
+        let demo = DemoSpeedTest::with_state(SpeedTestState {
+            path,
+            ..SpeedTestState::default()
+        })
+        .with_outcome(outcome);
+        let state = demo.state();
+        let (tx, progress) = watch::channel(SpeedProgress::default());
+        let run = demo.run(tx, CancellationToken::new()).await;
+        if outcome == DemoOutcome::Fail {
+            assert_eq!(run.unwrap_err().kind, ErrorKind::Network);
+            assert!(state.borrow().history.is_empty());
+            assert_eq!(progress.borrow().phase, SpeedPhase::Download);
+            continue;
+        }
+        let result = run.unwrap();
+        assert_eq!(progress.borrow().phase, SpeedPhase::Complete);
+        assert_eq!(state.borrow().history, std::slice::from_ref(&result));
+        if path == SpeedPath::Tunnel {
+            assert!(matches!(result.egress, Egress::Changed { .. }));
+        } else {
+            assert_eq!(result.egress, Egress::NotChecked);
+        }
     }
 }
