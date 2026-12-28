@@ -79,6 +79,9 @@ async fn stealth_tricks_reach_xray_on_start_and_switch() {
         )
         .await
         .expect("in place");
+    // A failed switch that preserved the old slot is also verified. We need
+    // to see the newly configured candidate actually become the upstream.
+    assert_eq!(sw.outcome, crate::api::SwitchOutcome::Success, "{sw:?}");
     assert!(sw.verified(), "{sw:?}");
     assert!(!sw.warnings.iter().any(|m| m.key == stealth), "{sw:?}");
     let configs = w.xray_configs.lock().clone();
