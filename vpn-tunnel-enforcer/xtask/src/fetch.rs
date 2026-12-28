@@ -198,24 +198,22 @@ mod tests {
     /// anything else is refused instead of fetched.
     #[test]
     fn download_uses_only_a_cached_copy_of_the_pinned_size_and_hash() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/xtask/test-scratch/fetch-download");
-        let _ = fs::remove_dir_all(&root);
+        let temp = crate::fixtures::test_dir();
+        let root = temp.path();
         let bytes = b"bootstrapper";
         let file = pin(bytes, bytes.len() as u64);
-        let err = format!("{:#}", download(&root, &file, true).unwrap_err());
+        let err = format!("{:#}", download(root, &file, true).unwrap_err());
         assert!(err.contains("not in the download cache"), "{err}");
 
         let cache = root.join("target/download-cache");
         fs::create_dir_all(&cache).unwrap();
         let cached = cache.join(format!("{}.exe", file.sha256));
         fs::write(&cached, bytes).unwrap();
-        assert_eq!(download(&root, &file, true).unwrap(), bytes);
+        assert_eq!(download(root, &file, true).unwrap(), bytes);
         // The same bytes under a pin of another size are not the pinned file.
-        assert!(download(&root, &pin(bytes, 13), true).is_err());
+        assert!(download(root, &pin(bytes, 13), true).is_err());
         fs::write(&cached, b"swapped file").unwrap();
-        assert!(download(&root, &file, true).is_err());
-        fs::remove_dir_all(&root).unwrap();
+        assert!(download(root, &file, true).is_err());
     }
 
     #[test]

@@ -421,7 +421,6 @@ pub fn to_crlf(normalized: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     const HASH_A: &str = "99185d75d314a07dbba4a130c8ad986cbeb629a07927975636b341ca61f991df";
 
@@ -434,16 +433,6 @@ mod tests {
             "[[archive]]\nid = \"a\"\nversion = \"1\"\nurl = \"https://example.invalid/a.zip\"\nsha256 = \"{HASH_A}\"\n\
              license = \"MIT\"\nfiles = [{{ path = \"a/a.exe\", install = \"{install}\", sha256 = \"{HASH_A}\" }}]\n"
         )
-    }
-
-    /// Scratch directory inside the xtask target dir (the only place tests may write).
-    fn scratch(name: &str) -> PathBuf {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/xtask/test-scratch")
-            .join(name);
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     /// AT-11-004: one canonical digest form.
@@ -513,7 +502,7 @@ mod tests {
     /// The real manifest parses and carries the pins the product is built against.
     #[test]
     fn workspace_manifest_is_valid() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let root = crate::workspace_root().unwrap();
         let m = Manifest::load(root).unwrap();
         let versions: Vec<_> = m
             .archive
@@ -575,7 +564,7 @@ mod tests {
     /// AT-12-002: the lab engine is in the dev drop, never in a production package.
     #[test]
     fn production_composition_drops_lab_archives() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let root = crate::workspace_root().unwrap();
         let lab: Vec<String> = Manifest::load(root)
             .unwrap()
             .archive
@@ -602,17 +591,18 @@ mod tests {
     /// AT-11-006: the stage must hold exactly the pinned set; every offender is named.
     #[test]
     fn verify_stage_names_missing_extra_and_changed_files() {
-        let stage = scratch("verify-stage");
+        let temp = crate::fixtures::test_dir();
+        let stage = temp.path();
         let m = manifest(&archive("resources/a.exe")).unwrap();
         let expected = m.expected_stage(&["App.exe"]).unwrap();
         fs::create_dir_all(stage.join("resources")).unwrap();
         fs::write(stage.join("App.exe"), b"built").unwrap();
-        let missing = format!("{:#}", verify_stage(&stage, &expected).unwrap_err());
+        let missing = format!("{:#}", verify_stage(stage, &expected).unwrap_err());
         assert!(missing.contains("missing: resources/a.exe"), "{missing}");
 
         fs::write(stage.join("resources/a.exe"), b"not the pinned bytes").unwrap();
         fs::write(stage.join("resources/sing-box-old.exe"), b"stale").unwrap();
-        let err = format!("{:#}", verify_stage(&stage, &expected).unwrap_err());
+        let err = format!("{:#}", verify_stage(stage, &expected).unwrap_err());
         assert!(err.contains("hash differs: resources/a.exe"), "{err}");
         assert!(
             err.contains("unexpected: resources/sing-box-old.exe"),
@@ -625,21 +615,20 @@ mod tests {
         let exact = exact.unwrap().expected_stage(&["App.exe"]).unwrap();
         fs::write(stage.join("resources/a.exe"), b"pinned").unwrap();
         fs::remove_file(stage.join("resources/sing-box-old.exe")).unwrap();
-        verify_stage(&stage, &exact).unwrap();
-        let hashes = tree_hashes(&stage).unwrap();
+        verify_stage(stage, &exact).unwrap();
+        let hashes = tree_hashes(stage).unwrap();
         assert_eq!(hashes["resources/a.exe"], Sha256Hex::of(b"pinned"));
         #[cfg(unix)]
         {
             // A local, temporary alias must not become an extra staged payload.
             let alias = stage.join("alias.exe");
             std::os::unix::fs::symlink(stage.join("App.exe"), &alias).unwrap();
-            assert!(tree_hashes(&stage).is_err());
+            assert!(tree_hashes(stage).is_err());
             fs::remove_file(alias).unwrap();
         }
         fs::create_dir_all(stage.join("empty")).unwrap();
-        let err = format!("{:#}", verify_stage(&stage, &exact).unwrap_err());
+        let err = format!("{:#}", verify_stage(stage, &exact).unwrap_err());
         assert!(err.contains("unexpected empty directory: empty"), "{err}");
-        fs::remove_dir_all(&stage).unwrap();
     }
 
     fn download(id: &str, install: &str, size: u64) -> String {
@@ -703,18 +692,18 @@ mod tests {
         ))
         .unwrap();
         let expected = m.expected_stage(&[]).unwrap();
-        let stage = scratch("text-pin");
+        let temp = crate::fixtures::test_dir();
+        let stage = temp.path();
         fs::create_dir_all(stage.join("licenses")).unwrap();
         fs::write(stage.join("licenses/n.txt"), b"line\r\n").unwrap();
-        verify_stage(&stage, &expected).unwrap();
+        verify_stage(stage, &expected).unwrap();
         fs::write(stage.join("licenses/n.txt"), b"edited\r\n").unwrap();
-        assert!(verify_stage(&stage, &expected).is_err());
-        fs::remove_dir_all(&stage).unwrap();
+        assert!(verify_stage(stage, &expected).is_err());
     }
 
     #[test]
     fn streamed_file_digest_covers_partial_and_full_buffers() {
-        let dir = crate::smoke_process::Scratch::new().unwrap();
+        let dir = crate::fixtures::test_dir();
         let file = dir.path().join("installer.exe");
         for size in [0, 1, 65_535, 65_536, 65_537, 213_871] {
             let data: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();

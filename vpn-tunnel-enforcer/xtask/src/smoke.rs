@@ -17,9 +17,11 @@ use windows_registry::{CURRENT_USER, LOCAL_MACHINE};
 
 use crate::dist;
 use crate::manifest::{self, Expect};
-use crate::smoke_process::{self, Scratch};
+use crate::runner::{self, Scratch};
 
 mod service;
+#[cfg(test)]
+mod webview2;
 
 const PRODUCT: &str = "VPN Tunnel Enforcer";
 const EXE: &str = "VPN Tunnel Enforcer.exe";
@@ -81,7 +83,7 @@ pub fn run(root: &Path) -> Result<()> {
 }
 
 /// Which way the installer's WebView2 branch (`installer/webview2.nsh`, the same keys) goes here: CI's runners
-/// have the runtime, so setup skips Microsoft's bootstrapper (the branch's decisions: `nsis_webview2` tests).
+/// have the runtime, so setup skips Microsoft's bootstrapper (the branch's decisions: `webview2` tests).
 fn report_webview2() {
     const CLIENT: &str = r"Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
     let pv = |key: windows_registry::Result<windows_registry::Key>| {
@@ -127,7 +129,7 @@ fn run_bounded_raw(
     }
     cmd.envs(envs.iter().copied());
     let Some(output) =
-        smoke_process::run(cmd, limit).with_context(|| format!("run {}", program.display()))?
+        runner::run(cmd, limit).with_context(|| format!("run {}", program.display()))?
     else {
         return Ok(None);
     };

@@ -335,17 +335,13 @@ fn win(path: &Path) -> String {
 mod tests {
     use super::*;
 
-    fn root() -> &'static Path {
-        Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()
-    }
-
     /// AT-11-004: the script installs and removes exactly what the stage holds. Root files are listed by
     /// name in both directions (the uninstaller never runs `RMDir /r $INSTDIR`); folders are copied whole.
     #[test]
     fn script_installs_and_removes_every_staged_root_entry() {
-        let script = fs::read_to_string(root().join(SCRIPT)).unwrap();
+        let script = fs::read_to_string(crate::workspace_root().unwrap().join(SCRIPT)).unwrap();
         let script = script.replace("${EXE}", "VPN Tunnel Enforcer.exe");
-        let manifest = Manifest::load(root()).unwrap();
+        let manifest = Manifest::load(crate::workspace_root().unwrap()).unwrap();
         let built: Vec<&str> = BUILT.iter().map(|(staged, _)| *staged).collect();
         let stage = manifest.expected_stage(&built).unwrap();
         let mut folders = std::collections::BTreeSet::new();
@@ -390,7 +386,7 @@ mod tests {
     /// Windows for it (NOADMIN §0).
     #[test]
     fn script_needs_no_administrator_rights() {
-        let script = fs::read_to_string(root().join(SCRIPT)).unwrap();
+        let script = fs::read_to_string(crate::workspace_root().unwrap().join(SCRIPT)).unwrap();
         let code: Vec<&str> = script
             .lines()
             .map(str::trim)
@@ -424,7 +420,7 @@ mod tests {
 
     #[test]
     fn workspace_version_is_plain_semver() {
-        let version = workspace_version(root()).unwrap();
+        let version = workspace_version(crate::workspace_root().unwrap()).unwrap();
         assert_eq!(version.split('.').count(), 3);
         assert_eq!(
             installer_name("2.0.0"),
@@ -448,8 +444,8 @@ mod tests {
     /// The portable archive holds exactly the staged files under one folder and is reproducible.
     #[test]
     fn portable_archive_is_the_stage_and_reproducible() {
-        let dir = root().join("target/xtask/test-scratch/portable");
-        recreate(&dir).unwrap();
+        let temp = crate::fixtures::test_dir();
+        let dir = temp.path();
         let stage = dir.join("stage");
         fs::create_dir_all(stage.join("resources")).unwrap();
         fs::write(stage.join("b.exe"), b"bbbb").unwrap();
@@ -474,15 +470,14 @@ mod tests {
             portable_name("2.0.0"),
             "VPN-Tunnel-Enforcer-2.0.0-portable.zip"
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// p-svc-update: the service artifact is the staged exe byte for byte (what the installer carries), named
     /// as `cargo xtask feed` looks for it; a lab build's is marked and so never becomes a feed entry.
     #[test]
     fn the_service_artifact_is_the_staged_exe() {
-        let dir = root().join("target/xtask/test-scratch/service");
-        recreate(&dir).unwrap();
+        let temp = crate::fixtures::test_dir();
+        let dir = temp.path();
         let (stage, dist) = (dir.join("stage"), dir.join("dist"));
         fs::create_dir_all(&stage).unwrap();
         fs::create_dir_all(&dist).unwrap();
@@ -492,18 +487,17 @@ mod tests {
         assert_eq!(fs::read(&release).unwrap(), b"service bytes");
         let lab = copy_service(&stage, &dist, "2.0.1", true).unwrap();
         assert_eq!(lab, dist.join("vpnte-service-2.0.1-lab.exe"));
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// AT-11-006: one `<sha256>  <name>` line per artifact, sorted, the checksum file itself not listed.
     #[test]
     fn checksums_list_every_artifact_once() {
-        let dir = root().join("target/xtask/test-scratch/checksums");
-        recreate(&dir).unwrap();
+        let temp = crate::fixtures::test_dir();
+        let dir = temp.path();
         fs::write(dir.join("b.exe"), b"b").unwrap();
         fs::write(dir.join("VPN-Tunnel-Enforcer-Setup-2.0.0.exe"), b"setup").unwrap();
-        write_checksums(&dir).unwrap();
-        write_checksums(&dir).unwrap(); // a re-run must not list checksums.txt
+        write_checksums(dir).unwrap();
+        write_checksums(dir).unwrap(); // a re-run must not list checksums.txt
         let text = fs::read_to_string(dir.join("checksums.txt")).unwrap();
         let expected = format!(
             "{}  VPN-Tunnel-Enforcer-Setup-2.0.0.exe\n{}  b.exe\n",
@@ -511,6 +505,5 @@ mod tests {
             Sha256Hex::of(b"b")
         );
         assert_eq!(text, expected);
-        fs::remove_dir_all(&dir).unwrap();
     }
 }
