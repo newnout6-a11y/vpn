@@ -37,8 +37,7 @@ four tasks and wires the lifecycle hooks below.
 ## Crate root
 ```rust
 pub const LOCALES: &[(&str, &str)];   // (ru_json, en_json) per package, file-name order:
-                                      // automation-adaptive, -hardening, -sched, -tweaks, noadmin-system,
-                                      // w7-autopick
+                                      // automation-adaptive, -hardening, -sched, -tweaks, w7-autopick
 ```
 Register with the other crates' layers at start, after the UI's base layer:
 `vpnte_base::i18n::init(&[ui_layers, .., vpnte_automation::LOCALES, ..].concat())`. Every key is
@@ -591,7 +590,6 @@ impl Soft {
     // blocking twins: apply_blocking(&HostPort, ProxyKind, DevTargets), rollback_blocking() -> RollbackReport,
     // status_blocking() -> SoftStatus, proxy_owner_blocking() -> ProxyOwner, reclaim_proxy_blocking() -> AppResult<bool>
 }
-pub fn feature_name(feature: Feature) -> Msg;  pub fn feature_warning(feature: Feature) -> Msg;  // opt-in list
 
 // sysproxy — the system-proxy tweak (blocking trait; production = WinInet over vpnte_winnet::sysproxy)
 pub trait SystemProxy: Send + Sync + Debug { fn read(&self) -> io::Result<ProxyConfig>;
@@ -1023,8 +1021,7 @@ Settings shows the launch choice the user made (none while unchosen) and what ap
   `config()` for the countdown). Results: `AutoPilotResult`, `RotationOutcome::message()`,
   `SoftReport`, `BrowserReport`, `LocationStatus`, `RollbackReport::{failure_msg, kept_msg}`.
 - UI-only keys (labels the backend never emits): `automation.hardening.browser.state.*` (one per
-  `BrowserState`), `automation.tweaks.target.*.{name,warning}` (also via `feature_name` /
-  `feature_warning`). The "not checked" states are `TweakState::Unknown`, `BrowserState::Unknown` /
+  `BrowserState`). The "not checked" states are `TweakState::Unknown`, `BrowserState::Unknown` /
   `NotVerified`, `LocationStatus` fields `None`: show them as «Не проверено», never as protected.
 
 ## Not implemented / not verified

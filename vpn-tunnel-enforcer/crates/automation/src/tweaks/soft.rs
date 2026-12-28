@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use vpnte_base::AppResult;
 use vpnte_base::types::ProxyKind;
-use vpnte_base::{AppResult, Msg};
 use vpnte_core::net::HostPort;
 use vpnte_winnet::env::{BROADCAST_TIMEOUT, UserEnv, broadcast_change};
 
@@ -485,28 +485,6 @@ impl Soft {
         )?;
         Ok(true)
     }
-}
-
-/// Display name of a Soft feature (for the opt-in list).
-pub fn feature_name(feature: Feature) -> Msg {
-    Msg::new(match feature {
-        Feature::SoftProxy => "automation.tweaks.target.systemProxy.name",
-        Feature::DevGit => "automation.tweaks.target.git.name",
-        Feature::DevGradle => "automation.tweaks.target.gradle.name",
-        Feature::DevStudio => "automation.tweaks.target.studio.name",
-        _ => "automation.tweaks.target.env.name",
-    })
-}
-
-/// What a Soft feature changes while applied (shown next to its switch).
-pub fn feature_warning(feature: Feature) -> Msg {
-    Msg::new(match feature {
-        Feature::SoftProxy => "automation.tweaks.target.systemProxy.warning",
-        Feature::DevGit => "automation.tweaks.target.git.warning",
-        Feature::DevGradle => "automation.tweaks.target.gradle.warning",
-        Feature::DevStudio => "automation.tweaks.target.studio.warning",
-        _ => "automation.tweaks.target.env.warning",
-    })
 }
 
 #[cfg(test)]

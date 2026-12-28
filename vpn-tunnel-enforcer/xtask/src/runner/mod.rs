@@ -2,42 +2,14 @@
 //! after wait can block on a full buffer or a descendant retaining a writer.
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod scratch;
+pub(crate) use scratch::Scratch;
+
 const CAP: u64 = 1 << 20;
-
-/// Never reuse, run from, or recursively remove a pre-existing temp folder.
-pub(crate) struct Scratch(PathBuf);
-
-impl Scratch {
-    pub(crate) fn new() -> io::Result<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let parent = std::env::temp_dir();
-        for _ in 0..64 {
-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let dir = parent.join(format!("vpnte-smoke-{}-{id}", std::process::id()));
-            match fs::create_dir(&dir) {
-                Ok(()) => return Ok(Self(dir)),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        Err(io::Error::other("no fresh smoke-test directory"))
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn read_output(path: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();

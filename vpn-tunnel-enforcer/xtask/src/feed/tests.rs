@@ -6,7 +6,7 @@ fn dates_ranges_and_checksums() {
     assert_eq!(rfc3339(1_794_484_800), "2026-11-12T12:00:00Z");
     assert_eq!(minor_range("2.0.3").unwrap(), ">=2.0.0 <2.1.0");
     assert!(minor_range("2").is_err());
-    let temp = crate::smoke_process::Scratch::new().unwrap();
+    let temp = crate::fixtures::test_dir();
     let dir = temp.path();
     let sha = Sha256Hex::of(b"x").to_string();
     fs::write(dir.join("checksums.txt"), format!("{sha}  a.exe\n")).unwrap();
@@ -26,7 +26,7 @@ fn dates_ranges_and_checksums() {
 #[test]
 fn a_signed_feed_verifies() {
     let pair = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
-    let temp = crate::smoke_process::Scratch::new().unwrap();
+    let temp = crate::fixtures::test_dir();
     let dir = temp.path();
     let feed = json!({ "schema": 1, "seq": 9, "issued": rfc3339(0),
         "app": { "stable": null }, "engines": [] });
@@ -34,7 +34,7 @@ fn a_signed_feed_verifies() {
     fs::write(dir.join(FEED), &bytes).unwrap();
     let sig = minisign::sign(None, &pair.sk, Cursor::new(&bytes), Some("t"), None).unwrap();
     fs::write(dir.join(SIG), sig.into_string()).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let root = crate::workspace_root().unwrap();
     assert!(verify(root, dir, Some(&pair.pk.to_base64())).is_ok());
     let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
     assert!(verify(root, dir, Some(&other.pk.to_base64())).is_err());
@@ -71,7 +71,7 @@ fn from_fixture(dir: &Path, pubkey: &str, seq: &str) -> String {
 
 #[test]
 fn a_changed_base_is_not_resigned() {
-    let dir = crate::smoke_process::Scratch::new().unwrap();
+    let dir = crate::fixtures::test_dir();
     let root = dir.path();
     let key = signed_fixture(root);
     assert!(from_fixture(root, &key, "38").contains("missing.toml"));
@@ -84,7 +84,7 @@ fn a_changed_base_is_not_resigned() {
 
 #[test]
 fn a_base_requires_a_strictly_newer_sequence() {
-    let dir = crate::smoke_process::Scratch::new().unwrap();
+    let dir = crate::fixtures::test_dir();
     let key = signed_fixture(dir.path());
     for seq in ["36", "37"] {
         let err = from_fixture(dir.path(), &key, seq);
@@ -109,8 +109,8 @@ fn range_versions_must_be_readable_by_the_updater() {
 
 #[test]
 fn no_unverified_pair_replaces_a_previous_publication() {
-    let dir = crate::smoke_process::Scratch::new().unwrap();
-    let other = crate::smoke_process::Scratch::new().unwrap();
+    let dir = crate::fixtures::test_dir();
+    let other = crate::fixtures::test_dir();
     let old = signed_fixture(dir.path());
     let next = signed_fixture(other.path());
     let bytes = fs::read(other.path().join(FEED)).unwrap();
@@ -125,8 +125,8 @@ fn no_unverified_pair_replaces_a_previous_publication() {
 
 #[test]
 fn replacement_failure_restores_the_prior_signature() {
-    let dir = crate::smoke_process::Scratch::new().unwrap();
-    let other = crate::smoke_process::Scratch::new().unwrap();
+    let dir = crate::fixtures::test_dir();
+    let other = crate::fixtures::test_dir();
     let key = signed_fixture(other.path());
     let bytes = fs::read(other.path().join(FEED)).unwrap();
     let sig = fs::read_to_string(other.path().join(SIG)).unwrap();
@@ -140,7 +140,7 @@ fn replacement_failure_restores_the_prior_signature() {
 
 #[test]
 fn verify_enforces_both_caps_including_trailing_data() {
-    let dir = crate::smoke_process::Scratch::new().unwrap();
+    let dir = crate::fixtures::test_dir();
     for (name, cap) in [(FEED, FEED_CAP), (SIG, SIG_CAP)] {
         let key = signed_fixture(dir.path());
         let path = dir.path().join(name);

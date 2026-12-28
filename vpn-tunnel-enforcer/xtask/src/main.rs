@@ -3,17 +3,17 @@ mod dist;
 mod engines;
 mod feed;
 mod fetch;
+#[cfg(test)]
+mod fixtures;
 mod manifest;
 mod notices;
-#[cfg(all(test, windows))]
-mod nsis_webview2;
+#[cfg(any(test, windows))]
+mod runner;
 #[cfg(windows)]
 mod smoke;
-#[cfg(any(test, windows))]
-mod smoke_process;
 mod tools;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 
@@ -50,9 +50,9 @@ fn main() -> Result<()> {
     let root = workspace_root()?;
     let flag = |name: &str| args.iter().any(|a| a == name);
     match args.first().map(String::as_str) {
-        Some("engines") => engines::fetch(&root, flag("--offline")),
-        Some("verify") => engines::verify(&root),
-        Some("nsis") => tools::nsis(&root).map(drop),
+        Some("engines") => engines::fetch(root, flag("--offline")),
+        Some("verify") => engines::verify(root),
+        Some("nsis") => tools::nsis(root).map(drop),
         Some("dist") => {
             let bin_dir = match args.iter().position(|a| a == "--bin-dir") {
                 Some(i) => Some(PathBuf::from(
@@ -61,15 +61,15 @@ fn main() -> Result<()> {
                 )),
                 None => None,
             };
-            dist::run(&root, flag("--skip-build"), bin_dir, flag("--lab"))
+            dist::run(root, flag("--skip-build"), bin_dir, flag("--lab"))
         }
         #[cfg(windows)]
-        Some("smoke-install") => smoke::run(&root),
+        Some("smoke-install") => smoke::run(root),
         #[cfg(not(windows))]
         Some("smoke-install") => bail!("smoke-install runs only on Windows"),
-        Some("feed") => feed::run(&root, &args[1..]),
+        Some("feed") => feed::run(root, &args[1..]),
         Some("version") => {
-            println!("{}", dist::workspace_version(&root)?);
+            println!("{}", dist::workspace_version(root)?);
             Ok(())
         }
         Some(other) => bail!("unknown command `{other}`\n\n{USAGE}"),
@@ -81,10 +81,10 @@ fn main() -> Result<()> {
 }
 
 /// The workspace root is the parent of this crate's directory.
-fn workspace_root() -> Result<PathBuf> {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+fn workspace_root() -> Result<&'static Path> {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     match manifest.parent() {
-        Some(root) if root.join("Cargo.toml").is_file() => Ok(root.to_path_buf()),
+        Some(root) if root.join("Cargo.toml").is_file() => Ok(root),
         _ => bail!(
             "cannot locate the workspace root above {}",
             manifest.display()

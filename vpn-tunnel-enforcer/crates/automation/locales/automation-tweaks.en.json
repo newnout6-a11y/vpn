@@ -14,25 +14,7 @@
       "keptUserValue_other": "{{count}} values were changed by another program after they were set and were left as they are",
       "legacyLeftovers": "The previous version may have left proxy variables behind: {{names}}. If you do not need a proxy, remove them by hand.",
       "legacyUnverified": "Could not confirm which app set these proxy values. Left unchanged: {{names}}.",
-      "legacyNotRecorded": "Could not save the previous version’s proxy records. No settings were changed.",
-      "target": {
-        "env": {
-          "name": "Environment variables",
-          "warning": "Sets user environment variables (HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, NO_PROXY); the previous values come back when it is turned off."
-        },
-        "git": {
-          "name": "Git",
-          "warning": "While on, changes the global Git proxy (http.proxy, https.proxy); the previous proxy comes back when it is turned off."
-        },
-        "gradle": {
-          "name": "Gradle",
-          "warning": "While on, adds a proxy block to the user's gradle.properties; turning it off removes only that block."
-        },
-        "studio": {
-          "name": "Android Studio",
-          "warning": "While on, sets the proxy of the newest installed Android Studio; the previous options come back when it is turned off."
-        }
-      }
+      "legacyNotRecorded": "Could not save the previous version’s proxy records. No settings were changed."
     }
   }
 }

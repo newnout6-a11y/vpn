@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 
-use crate::smoke_process::{self, Scratch};
+use crate::runner::{self, Scratch};
 
 const SERVICE: &str = "VpnTunnelEnforcerService";
 const FOLDER: &str = "VPN Tunnel Enforcer Service";
@@ -30,8 +30,7 @@ fn folder() -> Result<PathBuf> {
 fn query() -> Result<Option<String>> {
     let mut cmd = Command::new("sc.exe");
     cmd.args(["query", SERVICE]);
-    let out =
-        smoke_process::run(cmd, Duration::from_secs(10))?.context("sc.exe query timed out")?;
+    let out = runner::run(cmd, Duration::from_secs(10))?.context("sc.exe query timed out")?;
     if out.status.code() == Some(NOT_INSTALLED) {
         return Ok(None);
     }
@@ -51,8 +50,8 @@ pub fn check_running(app_dir: &Path) -> Result<()> {
     ensure!(exe.is_file(), "{} is missing", exe.display());
     let mut cmd = Command::new(app_dir.join("vpnte-service.exe"));
     cmd.arg("status");
-    let out = smoke_process::run(cmd, Duration::from_secs(30))?
-        .context("vpnte-service status timed out")?;
+    let out =
+        runner::run(cmd, Duration::from_secs(30))?.context("vpnte-service status timed out")?;
     let said = String::from_utf8_lossy(&out.stderr);
     ensure!(
         out.status.success() && said.lines().any(|line| line.starts_with("running ")),
@@ -92,8 +91,8 @@ pub fn check_removed() -> Result<()> {
     let mut cmd = Command::new("netsh.exe");
     cmd.args(["wfp", "show", "state"])
         .arg(format!("file={}", dump.display()));
-    let shown = smoke_process::run(cmd, Duration::from_secs(60))?
-        .context("netsh wfp show state timed out")?;
+    let shown =
+        runner::run(cmd, Duration::from_secs(60))?.context("netsh wfp show state timed out")?;
     ensure!(shown.status.success(), "netsh wfp show state failed");
     let state = text(&fs::read(&dump).context("read the WFP state")?).to_ascii_lowercase();
     ensure!(state.contains('<') && state.contains('>'), "empty WFP dump");

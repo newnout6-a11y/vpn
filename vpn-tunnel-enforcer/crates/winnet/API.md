@@ -418,8 +418,8 @@ pub fn app_id(exe: &Path) -> Result<AppId, WfpError>;     // canonical path -> F
 pub struct WfpError { pub op: &'static str, pub code: u32 } // is(hr), is_access_denied(), is_rpc_failure(), engine_lost()
 impl Engine {                                               // Drop = FwpmEngineClose0; Send
     pub fn open_dynamic() -> Result<Engine, WfpError>;  pub fn open_static() -> Result<Engine, WfpError>;
-    pub fn open_persistent() -> Result<Engine, WfpError>;  pub fn open_for(lifetime: Lifetime) -> Result<Engine, WfpError>;
-    pub fn is_dynamic(&self) -> bool;  pub fn lifetime(&self) -> Lifetime;
+    pub fn open_persistent() -> Result<Engine, WfpError>;
+    pub fn lifetime(&self) -> Lifetime;
     pub fn transaction<R>(&self, f: impl FnOnce(&Engine) -> Result<R, WfpError>) -> Result<R, WfpError>;
     pub fn ensure_provider_and_sublayer(&self, service: Option<&str>) -> Result<u16, WfpError>;
         // actual sublayer weight; a new provider is registered with `service` (FWPM_PROVIDER0.serviceName)
@@ -726,7 +726,6 @@ pub enum NotifySetting { Enabled, Unregistered /* no toast seen yet, or no Start
     DisabledForApplication, DisabledForUser, DisabledByGroupPolicy, DisabledByManifest }
     // allows_toasts() = Enabled | Unregistered; treat Unregistered as "unknown": toast + in-app copy
 pub fn notification_setting(aumid: &str) -> AppResult<NotifySetting>;
-pub fn notifications_enabled(aumid: &str) -> AppResult<bool>;   // = allows_toasts()
 pub struct Shortcut { pub aumid: String, pub target: PathBuf, pub args: String, pub description: String }
 pub fn user_programs_dir() -> AppResult<PathBuf>;               // FOLDERID_Programs (per user)
 pub fn common_programs_dir() -> AppResult<PathBuf>;             // FOLDERID_CommonPrograms (the installer's link)

@@ -27,7 +27,17 @@ env:
 
 jobs:
   rust:
-    name: Rust (fmt, clippy, tests)
+    # Keep feature builds independent. Both matrix entries must pass before the
+    # installer or privileged tests run, even if the other one finishes first.
+    name: ${{ matrix.check }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: workspace
+            check: Rust (fmt, clippy, tests)
+          - profile: lab
+            check: Rust (lab)
     runs-on: windows-2025
     timeout-minutes: 60
     defaults:
@@ -57,6 +67,7 @@ jobs:
           path: vpn-tunnel-enforcer/target/download-cache
           key: pinned-downloads-${{ hashFiles('vpn-tunnel-enforcer/resources/engines.toml') }}
       - name: rustfmt
+        if: matrix.profile == 'workspace'
         run: |
           cargo fmt --all --check
           cargo fmt --manifest-path xtask/Cargo.toml --check
@@ -66,10 +77,12 @@ jobs:
           cargo xtask engines
           cargo xtask verify
       - name: clippy
+        if: matrix.profile == 'workspace'
         run: |
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo clippy --manifest-path xtask/Cargo.toml --target-dir target/xtask --all-targets --locked -- -D warnings
       - name: Tests
+        if: matrix.profile == 'workspace'
         env:
           # Tests that open a listener on the LAN address (skipped on workstations: firewall prompt).
           VPNTE_LAN_TESTS: '1'
@@ -83,6 +96,7 @@ jobs:
       # (`cargo xtask dist`, the package job) never enables it; the lab tests run the pinned mihomo
       # from `cargo xtask engines` on 127.0.0.1 with fake keys only.
       - name: Lab feature (check, clippy, tests)
+        if: matrix.profile == 'lab'
         env:
           VPNTE_LAN_TESTS: '1'
         run: |
@@ -100,8 +114,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false # the token is not needed after checkout and must not stay in .git/config
-      - name: check-coverage.py
-        run: python3 docs/04-приёмочные-тесты/traceability/check-coverage.py
+      - name: Traceability and checks of the acceptance validator
+        working-directory: docs/04-приёмочные-тесты/traceability
+        run: |
+          python3 test_coverage.py
+          python3 check-coverage.py
 
   elevated:
     name: Privileged tests (elevated runner)
@@ -147,11 +164,10 @@ jobs:
           cargo xtask verify
       # Tests marked #[ignore = "needs elevation"] (and any other ignored test); one at a time because they
       # share machine-wide state (WFP provider, TUN adapter, task folder).
-      # A finished crate the rest of the workspace does not depend on yet: prove its privileged code early.
       - name: 'winnet: unprivileged tests'
-        run: cargo test -p vpnte-winnet
+        run: cargo test -p vpnte-winnet --locked
       - name: 'winnet: real WFP objects and the autostart task'
-        run: cargo test -p vpnte-winnet -- --ignored elevated_ --test-threads=1 --nocapture
+        run: cargo test -p vpnte-winnet --locked -- --ignored elevated_ --test-threads=1 --nocapture
       # The helper service: install, pipe, TUN session, upgrade over the running service, the review
       # fixes (a failed upgrade starts the service again; "Always" filters go before the service),
       # uninstall. It also builds the service exe the app's end-to-end test installs next.
@@ -197,6 +213,8 @@ jobs:
   package:
     name: Приложение (Windows)
     needs: rust
+    # A skipped required check can otherwise admit a failed Rust build.
+    if: ${{ !cancelled() }}
     runs-on: windows-2025
     timeout-minutes: 60
     defaults:
@@ -204,6 +222,15 @@ jobs:
         shell: bash
         working-directory: vpn-tunnel-enforcer
     steps:
+      - name: Require both Rust profiles before building the installer
+        working-directory: .
+        env:
+          RUST_RESULT: ${{ needs.rust.result }}
+        run: |
+          if [[ "$RUST_RESULT" != success ]]; then
+            echo '::error::Both the workspace and lab checks must pass.'
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false # the token is not needed after checkout and must not stay in .git/config

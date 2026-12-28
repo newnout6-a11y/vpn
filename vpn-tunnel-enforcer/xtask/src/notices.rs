@@ -287,9 +287,8 @@ mod tests {
     /// AT-11-006: only linked crates.io dependencies of the shipped binaries are listed, each licence text once.
     #[test]
     fn lists_linked_registry_crates_with_grouped_texts() {
-        let base =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/xtask/test-scratch/notices");
-        let _ = fs::remove_dir_all(&base);
+        let temp = crate::fixtures::test_dir();
+        let base = temp.path();
         let names = [
             "vpnte-app",
             "vpnte-proxies",
@@ -328,7 +327,7 @@ mod tests {
         let meta = Metadata {
             packages,
             resolve: Resolve { nodes },
-            target_directory: base.clone(),
+            target_directory: base.to_path_buf(),
         };
         let shipped: Vec<&str> = shipped(&meta)
             .unwrap()
@@ -337,7 +336,7 @@ mod tests {
             .collect();
         assert_eq!(shipped, ["deep", "linked", "service-only"]);
 
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let root = crate::workspace_root().unwrap();
         let manifest = Manifest::load(root).unwrap();
         let text = render(root, &manifest.composition(true), &meta, "2.0.0").unwrap();
         assert!(
@@ -376,6 +375,5 @@ mod tests {
                 && !text.contains("build-only")
                 && !text.contains("vpnte-base")
         );
-        fs::remove_dir_all(&base).unwrap();
     }
 }

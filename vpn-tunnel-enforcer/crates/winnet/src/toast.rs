@@ -192,11 +192,6 @@ fn setting_from(read: windows::core::Result<NotificationSetting>) -> AppResult<N
     }
 }
 
-/// `true` when no setting blocks toasts of `aumid` (see [`NotifySetting::allows_toasts`]).
-pub fn notifications_enabled(aumid: &str) -> AppResult<bool> {
-    notification_setting(aumid).map(NotifySetting::allows_toasts)
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;

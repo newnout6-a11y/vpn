@@ -210,7 +210,7 @@ python3 "$lab/wine_guest.py" "$cache" --build vpnte-app \
 команды (один и тот же чистый коммит, каждый раз новый файл журнала):
 
 ```bash
-rustc --edition 2024 --target x86_64-pc-windows-gnu --test xtask/src/smoke_process.rs -o "$out/smoke-process.exe"
+rustc --edition 2024 --target x86_64-pc-windows-gnu --test xtask/src/runner/mod.rs -o "$out/smoke-process.exe"
 python3 "$lab/wine_guest.py" "$cache" --pe smoke-process="$out/smoke-process.exe" \
   --build vpnte-cleanup --build vpnte-winnet --log "$out/recovery.log" | tee "$out/recovery.sha"
 python3 "$lab/wine_guest.py" "$cache" --build vpnte-engine --build vpnte-proxies \

@@ -702,7 +702,7 @@ impl Actor {
         let (Some(slots), Some(_)) = (&s.slots, &s.listeners.probe) else {
             return false;
         };
-        let run = super::start::choose(profile, next.engine).map(|r| r.kind);
+        let run = super::selection::choose(profile, next.engine).map(|r| r.kind);
         if slots.suspect || run.ok() != Some(Engine::Xray) || !slots.slots.running(slots.active) {
             return false;
         }
@@ -712,7 +712,7 @@ impl Actor {
         let phys_dns = self.deps.engines.physical_dns().await;
         let hostname = config::endpoint_is_hostname(&profile.profile);
         // The start's engine rules exactly, or the compat key never matches.
-        let engines = super::start::direct_engines(
+        let engines = super::selection::direct_engines(
             &*self.deps.engines,
             next.capture,
             vec![self.deps.engines.xray_exe()],
@@ -750,7 +750,7 @@ impl Actor {
         };
         // Xray gets the app's default TLS tricks resolved into the profile (item 18).
         let run = VpnProfile {
-            profile: Arc::new(super::start::xray_profile(&profile.profile, next)),
+            profile: Arc::new(super::selection::xray_profile(&profile.profile, next)),
             ..profile.clone()
         };
         // What the client sent with this request about the server: read once (handed out once).
@@ -840,11 +840,11 @@ impl Actor {
             // The new slot's own proof (`None`: proven by its traffic, no address read).
             s.exit = ops.slots.egress[ops.slots.active.index()];
             // Admitted only for an Xray run, so the choice is known; its reason may differ.
-            if let Ok(run) = super::start::choose(profile, next.engine) {
+            if let Ok(run) = super::selection::choose(profile, next.engine) {
                 s.engine = run;
                 receipt.engine = Some(run);
             }
-            receipt.warnings = super::start::xray_warnings(&run.profile, next);
+            receipt.warnings = super::selection::xray_warnings(&run.profile, next);
         }
         tracing::info!(outcome = ?receipt.outcome, committed = receipt.committed,
             verified = receipt.verified(), "upstream switch finished");
@@ -880,106 +880,6 @@ impl Actor {
 }
 
 #[cfg(test)]
-mod confirm_tests {
-    use std::net::IpAddr;
-
-    use super::*;
-
-    fn ip(s: &str) -> IpAddr {
-        s.parse().unwrap()
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn traffic_only_proof_bounds_a_stalled_counter_read() {
-        let start = tokio::time::Instant::now();
-        let token = CancellationToken::new();
-        let delayed = || async {
-            tokio::time::sleep(Duration::from_secs(4)).await;
-            true
-        };
-        assert!(!proves_by_download(&token, delayed).await.unwrap());
-        assert_eq!(start.elapsed(), TRAFFIC_PROOF);
-        let pending = proves_by_download(&token, std::future::pending::<bool>);
-        let stop = async {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            token.cancel();
-        };
-        let stopped = tokio::time::Instant::now();
-        let (proof, ()) = tokio::join!(pending, stop);
-        assert_eq!(proof.unwrap_err().kind, ErrorKind::Cancelled);
-        assert!(stopped.elapsed() < TRAFFIC_POLL);
-        // Even a ready response must not win when a stop is already pending.
-        let result = proves_by_download(&token, || std::future::ready(true)).await;
-        assert_eq!(result.unwrap_err().kind, ErrorKind::Cancelled);
-    }
-
-    /// A dual-stack echo may spell the same endpoint as IPv4-mapped IPv6.
-    /// This is not a switch failure. Another host remains a mismatch.
-    #[test]
-    fn switch_proof_compares_the_canonical_address() {
-        let v4 = ip("198.51.100.1");
-        let mapped = ip("::ffff:198.51.100.1");
-        assert!(tunnel_exit_matches(Ok(mapped), v4, false).is_ok());
-        assert!(tunnel_exit_matches(Ok(v4), mapped, false).is_ok());
-        assert!(tunnel_exit_matches(Ok(ip("::ffff:198.51.100.2")), v4, false).is_err());
-        assert!(tunnel_exit_matches(Ok(ip("2001:db8::1")), v4, false).is_err());
-    }
-
-    /// Lab live-8 L8-1: a plain slot's tunnel exit must be the slot's own; a balanced slot's
-    /// may be any member's (or an answer without an address), a silent tunnel never passes.
-    #[test]
-    fn a_balanced_slot_confirms_by_any_answer() {
-        let (slot, other) = (ip("198.51.100.1"), ip("198.51.100.2"));
-        assert!(tunnel_exit_matches(Ok(slot), slot, false).is_ok());
-        assert!(tunnel_exit_matches(Ok(other), slot, false).is_err());
-        assert!(tunnel_exit_matches(Ok(other), slot, true).is_ok());
-        let no_address = || Err(echo_failed(EchoFailure::NoAddress));
-        assert!(tunnel_exit_matches(no_address(), slot, true).is_ok());
-        assert!(tunnel_exit_matches(no_address(), slot, false).is_err());
-        let silent = Err(echo_failed(EchoFailure::NoReply));
-        assert!(tunnel_exit_matches(silent, slot, true).is_err());
-    }
-}
-
+mod confirm_tests;
 #[cfg(test)]
-mod exit_tests {
-    use std::net::{IpAddr, Ipv4Addr};
-    use std::sync::Arc;
-
-    use tokio_util::sync::CancellationToken;
-    use vpnte_base::types::EnginePref;
-
-    use super::super::tests::{World, XRAY_KEY, XRAY_KEY_2, deps, vpn_req};
-    use crate::api::{OwnerCheck, Runtime};
-    use crate::runtime::TunnelHandle;
-
-    /// Lab L10-7 (p-wire5): a committed switch publishes the exit its new slot's proof saw; the
-    /// start's address does not stay behind.
-    #[tokio::test]
-    async fn a_committed_switch_reports_the_new_slots_exit() {
-        let w = World::new();
-        let h = TunnelHandle::spawn(deps(&w));
-        h.start(
-            vpn_req(XRAY_KEY, EnginePref::Xray),
-            CancellationToken::new(),
-        )
-        .await
-        .expect("start");
-        let start = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42));
-        assert_eq!(h.status().borrow().proven_exit, Some(start));
-        let before = h.status().borrow().native_session.expect("local start");
-        assert_eq!(before.switch, 0);
-        let owner: OwnerCheck = Arc::new(|| true);
-        let next = vpn_req(XRAY_KEY_2, EnginePref::Xray);
-        let sw = h
-            .switch_upstream(next, CancellationToken::new(), owner)
-            .await
-            .expect("in place");
-        assert!(sw.committed, "{sw:?}");
-        let exit = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 43));
-        assert_eq!(h.status().borrow().proven_exit, Some(exit));
-        let after = h.status().borrow().native_session.expect("still running");
-        assert_eq!(before.start, after.start);
-        assert_ne!(before.switch, after.switch);
-    }
-}
+mod exit_tests;

@@ -2,28 +2,21 @@
 //! Microsoft's documented keys and the pinned bootstrapper; the decisions themselves are compiled with the pinned
 //! NSIS into a throw-away program and run against a throw-away HKCU key, with stand-ins for the bootstrapper.
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows_registry::CURRENT_USER;
 
 use crate::manifest::Manifest;
-use crate::tools;
+use crate::{runner, tools};
 
 const CLIENT: &str = r"Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
-
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .to_path_buf()
-}
 
 /// A repository text file with LF line ends: CI's Windows checkout turns them into CRLF
 /// (core.autocrlf), and the checks below look for whole lines.
 fn read(rel: &str) -> String {
-    fs::read_to_string(root().join(rel))
+    fs::read_to_string(crate::workspace_root().unwrap().join(rel))
         .unwrap()
         .replace("\r\n", "\n")
 }
@@ -54,7 +47,7 @@ fn shipped_branch_uses_the_documented_keys_and_the_pinned_bootstrapper() {
     assert!(lines.contains(&machine.as_str()), "{machine}");
     let user = format!(r#"!define WV2_USER_KEY "Software\{CLIENT}""#);
     assert!(lines.contains(&user.as_str()), "{user}");
-    let manifest = Manifest::load(&root()).unwrap();
+    let manifest = Manifest::load(crate::workspace_root().unwrap()).unwrap();
     let pinned = manifest
         .download
         .iter()
@@ -134,21 +127,15 @@ struct Case<'a> {
     beside: bool,
 }
 
-/// The branch's decisions, run for real with the pinned NSIS (fetched like `cargo xtask nsis`; skipped when it
-/// cannot be had): runtime found under either key (nothing runs), `0.0.0.0` or empty = missing, a run that
+/// The branch's decisions, run for real with the pinned NSIS (`cargo xtask nsis`):
+/// runtime found under either key (nothing runs), `0.0.0.0` or empty = missing, a run that
 /// registers the runtime, a failing run, a program that cannot be started, and an exit 0 without registration
 /// (bounded wait, WebView2Feedback #1349; lab live-12 L12-8: one more run, then «not ready yet», or the runtime
 /// the second run registered). Missing afterwards = the finish-page note, never a stop.
 #[test]
 fn branch_decisions_run_against_a_scratch_key() {
-    let root = root();
-    let makensis = match tools::nsis(&root) {
-        Ok(path) => path,
-        Err(err) => {
-            eprintln!("skipped: the pinned NSIS is not available ({err:#})");
-            return;
-        }
-    };
+    let root = crate::workspace_root().unwrap();
+    let makensis = tools::nsis(root).expect("the WebView2 cases require `cargo xtask nsis`");
     let key = ScratchKey(format!(
         r"Software\vpnte-xtask-test-wv2-{}",
         std::process::id()
@@ -219,9 +206,8 @@ fn branch_decisions_run_against_a_scratch_key() {
             beside: false,
         },
     ];
-    let scratch = root.join("target/xtask/test-scratch/nsis-webview2");
-    let _ = fs::remove_dir_all(&scratch);
-    fs::create_dir_all(&scratch).unwrap();
+    let temp = crate::fixtures::test_dir();
+    let scratch = temp.path();
     for (i, case) in cases.iter().enumerate() {
         let _ = CURRENT_USER.remove_tree(k);
         let base = CURRENT_USER.create(k).unwrap();
@@ -230,7 +216,7 @@ fn branch_decisions_run_against_a_scratch_key() {
                 base.create(sub).unwrap().set_string("pv", value).unwrap();
             }
         }
-        let (running, version, exit, note) = run_case(&makensis, &scratch, k, i, &case.run, 15_000);
+        let (running, version, exit, note) = run_case(&makensis, scratch, k, i, &case.run, 15_000);
         let (want_version, want_exit, want_note) = case.expect;
         assert_eq!(
             (version.as_str(), exit.as_str(), note.as_str()),
@@ -252,12 +238,10 @@ fn branch_decisions_run_against_a_scratch_key() {
     // to 100 ms; the stand-in finishes on its own and never alters the key.
     let _ = CURRENT_USER.remove_tree(k);
     let stalled = r#""$SYSDIR\cmd.exe" /c ping -n 4 127.0.0.1 >nul"#;
-    let (running, version, exit, note) =
-        run_case(&makensis, &scratch, k, cases.len(), stalled, 100);
+    let (running, version, exit, note) = run_case(&makensis, scratch, k, cases.len(), stalled, 100);
     assert!(running && version.is_empty());
     assert_eq!((exit.as_str(), note.as_str()), ("timeout", "not ready"));
     drop(key);
-    fs::remove_dir_all(&scratch).unwrap();
 }
 
 /// Compiles the branch with the case's defines, runs it silently and returns its outcome.
@@ -271,7 +255,9 @@ fn run_case(
 ) -> (bool, String, String, String) {
     let exe = scratch.join(format!("wv2-case-{i}.exe"));
     let out = scratch.join(format!("wv2-case-{i}.txt"));
-    let nsh = root().join("installer/webview2.nsh");
+    let nsh = crate::workspace_root()
+        .unwrap()
+        .join("installer/webview2.nsh");
     let script = format!(
         "Unicode true\nRequestExecutionLevel user\nSilentInstall silent\nOutFile \"{exe}\"\n\
          !include LogicLib.nsh\n!define WV2_MACHINE_ROOT HKCU\n!define WV2_MACHINE_KEY \"{key}\\machine\"\n\
@@ -289,26 +275,25 @@ fn run_case(
     );
     let script_path = scratch.join(format!("wv2-case-{i}.nsi"));
     fs::write(&script_path, script).unwrap();
-    let compiled = Command::new(makensis)
+    let mut compile = Command::new(makensis);
+    compile
         .args(["/V2", "/WX", "/INPUTCHARSET", "UTF8"])
-        .arg(&script_path)
-        .output()
-        .unwrap();
+        .arg(&script_path);
+    let compiled = runner::run(compile, Duration::from_secs(60))
+        .expect("launch makensis")
+        .unwrap_or_else(|| panic!("case {i}: makensis timed out"));
     assert!(
         compiled.status.success(),
         "case {i}: makensis failed:\n{}{}",
         String::from_utf8_lossy(&compiled.stdout),
         String::from_utf8_lossy(&compiled.stderr)
     );
-    let mut child = Command::new(&exe).arg("/S").spawn().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while child.try_wait().unwrap().is_none() {
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            panic!("case {i}: the branch did not finish within 60 s");
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    let mut branch = Command::new(&exe);
+    branch.arg("/S");
+    let ran = runner::run(branch, Duration::from_secs(60))
+        .expect("launch the WebView2 case")
+        .unwrap_or_else(|| panic!("case {i}: the branch timed out"));
+    assert!(ran.status.success(), "case {i}: {}", ran.status);
     let text = fs::read_to_string(&out).unwrap();
     let mut parts = text.splitn(4, '|');
     // WAIT_TIMEOUT: the stand-in still ran when StartWebView2 returned.

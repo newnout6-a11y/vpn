@@ -155,11 +155,6 @@ pub struct NetReport {
 }
 
 impl NetReport {
-    /// A restriction holds: the start page shows its banner.
-    pub fn restrictive(&self) -> bool {
-        !self.modes.is_empty()
-    }
-
     /// The verdict in one line: the first mode's name, else the summary's.
     pub fn headline(&self) -> Msg {
         match self.modes.first() {
