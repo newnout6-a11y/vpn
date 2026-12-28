@@ -57,9 +57,11 @@
         "stopped": "External proxy {{slot}} stopped",
         "stoppedAll": "External proxies stopped: {{n}}",
         "stopAllFailed": "Could not stop all external proxies",
+        "unconfirmed": "A proxy is still running",
         "detail": "{{text}}",
         "health": {
           "stopped": "stopped",
+          "disabled": "automatically disabled",
           "starting": "starting",
           "healthy": "healthy",
           "degraded": "degraded",

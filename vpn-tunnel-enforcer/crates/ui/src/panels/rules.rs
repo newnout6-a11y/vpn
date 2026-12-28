@@ -175,6 +175,9 @@ pub fn proxy_dot_title(row: &ProxyRowView) -> Msg {
 /// (`:18001`, else the URL, else «—», then « · Xray» while an engine runs) and, when there is
 /// one, « · запуск…» or « · 46 мс».
 pub fn proxy_meta(row: &ProxyRowView, render: impl Fn(&Msg) -> String) -> (String, Option<String>) {
+    if row.health == ProxyHealth::AutoDisabled {
+        return (render(&Msg::new(row.health.i18n_key())), None);
+    }
     let head = match (row.port, &row.proxy_url) {
         (Some(port), _) => format!(":{port}"),
         (None, Some(url)) => url.clone(),

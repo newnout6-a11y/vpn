@@ -54,6 +54,7 @@ pub struct ProxiesView {
 pub enum ProxyHealth {
     #[default]
     Stopped,
+    AutoDisabled,
     Starting,
     Healthy,
     Degraded,
@@ -67,6 +68,7 @@ impl ProxyHealth {
     pub fn i18n_key(self) -> &'static str {
         match self {
             ProxyHealth::Stopped => "ui.panels.proxy.health.stopped",
+            ProxyHealth::AutoDisabled => "ui.panels.proxy.health.disabled",
             ProxyHealth::Starting => "ui.panels.proxy.health.starting",
             ProxyHealth::Healthy => "ui.panels.proxy.health.healthy",
             ProxyHealth::Degraded => "ui.panels.proxy.health.degraded",

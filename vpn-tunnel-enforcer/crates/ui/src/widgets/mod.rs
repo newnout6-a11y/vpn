@@ -29,6 +29,7 @@ pub use fields::{
 pub use job::{JobSlot, UiError, use_job};
 pub use layout::{EmptyState, Panel, Row, SectionHeader, Trunc};
 pub use load::{Load, LoadError, Loader, Loading, use_load};
+pub(crate) use select::use_option_scroll;
 pub use select::{
     Indicator, Select, SelectAction, SelectKey, SelectOption, SelectState, Size, initial_active,
     select_key,

@@ -119,6 +119,27 @@ fn the_column_projects_slots_and_choices() {
     assert!(choice.in_proxy && choice.vpn_server && !choice.usable());
 }
 
+#[test]
+fn auto_disable_is_visible_only_after_the_process_has_exited() {
+    let mut instance = InstanceStatus {
+        process_running: true,
+        auto_disabled: true,
+        health: Health::Failed,
+        degradation_reason: Some(Degradation::ProcessFailed),
+        ..InstanceStatus::stopped(Slot::DEFAULT)
+    };
+    assert_eq!(row(&instance).health, ProxyHealth::Failed);
+    instance.process_running = false;
+    assert_eq!(
+        row(&instance).health.i18n_key(),
+        "ui.panels.proxy.health.disabled"
+    );
+    assert_eq!(
+        row(&instance).last_error,
+        Some(degradation_msg(Degradation::ProcessFailed))
+    );
+}
+
 /// The actions reach the manager with the slot the page chose; its refusals become the UI's
 /// messages (`proxies.error.*`).
 #[tokio::test]

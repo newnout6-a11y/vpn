@@ -192,6 +192,20 @@ pub fn select_key(
     })
 }
 
+/// Focus stays on the trigger, so the browser won't scroll the highlighted row for us.
+/// Pass the DOM id of the active option, or `None` when the list is closed.
+pub(crate) fn use_option_scroll(active_id: Option<String>) {
+    use_effect(use_reactive!(|(active_id)| {
+        if let Some(id) = active_id
+            && let Ok(id) = serde_json::to_string(&id)
+        {
+            let _ = document::eval(&format!(
+                "document.getElementById({id})?.scrollIntoView({{block:'nearest'}})"
+            ));
+        }
+    }));
+}
+
 /// A dropdown of `options`. The trigger is a `combobox` button that keeps the focus; the list is
 /// a `listbox` in the top layer (`popover`) anchored under the trigger (above it when there is
 /// no room). Inside a [`super::Field`] / [`super::Row`] it is labelled by the field's label.
@@ -240,15 +254,10 @@ pub fn Select<T: Clone + PartialEq + 'static>(
     };
 
     // Keep the highlighted option visible while the arrows move through a long list.
-    let active_id = active.map(|i| format!("{list_id}-opt-{i}"));
-    let scroll_to = active_id.clone();
-    use_effect(use_reactive!(|(open, scroll_to)| {
-        if open && let Some(id) = scroll_to {
-            let _ = document::eval(&format!(
-                "document.getElementById('{id}')?.scrollIntoView({{block:'nearest'}})"
-            ));
-        }
-    }));
+    let active_id = active
+        .filter(|_| open)
+        .map(|i| format!("{list_id}-opt-{i}"));
+    use_option_scroll(active_id.clone());
 
     let shown = selected.map(|i| options[i].clone());
     let has_value = shown.is_some();
@@ -277,7 +286,7 @@ pub fn Select<T: Clone + PartialEq + 'static>(
                 aria_haspopup: "listbox",
                 aria_expanded: if open { "true" } else { "false" },
                 aria_controls: open.then(|| list_id.clone()),
-                aria_activedescendant: if open { active_id.clone() } else { None },
+                aria_activedescendant: active_id,
                 aria_label: aria_label.clone(),
                 aria_labelledby: labelled_by.clone(),
                 aria_describedby: field.and_then(|f| f.described_by()),

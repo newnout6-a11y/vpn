@@ -66,6 +66,7 @@ const USED: &[(&str, &[&str])] = &[
     ("ui.panels.proxy.stopped", &["slot"]),
     ("ui.panels.proxy.stoppedAll", &["n"]),
     ("ui.panels.proxy.stopAllFailed", &[]),
+    ("ui.panels.proxy.unconfirmed", &[]),
     ("ui.panels.proxy.detail", &["text"]),
     ("ui.panels.demo.slab", &[]),
 ];
@@ -86,6 +87,7 @@ fn every_rendered_key_resolves() {
     let [ru, en] = catalogs(vpnte_view::LOCALES);
     let health = [
         ProxyHealth::Stopped,
+        ProxyHealth::AutoDisabled,
         ProxyHealth::Starting,
         ProxyHealth::Healthy,
         ProxyHealth::Degraded,

@@ -177,6 +177,18 @@ fn proxy_rows_read_out_address_and_state() {
     );
     assert_eq!(proxy_dot_class(&row), "swiss-health-dot shrink-0");
     assert_eq!(proxy_dot_title(&row).key, "ui.panels.proxy.health.healthy");
+    let disabled = ProxyRowView {
+        process_running: false,
+        ready: false,
+        health: ProxyHealth::AutoDisabled,
+        last_error: Some(Msg::new("proxies.portBusy")),
+        ..row.clone()
+    };
+    assert_eq!(
+        proxy_meta(&disabled, render),
+        ("ui.panels.proxy.health.disabled".into(), None)
+    );
+    assert_eq!(proxy_dot_title(&disabled).key, "proxies.portBusy");
     let rotating = ProxyRowView {
         health: ProxyHealth::Rotating,
         ..row.clone()

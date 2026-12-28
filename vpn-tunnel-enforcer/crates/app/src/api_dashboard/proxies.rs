@@ -181,7 +181,12 @@ fn row(i: &InstanceStatus) -> ProxyRowView {
         slot: i.slot.get(),
         process_running: i.process_running,
         ready: i.ready,
-        health: health(i.health),
+        // The manager sets the flag before it has confirmed the process's exit.
+        health: if i.auto_disabled && !i.process_running {
+            ProxyHealth::AutoDisabled
+        } else {
+            health(i.health)
+        },
         profile_name: i.profile_name.clone(),
         country: i.country.clone(),
         port: i.port,

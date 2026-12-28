@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use dioxus::prelude::*;
 use vpnte_base::types::{Level, Notice};
-use vpnte_base::{AppResult, Msg};
+use vpnte_base::{AppError, AppResult, Msg};
 use vpnte_view::mascot::MascotEvent;
 
 use super::icons::{Plus, RefreshCw, Spinner, Square};
@@ -28,13 +28,12 @@ enum Action {
 }
 
 impl Action {
-    /// The mascot's nudge before the call; «stop all» nudges only after it succeeded (§3.9).
+    /// Only the start and rotation messages describe work in progress.
     fn nudge(self) -> Option<MascotEvent> {
         match self {
             Action::Start => Some(MascotEvent::ProxyStart),
-            Action::Stop => Some(MascotEvent::ProxyStop),
             Action::Rotate => Some(MascotEvent::ProxyRotate),
-            Action::StopAll => None,
+            Action::Stop | Action::StopAll => None,
         }
     }
 }
@@ -139,14 +138,14 @@ pub(super) fn ProxiesPanel(
                 Request::Rotate(slot) => api.proxy_rotate(slot).await,
                 Request::StopAll => api.proxy_stop_all().await,
             };
-            match result {
-                // `next` is already published through `proxies()`: applying it here could
-                // overwrite a newer push that the pump delivered first.
-                Ok(next) => {
-                    if action == Action::StopAll {
-                        mascot(MascotEvent::ProxyStopAll);
+            // `next` is already published through `proxies()`: applying it here could
+            // overwrite a newer push that the pump delivered first.
+            match result.and_then(|next| completion(action, slot, before, &next)) {
+                Ok((event, notice)) => {
+                    if let Some(event) = event {
+                        mascot(event);
                     }
-                    if let Some(notice) = done_notice(action, slot, before, &next) {
+                    if let Some(notice) = notice {
                         notify(on_notice, notice);
                     }
                 }
@@ -279,17 +278,25 @@ pub(super) fn ProxiesPanel(
     }
 }
 
-/// Feedback for a finished action: a start or rotation only when the slot's process runs; a
-/// stop always; «stop all» with the count running before the call.
-fn done_notice(
+/// Both the mascot and the toast must agree with the latest snapshot. A slot may
+/// have restarted between the manager's successful stop and this projection.
+fn completion(
     action: Action,
     slot: Option<u16>,
     before: usize,
     next: &ProxiesView,
-) -> Option<Notice> {
+) -> AppResult<(Option<MascotEvent>, Option<Notice>)> {
     let row = slot.and_then(|s| next.rows.iter().find(|r| r.slot == s));
     let slot_no = slot.unwrap_or_default();
-    match action {
+    let event = match action {
+        Action::Stop if !row.is_some_and(|r| r.process_running) => Some(MascotEvent::ProxyStop),
+        Action::StopAll if running_count(&next.rows) == 0 => Some(MascotEvent::ProxyStopAll),
+        Action::Stop | Action::StopAll => {
+            return Err(AppError::conflict(Msg::new("ui.panels.proxy.unconfirmed")));
+        }
+        Action::Start | Action::Rotate => None,
+    };
+    let notice = match action {
         Action::Start => row.filter(|r| r.process_running).map(|r| {
             let n = Notice::new(
                 Level::Success,
@@ -318,7 +325,8 @@ fn done_notice(
             Level::Info,
             Msg::new("ui.panels.proxy.stoppedAll").arg("n", before),
         )),
-    }
+    };
+    Ok((event, notice))
 }
 
 /// One proxy slot.
@@ -336,13 +344,19 @@ fn ProxyRow(
         .clone()
         .unwrap_or_else(|| t!("ui.panels.proxy.unnamed"));
     let (head, tail) = proxy_meta(&row, tr);
+    let health = tr(&Msg::new(row.health.i18n_key()));
     let rotate = t!("ui.panels.proxy.rotate", slot = slot);
     let stop = t!("ui.panels.proxy.stop", slot = slot);
     rsx! {
         div { class: "swiss-proxy-row",
             div { class: "min-w-0",
                 div { class: "swiss-proxy-name",
-                    span { class: proxy_dot_class(&row), title: tr(&proxy_dot_title(&row)) }
+                    span {
+                        class: proxy_dot_class(&row),
+                        role: "img",
+                        aria_label: "{health}",
+                        title: tr(&proxy_dot_title(&row)),
+                    }
                     span { class: "truncate", "{name}" }
                     if let Some(cc) = row.country.clone().filter(|c| !c.is_empty()) {
                         span { class: "swiss-mono swiss-proxy-cc", "{cc}" }
@@ -398,11 +412,37 @@ mod tests {
         }
     }
 
-    /// Feedback of §3.9 (`ExternalProxyCard.tsx:242-299`): start and rotate toast only when the
-    /// slot's process runs (URL / profile name as the body), stop always, «stop all» with the
-    /// count running before the call.
+    /// Stops are announced in the past tense; sending the command proves nothing.
     #[test]
-    fn done_notices_follow_the_old_column() {
+    fn stops_are_not_announced_on_request() {
+        assert_eq!(Action::Stop.nudge(), None);
+        assert_eq!(Action::StopAll.nudge(), None);
+        assert_eq!(Action::Start.nudge(), Some(MascotEvent::ProxyStart));
+        assert_eq!(Action::Rotate.nudge(), Some(MascotEvent::ProxyRotate));
+    }
+
+    /// A successful call can race a restart. Never announce a stop over a live process.
+    #[test]
+    fn stops_require_confirmation_from_the_affected_slots() {
+        let up = ProxyRowView {
+            slot: 3,
+            process_running: true,
+            ..ProxyRowView::default()
+        };
+        let partial = view(vec![up]);
+        for (action, slot) in [(Action::Stop, Some(3)), (Action::StopAll, None)] {
+            let err = completion(action, slot, 2, &partial).unwrap_err();
+            assert_eq!(err.user_msg().key, "ui.panels.proxy.unconfirmed");
+        }
+        let (event, notice) = completion(Action::Stop, Some(1), 2, &partial).unwrap();
+        assert_eq!(event, Some(MascotEvent::ProxyStop));
+        assert!(notice.is_some());
+    }
+
+    /// Start and rotate toast only when the slot's process runs (URL / profile name as the
+    /// body); «stop all» uses the count running before the call.
+    #[test]
+    fn notices_describe_the_result_of_the_operation() {
         let up = ProxyRowView {
             slot: 3,
             process_running: true,
@@ -414,7 +454,9 @@ mod tests {
             process_running: false,
             ..up.clone()
         };
-        let started = done_notice(Action::Start, Some(3), 2, &view(vec![up.clone()]));
+        let (event, started) =
+            completion(Action::Start, Some(3), 2, &view(vec![up.clone()])).unwrap();
+        assert_eq!(event, None);
         assert_eq!(
             started,
             Some(
@@ -426,23 +468,29 @@ mod tests {
             )
         );
         assert_eq!(
-            done_notice(Action::Start, Some(3), 2, &view(vec![down])),
-            None
+            completion(Action::Start, Some(3), 2, &view(vec![down.clone()])).unwrap(),
+            (None, None)
         );
-        assert_eq!(done_notice(Action::Rotate, Some(3), 2, &view(vec![])), None);
-        let rotated = done_notice(Action::Rotate, Some(3), 2, &view(vec![up]));
+        assert_eq!(
+            completion(Action::Rotate, Some(3), 2, &view(vec![])).unwrap(),
+            (None, None)
+        );
+        let (_, rotated) = completion(Action::Rotate, Some(3), 2, &view(vec![up])).unwrap();
         assert_eq!(
             rotated.and_then(|n| n.body),
             Some(detail("Sweden · Stockholm"))
         );
         assert_eq!(
-            done_notice(Action::Stop, Some(3), 2, &view(vec![])),
+            completion(Action::Stop, Some(3), 2, &view(vec![down]))
+                .unwrap()
+                .1,
             Some(Notice::new(
                 Level::Info,
                 Msg::new("ui.panels.proxy.stopped").arg("slot", 3)
             ))
         );
-        let all = done_notice(Action::StopAll, None, 2, &view(vec![]));
+        let (event, all) = completion(Action::StopAll, None, 2, &view(vec![])).unwrap();
+        assert_eq!(event, Some(MascotEvent::ProxyStopAll));
         assert_eq!(
             all.map(|n| n.title),
             Some(Msg::new("ui.panels.proxy.stoppedAll").arg("n", 2))

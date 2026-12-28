@@ -10,7 +10,7 @@ use dioxus::prelude::*;
 
 use super::icons::Chevron;
 use super::rules::Indicator;
-use crate::widgets::{SelectKey, SelectState, initial_active, select_key};
+use crate::widgets::{SelectKey, SelectState, initial_active, select_key, use_option_scroll};
 
 /// One option of the picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +73,13 @@ fn OptionLabel(option: PickerOption) -> Element {
     }
 }
 
+/// A server refresh may reorder, disable or remove the highlighted row while the
+/// list is open. Enter must never choose its replacement at the old index.
+fn active_index(options: &[PickerOption], id: Option<&str>) -> Option<usize> {
+    let id = id?;
+    options.iter().position(|o| o.id == id && !o.disabled)
+}
+
 /// The combobox. `id` prefixes the element ids; `value` is the chosen option's id.
 #[component]
 pub(super) fn Picker(
@@ -85,7 +92,7 @@ pub(super) fn Picker(
     on_change: EventHandler<String>,
 ) -> Element {
     let mut open = use_signal(|| false);
-    let mut active = use_signal(|| None::<usize>);
+    let mut active = use_signal(|| None::<String>);
     let mut trigger = use_signal(|| None::<Rc<MountedData>>);
     let can_open = !disabled && !options.is_empty();
     // Disabled (an action runs) or emptied while open: close, so it does not pop up again later.
@@ -99,13 +106,17 @@ pub(super) fn Picker(
     let selected = value
         .as_deref()
         .and_then(|v| options.iter().position(|o| o.id == v));
-    let active_now = active().filter(|_| is_open);
+    let active_now = active_index(&options, active.read().as_deref()).filter(|_| is_open);
 
     let mut show = {
         let enabled = enabled.clone();
+        let ids: Vec<_> = options.iter().map(|o| o.id.clone()).collect();
         move |at: Option<usize>| {
             open.set(true);
-            active.set(at.or_else(|| initial_active(&enabled, selected)));
+            active.set(
+                at.or_else(|| initial_active(&enabled, selected))
+                    .and_then(|i| ids.get(i).cloned()),
+            );
             if let Some(el) = trigger() {
                 spawn(async move {
                     let _ = el.set_focus(true).await;
@@ -123,13 +134,14 @@ pub(super) fn Picker(
             };
             let state = SelectState {
                 open: is_open,
-                active: active(),
+                active: active_now,
             };
             let Some(action) = select_key(state, key, &enabled, selected) else {
                 return;
             };
             if action.consume {
                 evt.prevent_default();
+                evt.stop_propagation();
             }
             if !can_open {
                 return;
@@ -151,6 +163,7 @@ pub(super) fn Picker(
         format!("{TRIGGER} border-[var(--color-border)]")
     };
     let activedescendant = active_now.map(|i| format!("{id}-listbox-option-{i}"));
+    use_option_scroll(activedescendant.clone());
     rsx! {
         div {
             class: "relative flex flex-col gap-1.5",
@@ -173,8 +186,8 @@ pub(super) fn Picker(
                     aria_labelledby: "{id}-label",
                     aria_expanded: if is_open { "true" } else { "false" },
                     aria_haspopup: "listbox",
-                    aria_controls: "{id}-listbox",
-                    "aria-activedescendant": activedescendant,
+                    aria_controls: is_open.then(|| format!("{id}-listbox")),
+                    aria_activedescendant: activedescendant,
                     onmounted: move |evt| trigger.set(Some(evt.data())),
                     onclick: move |_| {
                         if is_open {
@@ -207,10 +220,14 @@ pub(super) fn Picker(
                                 id: "{id}-listbox-option-{i}",
                                 role: "option",
                                 aria_selected: if selected == Some(i) { "true" } else { "false" },
+                                aria_disabled: if option.disabled { "true" } else { "false" },
                                 class: option_class(selected == Some(i), active_now == Some(i), option.disabled),
-                                onmouseenter: move |_| {
-                                    if !option.disabled {
-                                        active.set(Some(i));
+                                onmouseenter: {
+                                    let id = option.id.clone();
+                                    move |_| {
+                                        if !option.disabled {
+                                            active.set(Some(id.clone()));
+                                        }
                                     }
                                 },
                                 onclick: {
@@ -235,6 +252,35 @@ pub(super) fn Picker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_cannot_retarget_enter_to_another_server() {
+        let option = |id: &str| PickerOption {
+            id: id.into(),
+            label: id.into(),
+            indicator: Indicator::Muted,
+            indicator_label: String::new(),
+            disabled: false,
+        };
+        let mut options = [option("A"), option("B")];
+        let focused = Some("B");
+        let enter = |options: &[PickerOption]| {
+            let enabled: Vec<_> = options.iter().map(|o| !o.disabled).collect();
+            let state = SelectState {
+                open: true,
+                active: active_index(options, focused),
+            };
+            select_key(state, SelectKey::Enter, &enabled, None)
+                .unwrap()
+                .choose
+        };
+        assert_eq!(enter(&options), Some(1));
+        options.swap(0, 1);
+        assert_eq!(enter(&options), Some(0));
+        options[0].disabled = true;
+        assert_eq!(enter(&options), None);
+        assert_eq!(enter(&options[1..]), None);
+    }
 
     /// The active option after `key` with the list open on `from`.
     fn moved(enabled: &[bool], from: Option<usize>, key: SelectKey) -> Option<usize> {
