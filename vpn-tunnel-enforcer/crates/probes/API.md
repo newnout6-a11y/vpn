@@ -615,7 +615,7 @@ pub enum StepKind { Dns, Tcp, Tls, Bytes, Udp, Servers };  pub enum StepStatus {
 pub struct Step { pub kind: StepKind, pub status: StepStatus, pub detail: Msg }
 pub enum UdpEvidence { Dropped, Passes, Unclear }            // what the UDP probes prove about the network
 pub struct NetReport { pub at: UnixMs, pub via_session: bool, pub steps: Vec<Step>, pub modes: Vec<Mode>,
-    pub summary: Summary, pub udp: UdpEvidence }             // restrictive(), headline() -> Msg
+    pub summary: Summary, pub udp: UdpEvidence }             // headline() -> Msg
 pub struct HostFacts { pub tcp: Outcome, pub tls: Outcome }
 pub struct Facts { system_dns, doh_foreign, doh_ru: Outcome, ru, foreign: Vec<HostFacts>,
     transfer: Option<Transfer>, quic: Vec<Outcome>, stun: Vec<Outcome>, servers: Vec<Reach> }   // all pub

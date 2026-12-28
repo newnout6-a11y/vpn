@@ -198,15 +198,6 @@ impl Engine {
         Self::open(Lifetime::Persistent, "VPNTE persistent")
     }
 
-    /// Opens a session whose filters get `lifetime`.
-    pub fn open_for(lifetime: Lifetime) -> Result<Self, WfpError> {
-        match lifetime {
-            Lifetime::Dynamic => Self::open_dynamic(),
-            Lifetime::Static => Self::open_static(),
-            Lifetime::Persistent => Self::open_persistent(),
-        }
-    }
-
     fn open(lifetime: Lifetime, name: &str) -> Result<Self, WfpError> {
         let flags = match lifetime {
             Lifetime::Dynamic => FWPM_SESSION_FLAG_DYNAMIC,
@@ -233,11 +224,6 @@ impl Engine {
         };
         check("FwpmEngineOpen0", code)?;
         Ok(Self { handle, lifetime })
-    }
-
-    /// Whether objects added through this session vanish with it.
-    pub fn is_dynamic(&self) -> bool {
-        self.lifetime == Lifetime::Dynamic
     }
 
     /// How long the filters this session adds live.
