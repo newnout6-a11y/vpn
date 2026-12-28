@@ -118,7 +118,11 @@ pub fn build(backend: &Arc<Backend>) -> AppResult<Built> {
     ));
     let reader = Arc::new(IpReader::new());
     let fingerprints = Fingerprints::default();
-    let failover = Arc::new(ServerFailover::new(b.servers.clone(), fingerprints.clone()));
+    let failover = Arc::new(ServerFailover::new(
+        b.servers.clone(),
+        fingerprints.clone(),
+        b.notifier.clone(),
+    ));
     let ip = IpMonitor::new(Arc::new(monitor::Timed(reader.clone())));
     // One Soft capture for the whole process: the runtime writes its mixed port, the local-proxy
     // detector reads it so a scan can never pick our own inbound as the upstream.

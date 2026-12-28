@@ -9,14 +9,15 @@ use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use vpnte_automation::adaptive::reaction::Verdicts;
-use vpnte_base::types::{UnixMs, now_ms};
+use vpnte_base::types::{Level, Notice, UnixMs, now_ms};
 use vpnte_servers::model::{ProfileId, ServerRow, ServerVerdict};
-use vpnte_servers::store::{SelectBy, Servers};
+use vpnte_servers::store::Servers;
 use vpnte_tunnel::api::VpnProfile;
 use vpnte_tunnel::lifecycle::SessionView;
 use vpnte_tunnel::runtime::Failover;
 
 use super::host::{Fingerprints, latency};
+use crate::svc_core::notify::Notifier;
 use crate::svc_tunnel::vpn_profile;
 
 /// A server that crashed out of a session is not picked again for this long: the RU freeze
@@ -30,29 +31,75 @@ const FRESH_MS: UnixMs = 10 * 60 * 1000;
 /// keep their probe and its 15 s budget (the switch's one proof has 2 s).
 const FRESH_RTT_MS: u32 = 1000;
 
+/// Capture *before* starting the switch. The runtime's success is not proof
+/// that we may still replace the user's choice when the disk write runs.
+pub(super) struct PendingSelection {
+    id: ProfileId,
+    generation: u64,
+    identity: [u8; 16],
+}
+
+impl PendingSelection {
+    pub(super) fn capture(row: &ServerRow, generation: u64) -> Option<Self> {
+        Some(Self {
+            id: row.id.clone(),
+            generation,
+            identity: row.identity()?,
+        })
+    }
+
+    pub(super) async fn save(self, servers: Arc<Servers>, notifier: Arc<Notifier>) {
+        let result = tokio::task::spawn_blocking(move || {
+            servers.select_after_switch(&self.id, self.generation, self.identity)
+        })
+        .await;
+        match result {
+            // A newer selection supersedes this one. Never retry over it.
+            Ok(Ok(_)) => return,
+            Ok(Err(e)) => tracing::warn!(error = %e, "switched server not saved as the selection"),
+            Err(e) => tracing::warn!(error = %e, "selection task failed"),
+        }
+        // The new tunnel is live. Report the persistence failure separately
+        // instead of initiating recovery for a switch that did not fail.
+        notifier.notify(
+            Notice::new(Level::Warn, "app.tunnel.selectionNotSaved"),
+            None,
+        );
+    }
+}
+
+#[derive(Default)]
+struct Round {
+    base: String,
+    tried: Vec<String>,
+    pending: Option<PendingSelection>,
+}
+
 pub struct ServerFailover {
     servers: Arc<Servers>,
     fingerprints: Fingerprints,
+    notifier: Arc<Notifier>,
     /// The lane's session (which server crashed: the lifecycle moves it to the sibling that runs
     /// after a failover); set once the lifecycle exists.
     session: OnceLock<watch::Receiver<Option<SessionView>>>,
     /// The check verdicts of this network (the reactions' memory); set once they exist.
     verdicts: OnceLock<Arc<Verdicts>>,
     /// The crashed server of this round and the siblings already tried for it.
-    round: Mutex<(String, Vec<String>)>,
+    round: Mutex<Round>,
     /// The crashed server of every recent round: a later round never goes back to one still in
     /// its freeze window.
     crashed: Mutex<Vec<(String, Instant)>>,
 }
 
 impl ServerFailover {
-    pub fn new(servers: Arc<Servers>, fingerprints: Fingerprints) -> Self {
+    pub fn new(servers: Arc<Servers>, fingerprints: Fingerprints, notifier: Arc<Notifier>) -> Self {
         Self {
             servers,
             fingerprints,
+            notifier,
             session: OnceLock::new(),
             verdicts: OnceLock::new(),
-            round: Mutex::new((String::new(), Vec::new())),
+            round: Mutex::default(),
             crashed: Mutex::new(Vec::new()),
         }
     }
@@ -143,14 +190,18 @@ impl Failover for ServerFailover {
             .as_ref()?
             .server_id()?
             .to_owned();
+        let selection = self.servers.geo_generation();
         let base = self.servers.get(&ProfileId::from(base_id.as_str()))?;
         let rows = self.servers.read(|doc| doc.profiles.clone());
         let mut round = self.round.lock();
-        if round.0 != base_id {
+        if round.base != base_id {
             let mut crashed = self.crashed.lock();
             crashed.retain(|(_, at)| at.elapsed() < CRASHED_QUIET);
             crashed.push((base_id.clone(), Instant::now()));
-            *round = (base_id, Vec::new());
+            *round = Round {
+                base: base_id,
+                ..Round::default()
+            };
         }
         let quiet: Vec<String> = (self.crashed.lock().iter())
             .filter(|(_, at)| at.elapsed() < CRASHED_QUIET)
@@ -158,12 +209,14 @@ impl Failover for ServerFailover {
             .collect();
         let verdicts = self.verdicts.get();
         let skip = |id: &str| {
-            round.1.iter().chain(&quiet).any(|t| t == id) || verdicts.is_some_and(|v| v.avoided(id))
+            round.tried.iter().chain(&quiet).any(|t| t == id)
+                || verdicts.is_some_and(|v| v.avoided(id))
         };
         let pick = candidates(&rows, &base, skip)
             .first()
             .map(|r| (*r).clone())?;
-        round.1.push(pick.id.0.clone());
+        round.tried.push(pick.id.0.clone());
+        round.pending = PendingSelection::capture(&pick, selection);
         drop(round);
         vpn_profile(pick, &self.fingerprints)
     }
@@ -173,13 +226,14 @@ impl Failover for ServerFailover {
     }
 
     fn commit(&self, profile_id: &str) {
-        *self.round.lock() = (String::new(), Vec::new());
-        let (servers, id) = (self.servers.clone(), ProfileId::from(profile_id));
-        // Called on the runtime's actor: the store write goes to the blocking pool.
-        tokio::task::spawn_blocking(move || {
-            if let Err(e) = servers.select(&id, SelectBy::Automation) {
-                tracing::warn!(error = %e, "failover server not saved as the selection");
-            }
-        });
+        let mut round = self.round.lock();
+        let Some(pending) = round.pending.take_if(|p| p.id.as_str() == profile_id) else {
+            return;
+        };
+        *round = Round::default();
+        drop(round);
+        // Called on the runtime actor or while forwarding a service event:
+        // neither can wait for disk I/O or block Stop.
+        tokio::spawn(pending.save(self.servers.clone(), self.notifier.clone()));
     }
 }

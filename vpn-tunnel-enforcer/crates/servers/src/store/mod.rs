@@ -344,29 +344,57 @@ impl Servers {
 
     /// Selects `id` and supersedes in-flight exit-country lookups, even when `id` was already selected.
     pub fn select(&self, id: &ProfileId, by: SelectBy) -> AppResult<ServerRow> {
+        self.update(|doc| self.select_in(doc, id, by))
+    }
+
+    /// Persist a successful automatic switch only if no later selection (including
+    /// reselecting the same server) superseded it and the candidate is still the
+    /// same key. The checks and write share the document's writer lock.
+    pub fn select_after_switch(
+        &self,
+        id: &ProfileId,
+        generation: u64,
+        identity: [u8; 16],
+    ) -> AppResult<bool> {
         self.update(|doc| {
-            let row = doc.row(id).ok_or_else(server_not_found)?;
-            let refused = match by {
-                SelectBy::User => row.archived_for(ArchiveReason::User),
-                SelectBy::Automation => row.archived.is_some(),
-            };
-            if refused {
-                return Err(AppError::conflict(Msg::new("servers.select.archived")));
+            if self.geo_generation() != generation {
+                return Ok(false);
             }
-            if row.is_placeholder() {
-                return Err(AppError::conflict(Msg::new("servers.select.placeholder")));
+            if doc.row(id).and_then(ServerRow::identity) != Some(identity) {
+                return Err(server_not_found());
             }
-            if row.is_locked() {
-                return Err(AppError::conflict(Msg::new("servers.locked")));
-            }
-            let row = row.clone();
-            // An explicit re-selection also supersedes lookups; changes are handled in update.
-            if doc.active_profile_id.as_ref() == Some(id) {
-                self.geo_generation.fetch_add(1, Ordering::SeqCst);
-            }
-            doc.active_profile_id = Some(id.clone());
-            Ok(row)
+            self.select_in(doc, id, SelectBy::Automation)?;
+            Ok(true)
         })
+    }
+
+    fn select_in(
+        &self,
+        doc: &mut ServersDoc,
+        id: &ProfileId,
+        by: SelectBy,
+    ) -> AppResult<ServerRow> {
+        let row = doc.row(id).ok_or_else(server_not_found)?;
+        let refused = match by {
+            SelectBy::User => row.archived_for(ArchiveReason::User),
+            SelectBy::Automation => row.archived.is_some(),
+        };
+        if refused {
+            return Err(AppError::conflict(Msg::new("servers.select.archived")));
+        }
+        if row.is_placeholder() {
+            return Err(AppError::conflict(Msg::new("servers.select.placeholder")));
+        }
+        if row.is_locked() {
+            return Err(AppError::conflict(Msg::new("servers.locked")));
+        }
+        let row = row.clone();
+        // An explicit re-selection also supersedes lookups; changes are handled in update.
+        if doc.active_profile_id.as_ref() == Some(id) {
+            self.geo_generation.fetch_add(1, Ordering::SeqCst);
+        }
+        doc.active_profile_id = Some(id.clone());
+        Ok(row)
     }
 
     /// Current selection generation (pass it back to [`Servers::record_country`]).

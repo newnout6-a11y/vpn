@@ -18,8 +18,8 @@ use vpnte_automation::coordinator::{
 use vpnte_base::types::{AdaptiveMode, Notice, Owner, UnixMs};
 use vpnte_base::{AppError, ErrorKind, Msg};
 use vpnte_core::ops::Source;
-use vpnte_servers::model::{HealthReason, HealthRecord, ProfileId};
-use vpnte_servers::store::{HealthUpdate, SelectBy, Servers};
+use vpnte_servers::model::{HealthReason, HealthRecord, ProfileId, ServerRow};
+use vpnte_servers::store::{HealthUpdate, Servers};
 use vpnte_tunnel::fsm::TunnelState;
 use vpnte_tunnel::lifecycle::{
     ConnError, ConnectReq, ConnectTarget, DisconnectReq, Done, SwitchReq,
@@ -27,6 +27,7 @@ use vpnte_tunnel::lifecycle::{
 
 use super::decide::{self, Admit};
 use super::direct::{DirectCheck, EchoDirect};
+use super::failover::PendingSelection;
 use super::lane::Lane;
 use super::{AppAdaptive, ServerHost};
 use crate::svc_core::notify::{self, Notifier};
@@ -339,10 +340,10 @@ impl AppCoordinator {
     }
 
     /// A server automation may start: in the list, not archived, readable on this PC.
-    fn usable(&self, id: &str) -> Result<(), OpError> {
+    fn usable(&self, id: &str) -> Result<ServerRow, OpError> {
         let row = self.servers.get(&ProfileId::from(id));
         match row {
-            Some(row) if row.archived.is_none() && !row.is_locked() => Ok(()),
+            Some(row) if row.archived.is_none() && !row.is_locked() => Ok(row),
             _ => Err(OpError::ProfileUnavailable),
         }
     }
@@ -454,10 +455,17 @@ impl AppCoordinator {
         if before.profile_id.as_deref() == Some(id) {
             return Ok(());
         }
-        self.usable(id).map_err(SwitchError::NotStarted)?;
+        let generation = self.servers.geo_generation();
+        let selection = PendingSelection::capture(
+            &self.usable(id).map_err(SwitchError::NotStarted)?,
+            generation,
+        )
+        .ok_or(SwitchError::NotStarted(OpError::ProfileUnavailable))?;
         let req = SwitchReq::new(id, owner, Source::Lifecycle);
         let Err(err) = self.lane.switch(req, owner == Owner::Rotation).await else {
-            self.commit_selection(id).await;
+            selection
+                .save(self.servers.clone(), self.notifier.clone())
+                .await;
             return Ok(());
         };
         let reason = decide::op_error(err);
@@ -511,17 +519,6 @@ impl AppCoordinator {
             return false;
         }
         started
-    }
-
-    async fn commit_selection(&self, id: &str) {
-        let (servers, id) = (self.servers.clone(), ProfileId::from(id));
-        let selected =
-            tokio::task::spawn_blocking(move || servers.select(&id, SelectBy::Automation));
-        match selected.await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => tracing::warn!(error = %e, "switched server not saved as the selection"),
-            Err(e) => tracing::warn!(error = %e, "selection task failed"),
-        }
     }
 
     async fn restart_as(

@@ -294,6 +294,33 @@ fn pasted_back_provider_key_becomes_manual() {
     );
 }
 
+#[test]
+fn automatic_switch_cannot_overwrite_a_new_pick_or_a_replaced_key() {
+    let (dir, s) = open();
+    let ids = s.add(three(), keys(ClientDevice::Pc)).unwrap().added;
+    let candidate = &ids[1];
+    let identity = s.get(candidate).unwrap().identity().unwrap();
+    let before = s.geo_generation();
+    s.select(&ids[0], SelectBy::User).unwrap();
+    let picked = s.geo_generation();
+    assert!(!s.select_after_switch(candidate, before, identity).unwrap());
+    assert_eq!(s.geo_generation(), picked);
+    assert_eq!(s.active().unwrap().row.id, ids[0]);
+
+    let replacement = vless("PL", "pl.example.com", 443, UUID_C);
+    s.update(|doc| doc.row_mut(candidate).unwrap().set_profile(&replacement))
+        .unwrap();
+    assert!(s.select_after_switch(candidate, picked, identity).is_err());
+    assert_eq!(s.active().unwrap().row.id, ids[0]);
+    let new_identity = s.get(candidate).unwrap().identity().unwrap();
+    assert!(
+        s.select_after_switch(candidate, picked, new_identity)
+            .unwrap()
+    );
+    drop(s);
+    assert_eq!(Servers::open(&dir.0).active().unwrap().row.id, *candidate);
+}
+
 /// Servers spec §3.6 / §8 #1: the user may pick a provider-archived row (with a warning),
 /// automation may not; a locked key is refused; every selection bumps the geo generation.
 #[test]

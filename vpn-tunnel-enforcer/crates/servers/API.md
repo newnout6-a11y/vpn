@@ -215,6 +215,8 @@ impl Servers {
     pub fn get(&self, &ProfileId) -> Option<ServerRow>;
     pub fn active(&self) -> Option<Active>;                 // selection unless user-removed, else first usable row
     pub fn select(&self, &ProfileId, SelectBy) -> AppResult<ServerRow>;   // bumps geo_generation
+    pub fn select_after_switch(&self, &ProfileId, generation: u64, identity: [u8; 16]) -> AppResult<bool>;
+        // automation only; false = a later selection wins, Err = key changed or write failed
     pub fn geo_generation(&self) -> u64;
     pub fn find_subscription(&self, &Url, ClientDevice) -> Option<GroupId>;
     pub fn all_hosts(&self) -> Vec<String>;                 // lower case, de-duplicated (traffic-history filter)

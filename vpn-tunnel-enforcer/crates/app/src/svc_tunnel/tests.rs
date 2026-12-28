@@ -182,6 +182,7 @@ fn locale_fragments_match_the_code() {
         include_str!("ops.rs"),
         include_str!("leaks.rs"),
         include_str!("guard.rs"),
+        include_str!("../svc_auto/failover.rs"),
     ]
     .concat();
     let mut used: Vec<String> = code
