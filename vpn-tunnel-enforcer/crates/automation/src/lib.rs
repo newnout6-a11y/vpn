@@ -20,10 +20,6 @@ pub const LOCALES: &[(&str, &str)] = &[
         include_str!("../locales/automation-tweaks.en.json"),
     ),
     (
-        include_str!("../locales/noadmin-system.ru.json"),
-        include_str!("../locales/noadmin-system.en.json"),
-    ),
-    (
         include_str!("../locales/w7-autopick.ru.json"),
         include_str!("../locales/w7-autopick.en.json"),
     ),
