@@ -166,8 +166,36 @@ jobs:
         timeout-minutes: 25
         run: cargo test --workspace --locked --no-fail-fast -- --ignored --test-threads=1
 
+  # Keep the two Windows check names required by main. The ETW consumer used to be a
+  # standalone sidecar; it now runs inside vpnte-forensics. Exercise the real session
+  # on a separate disposable machine, not just the parser or the old sidecar sources.
+  etw:
+    name: ETW-сайдкар (Rust)
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: vpn-tunnel-enforcer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - name: In-process ETW (consumer, graceful shutdown, orphan recovery)
+        run: |
+          set -eo pipefail
+          cargo test -p vpnte-forensics --lib --locked -- etw:: --include-ignored \
+            --test-threads=1 --color never --format pretty | tee "$RUNNER_TEMP/etw.log"
+          # A renamed module must not turn this required check into "0 tests passed".
+          grep -F 'etw::tests::elevated_consumer_writes_rows_and_stops_gracefully ... ok' "$RUNNER_TEMP/etw.log"
+          grep -F 'etw::tests::elevated_orphan_is_reclaimed ... ok' "$RUNNER_TEMP/etw.log"
+
   package:
-    name: Installer (build, silent install, upgrade, uninstall)
+    name: Приложение (Windows)
     needs: rust
     runs-on: windows-2025
     timeout-minutes: 60
