@@ -586,7 +586,7 @@ impl Soft {
     pub async fn reclaim_proxy(&self) -> AppResult<bool>;       // ks-b «Вернуть»: journalled value again; false = none
     pub fn rollback_left_by(&self, writer: Writer, after: impl FnOnce(&RollbackReport))
         -> Option<RollbackReport>;                     // ks-b: the crash watcher (blocking)
-    pub fn rollback_orphaned(&self) -> Option<RollbackReport>;  // 14c: the logon restore; None = last writer still runs
+    pub fn rollback_orphaned(&self) -> Option<RollbackReport>;  // 14c: None = no confirmed exit (live or unknown writer)
     // blocking twins: apply_blocking(&HostPort, ProxyKind, DevTargets), rollback_blocking() -> RollbackReport,
     // status_blocking() -> SoftStatus, proxy_owner_blocking() -> ProxyOwner, reclaim_proxy_blocking() -> AppResult<bool>
 }

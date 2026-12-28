@@ -395,6 +395,18 @@ fn the_logon_restore_rolls_back_only_a_gone_writer_s_session() {
     );
     assert_eq!(proxy.get(), sysproxy::applied(&ours));
 
+    // Missing evidence of the writer's start is not evidence that it exited.
+    let unknown = Writer {
+        started: 0,
+        ..Writer::current()
+    };
+    vpnte_core::store::Store::<crate::tweaks::journal::TweakDoc>::open(&dir.path().join("data"))
+        .update(|d| d.writer = Some(unknown))
+        .unwrap();
+    assert_eq!(restore.rollback_orphaned(), None);
+    assert_eq!(proxy.get(), sysproxy::applied(&ours));
+    assert!(restore.is_applied());
+
     // The app died with the session (a power loss): its PID no longer runs.
     let gone = Writer {
         pid: u32::MAX - 3,

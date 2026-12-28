@@ -500,11 +500,15 @@ impl Soft {
     }
 
     /// The logon restore's rollback (RU-2026 14c): the session the journal's last writer left,
-    /// once that process is gone (a logoff or a power loss ended it). `None`: it still runs, so
-    /// what is journalled is a live session's (the app started at this sign-in) and stays.
+    /// once that process is gone (a logoff or a power loss ended it). `None`: no confirmed
+    /// exit. A failed process check must not authorize undoing a potentially live session.
     pub fn rollback_orphaned(&self) -> Option<RollbackReport> {
-        self.journal
-            .rollback_left(&*self.sys, &SOFT_FEATURES, |w| !w.is_running(), |_| {})
+        self.journal.rollback_left(
+            &*self.sys,
+            &SOFT_FEATURES,
+            |w| matches!(w.try_is_running(), Ok(false)),
+            |_| {},
+        )
     }
 }
 
