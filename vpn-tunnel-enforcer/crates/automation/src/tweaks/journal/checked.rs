@@ -202,6 +202,7 @@ mod tests {
         let retry = open().unwrap().unwrap();
         assert!(retry.rollback(&fake, &env).unwrap().is_complete());
         assert!(!retry.holds(&env));
+        assert!(open().is_err(), "the logon retry is updated before unlock");
         drop(retry);
         assert_eq!(fake.get(&addr), Val::Sz("original".into()));
         assert!(!open().unwrap().unwrap().holds(&env));

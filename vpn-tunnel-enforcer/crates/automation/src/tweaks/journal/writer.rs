@@ -47,12 +47,6 @@ impl Writer {
         })
     }
 
-    /// Legacy status helper. A maintenance rollback uses the checked form: it
-    /// must not mistake an unreadable process or a failed wait for an exit.
-    pub fn is_running(self) -> bool {
-        self.try_is_running().unwrap_or(false)
-    }
-
     /// Check PID, start time and exit state. A PID reused after reboot (including
     /// by a `SYSTEM` or PPL service that denies `OpenProcess`) is not the writer.
     /// An inaccessible process that could still be a live elevated instance of
@@ -214,7 +208,6 @@ mod tests {
     #[test]
     fn only_the_live_process_itself_is_running() {
         let me = Writer::current();
-        assert!(me.is_running());
         assert!(me.try_is_running().unwrap());
         assert!(Writer { pid: 0, ..me }.try_is_running().is_err());
         assert!(Writer { started: 0, ..me }.try_is_running().is_err());
@@ -223,14 +216,16 @@ mod tests {
                 started: me.started + 1,
                 ..me
             }
-            .is_running()
+            .try_is_running()
+            .unwrap()
         );
         assert!(
             !Writer {
                 pid: u32::MAX - 3,
                 started: 1
             }
-            .is_running()
+            .try_is_running()
+            .unwrap()
         );
 
         // This test binary again, with a filter that matches nothing: it exits at once.
@@ -243,7 +238,7 @@ mod tests {
         let it = Writer::of_process(child.id(), handle).unwrap();
         child.wait().unwrap();
         // Still openable (we hold its handle), but exited.
-        assert!(!it.is_running());
+        assert!(!it.try_is_running().unwrap());
     }
 
     /// PID 4 (`System`) denies `OpenProcess` to unelevated callers on Windows 11.

@@ -18,7 +18,6 @@ use vpnte_winnet::env::{BROADCAST_TIMEOUT, UserEnv, broadcast_change};
 use super::git::{self, GitCli};
 use super::journal::{
     Backend, BlockKind, Feature, Journal, RollbackReport, Target, TweakError, TweakState, Val,
-    Writer,
 };
 use super::sysproxy::{self, SystemProxy, WinInet};
 use super::{block, env, env_dir, run_blocking, studio, user};
@@ -485,30 +484,6 @@ impl Soft {
             &[(Feature::SoftProxy, ours.target, ours.applied)],
         )?;
         Ok(true)
-    }
-
-    /// The crash watcher's rollback of the dead app `writer`'s session: only while that app is
-    /// the last process that changed the journal (`None`: someone else did and handles it).
-    /// `after` runs under the journal lock ([`Journal::rollback_left`]).
-    pub fn rollback_left_by(
-        &self,
-        writer: Writer,
-        after: impl FnOnce(&RollbackReport),
-    ) -> Option<RollbackReport> {
-        self.journal
-            .rollback_left(&*self.sys, &SOFT_FEATURES, |w| w == writer, after)
-    }
-
-    /// The logon restore's rollback (RU-2026 14c): the session the journal's last writer left,
-    /// once that process is gone (a logoff or a power loss ended it). `None`: no confirmed
-    /// exit. A failed process check must not authorize undoing a potentially live session.
-    pub fn rollback_orphaned(&self) -> Option<RollbackReport> {
-        self.journal.rollback_left(
-            &*self.sys,
-            &SOFT_FEATURES,
-            |w| matches!(w.try_is_running(), Ok(false)),
-            |_| {},
-        )
     }
 }
 

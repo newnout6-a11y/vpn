@@ -294,12 +294,26 @@ fn unverified_writer_is_not_treated_as_an_exit() {
     let place = Place::new();
     place.session();
     let proxy = place.proxy.read().unwrap();
-    for writer in [None, Some(Writer { pid: 0, started: 0 })] {
+    let http_proxy = place.http_proxy().expect("the session set HTTP_PROXY");
+    for writer in [
+        None,
+        Some(Writer { pid: 0, started: 0 }),
+        Some(Writer {
+            started: 0,
+            ..Writer::current()
+        }),
+    ] {
         Store::<TweakDoc>::open(&place.dir)
             .update(|d| d.writer = writer)
             .unwrap();
+        let bytes = std::fs::read(place.dir.join(TweakDoc::FILE)).unwrap();
         assert!(roll_back_orphaned(&place.dir, place.system()).is_err());
         assert_eq!(place.proxy.read().unwrap(), proxy);
+        assert_eq!(place.http_proxy().as_deref(), Some(http_proxy.as_str()));
+        assert_eq!(
+            std::fs::read(place.dir.join(TweakDoc::FILE)).unwrap(),
+            bytes
+        );
     }
 }
 
