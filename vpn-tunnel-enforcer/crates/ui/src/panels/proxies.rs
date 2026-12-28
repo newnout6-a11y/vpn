@@ -497,3 +497,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod dom;
