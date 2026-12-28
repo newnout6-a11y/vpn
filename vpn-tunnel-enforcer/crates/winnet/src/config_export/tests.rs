@@ -56,7 +56,7 @@ fn paths_are_checked_before_any_filesystem_or_provider_lookup() {
 #[test]
 fn rename_record_replaces_existing_and_counts_utf16_bytes() {
     let full = r"\\?\Volume{00000000-0000-0000-0000-000000000000}\Users\ключ 🔑.json";
-    let target = Rename::new(full).unwrap();
+    let target = Rename::new(full, true).unwrap();
     // SAFETY: `Rename::new` initialized the `FILE_RENAME_INFO` header and UTF-16 buffer.
     let (flags, root, bytes, text) = unsafe {
         let info = &*target.as_ptr().cast::<FILE_RENAME_INFO>();
@@ -79,8 +79,28 @@ fn rename_record_replaces_existing_and_counts_utf16_bytes() {
     assert!(root.is_invalid());
     assert_eq!(bytes as usize, full.encode_utf16().count() * 2);
     assert_eq!(text, full);
-    assert!(Rename::new("").is_err());
-    assert!(Rename::new(&"x".repeat(32_761)).is_err());
+    assert!(Rename::new("", false).is_err());
+    assert!(Rename::new(&"x".repeat(32_761), false).is_err());
+}
+
+#[test]
+fn create_only_rename_cannot_overwrite_a_file_that_won_the_last_race() {
+    let dir = TempDir::new("last-race");
+    let path = dir.0.join("export.json");
+    let dest = Destination::parse(&path).unwrap();
+    let parent = Parent::open(&dest, &|| false).unwrap();
+    let mut stage = Stage::new(&parent, None).unwrap();
+    stage.file.write_all(b"new").unwrap();
+    stage.delete_on_close(false).unwrap();
+    let target = Rename::new(&format!("{}{}", parent.prefix, dest.leaf), false).unwrap();
+    assert!(parent.existing_target(dest.leaf).unwrap().is_none());
+    fs::write(&path, b"other file").unwrap();
+    assert_eq!(
+        stage.publish(&target).unwrap_err().kind,
+        ErrorKind::Conflict
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"other file");
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
 }
 
 #[test]
@@ -197,6 +217,37 @@ fn save_publishes_and_replaces_regular_files_and_refuses_directories() {
         .collect();
     assert_eq!(entries.len(), 2, "no leftover .tmp files: {entries:?}");
     assert_eq!(fs::read(&path).unwrap(), b"redacted-v3");
+}
+
+#[test]
+fn staging_never_replaces_a_new_or_changed_destination() {
+    for existing in [false, true] {
+        let dir = TempDir::new("changed");
+        let path = dir.0.join("export.json");
+        if existing {
+            fs::write(&path, b"original").unwrap();
+        }
+        let changed = Cell::new(false);
+        let result = save(&path, b"ours", true, || {
+            // A second writer publishes while our cancellable write is in flight.
+            if !changed.get()
+                && fs::read_dir(&dir.0).unwrap().any(|e| {
+                    e.unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".vpnte-export-")
+                })
+            {
+                fs::write(&path, b"somebody else's work").unwrap();
+                changed.set(true);
+            }
+            false
+        });
+        assert!(changed.get(), "test reached staging");
+        assert_eq!(result.unwrap_err().kind, ErrorKind::Conflict);
+        assert_eq!(fs::read(&path).unwrap(), b"somebody else's work");
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
 }
 
 /// Native NTFS acceptance gate kept for the disposable Windows guest script.

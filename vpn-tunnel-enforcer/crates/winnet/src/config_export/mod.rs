@@ -56,6 +56,7 @@ pub fn save(
     }
     let dest = Destination::parse(path)?;
     let parent = Parent::open(&dest, &cancelled)?;
+    let previous = parent.existing_target(dest.leaf)?;
     let private_user = if with_secrets && parent.persistent_acls {
         Some(crate::single_instance::user_sid().map_err(|_| unsafe_path())?)
     } else {
@@ -66,13 +67,20 @@ pub fn save(
     emit(&mut stage.file, data, &cancelled)?;
     stage.file.sync_all().map_err(|_| write_failed())?;
     parent.verify(&cancelled)?;
-    parent.verify_existing_target(dest.leaf)?;
     // NTFS can discount a pending-delete link. Recheck the complete, synced
     // file only after clearing that flag, with rollback still armed on Drop.
     stage.delete_on_close(false)?;
     stage.verify(&parent, private_user.as_deref(), data.len())?;
-    let target = Rename::new(&format!("{}{}", parent.prefix, dest.leaf))?;
+    let target = Rename::new(
+        &format!("{}{}", parent.prefix, dest.leaf),
+        previous.is_some(),
+    )?;
     check(&cancelled)?;
+    if parent.existing_target(dest.leaf)? != previous {
+        return Err(AppError::conflict(Msg::new(
+            "winnet.configExport.chooseAnother",
+        )));
+    }
     stage.publish(&target)
 }
 
@@ -236,7 +244,7 @@ const _: () = {
 };
 
 impl Rename {
-    fn new(full_path: &str) -> AppResult<Self> {
+    fn new(full_path: &str, replace: bool) -> AppResult<Self> {
         let units: Vec<u16> = full_path.encode_utf16().collect();
         if units.is_empty() || units.len() > 32_760 {
             return Err(unsafe_path());
@@ -249,10 +257,11 @@ impl Rename {
         // and allocated for at least `total` bytes covering header + UTF-16 + NUL.
         unsafe {
             let info = base.cast::<FILE_RENAME_INFO>();
-            // `Flags: 1` sets `ReplaceIfExists = TRUE` (byte 0 = 1) while
-            // zero-initializing the rest of the 32-bit union. The Save dialog
-            // already prompted via `FOS_OVERWRITEPROMPT`.
-            (*info).Anonymous = FILE_RENAME_INFO_0 { Flags: 1 };
+            // The dialog may have confirmed an existing file. A new path must
+            // remain create-only even if another writer wins the final race.
+            (*info).Anonymous = FILE_RENAME_INFO_0 {
+                Flags: u32::from(replace),
+            };
             (*info).RootDirectory = HANDLE::default();
             (*info).FileNameLength = name_bytes as u32;
             std::ptr::copy_nonoverlapping(

@@ -6,8 +6,10 @@ use std::fs::File;
 use std::os::windows::io::FromRawHandle;
 use std::path::Path;
 
-use vpnte_base::AppResult;
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HANDLE};
+use vpnte_base::{AppError, AppResult, Msg};
+use windows::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, HANDLE,
+};
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ADD_FILE, FILE_ATTRIBUTE_DEVICE,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
@@ -276,10 +278,12 @@ impl<'a> Parent<'a> {
         Ok(())
     }
 
-    /// If the target leaf already exists, confirm it is an ordinary file on the
-    /// same volume — never a directory, symlink, or junction — before allowing
-    /// atomic replacement.
-    pub(super) fn verify_existing_target(&self, leaf: &str) -> AppResult<()> {
+    /// Only an ordinary file on this volume can be replaced. Remember its
+    /// identity and metadata across staging, ignoring reads by other programs.
+    pub(super) fn existing_target(
+        &self,
+        leaf: &str,
+    ) -> AppResult<Option<BY_HANDLE_FILE_INFORMATION>> {
         let path = HSTRING::from(format!("{}{leaf}", self.prefix));
         // SAFETY: validated prefix + leaf; `OPEN_REPARSE_POINT` inspects the
         // target itself without following a symlink or junction.
@@ -299,14 +303,20 @@ impl<'a> Parent<'a> {
                 if err.code() == ERROR_FILE_NOT_FOUND.to_hresult()
                     || err.code() == ERROR_PATH_NOT_FOUND.to_hresult() =>
             {
-                return Ok(());
+                return Ok(None);
+            }
+            Err(err) if err.code() == ERROR_SHARING_VIOLATION.to_hresult() => {
+                return Err(AppError::conflict(Msg::new(
+                    "winnet.configExport.chooseAnother",
+                )));
             }
             Err(_) => return Err(unsafe_path()),
         };
         // SAFETY: fresh handle owned solely by this temporary `File`.
         let file = unsafe { File::from_raw_handle(h.0) };
-        info(handle(&file), self.serial, false)?;
-        Ok(())
+        let mut meta = info(handle(&file), self.serial, false)?;
+        meta.ftLastAccessTime = Default::default();
+        Ok(Some(meta))
     }
 
     pub(super) fn verify_file(&self, h: HANDLE, len: usize) -> AppResult<()> {

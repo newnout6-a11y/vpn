@@ -91,6 +91,8 @@ names and remote shares are rejected. The new file is written, flushed,
 rechecked and atomically renamed by its original handle (`ReplaceIfExists = TRUE`
 for an existing regular file once confirmed in the Save dialog; directories and
 symlinks at the target leaf are refused, and locked targets return `Conflict`).
+An absent destination is always create-only. For an existing file, the identity,
+size and write metadata are compared again after staging; a change means `Conflict`.
 The last cancellation check precedes that rename; a successful commit wins a
 race with cancellation. No path, private content or OS error text goes into a
 message. The disposable-guest test
