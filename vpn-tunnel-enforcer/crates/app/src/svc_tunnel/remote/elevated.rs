@@ -1,8 +1,8 @@
 //! Elevated end to end (CI's disposable elevated runner: `-- --ignored elevated_remote`): the
 //! app's remote runtime starts a TUN session through the installed helper service against a
 //! loopback upstream (a helper sing-box mixed proxy), stops it, and the service is uninstalled.
-//! The service exe comes from this build's target folder (CI builds it in the step before); skips
-//! quietly when not elevated or when the exe or the engines are missing.
+//! The service exe comes from this build's target folder (CI builds it in the step before).
+//! These tests are opt-in. Once requested they must not pass without a session.
 //!
 //! The second test runs the session from an UNELEVATED child (this test binary again, with the
 //! LUA token of `tests/common`), as the app runs on the owner's PC: the elevated session alone
@@ -83,23 +83,17 @@ struct Bench {
     port: u16,
 }
 
-/// Installs this build's service and starts the upstream; `None` (said why) when the test
-/// cannot run here.
-async fn bench(name: &str) -> Option<Bench> {
-    if !vpnte_winnet::elevation::is_elevated() {
-        eprintln!("skipped: the process is not elevated");
-        return None;
-    }
-    let (Some(built), Ok(resources)) = (built_service(), std::fs::canonicalize(RESOURCES)) else {
-        eprintln!("skipped: vpnte-service.exe or the resources are missing");
-        return None;
-    };
+/// Installs this build's service and starts the upstream on a disposable runner.
+async fn bench(name: &str) -> Bench {
+    assert!(
+        vpnte_winnet::elevation::is_elevated(),
+        "requires an elevated disposable runner"
+    );
+    let built = built_service().expect("build vpnte-service before the app session tests");
+    let resources = std::fs::canonicalize(RESOURCES).expect("engine resources");
     let text = resources.to_string_lossy().into_owned();
     let resources = PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text));
-    if !resources.join("sing-box.exe").exists() {
-        eprintln!("skipped: engine binaries missing under {RESOURCES}");
-        return None;
-    }
+    assert!(resources.join("sing-box.exe").is_file(), "missing sing-box");
     let app = TempDir::new(name);
     let exe = app.0.join("vpnte-service.exe");
     std::fs::copy(&built, &exe).expect("copy the service build");
@@ -118,13 +112,13 @@ async fn bench(name: &str) -> Option<Bench> {
         .wait_ready(Duration::from_secs(20), &CancellationToken::new())
         .await
         .expect("helper ready");
-    Some(Bench {
+    Bench {
         _helper: helper,
         _uninstall: uninstall,
         _real: real,
         app,
         port,
-    })
+    }
 }
 
 fn request(port: u16) -> StartRequest {
@@ -168,9 +162,7 @@ async fn tun_session(dir: &Path, port: u16) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs elevation"]
 async fn elevated_remote_tun_session_through_the_installed_service() {
-    let Some(bench) = bench("remote-e2e").await else {
-        return;
-    };
+    let bench = bench("remote-e2e").await;
     tun_session(&bench.app.0, bench.port).await;
 }
 
@@ -179,9 +171,7 @@ async fn elevated_remote_tun_session_through_the_installed_service() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs elevation"]
 async fn elevated_remote_tun_session_from_an_unelevated_app() {
-    let Some(bench) = bench("remote-e2e-lua").await else {
-        return;
-    };
+    let bench = bench("remote-e2e-lua").await;
     let report = bench.app.0.join("child-report.txt");
     let exe = std::env::current_exe().expect("this test binary");
     let port = bench.port.to_string();
@@ -197,10 +187,9 @@ async fn elevated_remote_tun_session_from_an_unelevated_app() {
     let said = std::fs::read_to_string(&report).unwrap_or_default();
     eprintln!("unelevated child: exit {code:?}, report: {said}");
     assert_eq!(code, Some(0), "the unelevated app's session: {said}");
-    assert!(
-        said.starts_with("ok") || said.starts_with("skipped"),
-        "{said}"
-    );
+    // A non-interactive logon, missing report or partial write is not evidence
+    // that an ordinary desktop user can start and stop a tunnel.
+    assert_eq!(said, "ok", "no completed unelevated session");
 }
 
 /// Not a test on its own: the unelevated app of `…_from_an_unelevated_app` (without its port it
