@@ -523,6 +523,11 @@ async fn finish(runtime: &TunnelHandle, protection: &Arc<Protection>, exe: &Path
     tracing::info!("service stopped");
 }
 
+// These tests use the single-user resolver. Forgetting its owner must not
+// race another test moving that owner's active names into the recent cache.
+#[cfg(test)]
+pub(crate) static RESOLVER_SESSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -579,6 +584,7 @@ mod tests {
     /// the follow.
     #[tokio::test]
     async fn a_stopped_session_leaves_its_names_recent() {
+        let _session = RESOLVER_SESSION.lock().await;
         let name = "svc-end.s3-09.invalid";
         let (tx, rx) = watch::channel(TunStatus {
             running: true,
