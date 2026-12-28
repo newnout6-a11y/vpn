@@ -114,18 +114,27 @@ async fn a_verified_engine_is_what_the_next_start_runs() {
         .expect("the bundled version from the feed");
 }
 
-/// A version folder that fails the vetting is not run: the bundled file is.
+/// AT-06-003: neither a rejected folder nor a rejected exe can satisfy the
+/// release gate, even when the downloaded version and signature match.
 #[tokio::test]
 async fn an_untrusted_version_folder_is_not_run() {
     let s = setup();
     s.install(above(1)).await.expect("installed");
-    let refused = over(&s.install_dir(), s.key.keys(), |_| {
-        Some("a user may write here".into())
-    });
-    assert_eq!(
-        refused.exes().borrow().singbox,
-        s.install_dir().join("sing-box.exe")
-    );
+    let feed = s.feed(above(1), SERIES).0;
+    let checks: [fn(&Path) -> Option<String>; 2] = [
+        |p| p.is_dir().then(|| "untrusted folder".into()),
+        |p| p.is_file().then(|| "untrusted executable".into()),
+    ];
+    for vet in checks {
+        let refused = over(&s.install_dir(), s.key.keys(), vet);
+        assert_eq!(
+            refused.exes().borrow().singbox,
+            s.install_dir().join("sing-box.exe")
+        );
+        // This fixture's bundled files are from an older release, not pinned.
+        assert_eq!(refused.current(SINGBOX), None);
+        assert_eq!(refused.wanted(&feed).len(), 1);
+    }
 }
 
 /// Three failed starts in a row that ran the fresh version: the next start runs the previous

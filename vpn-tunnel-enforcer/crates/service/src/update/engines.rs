@@ -17,7 +17,7 @@ use vpnte_tunnel::runtime::{EngineExes, EngineStarts, Started};
 use vpnte_update::download::{Verified, sha256_of};
 use vpnte_update::feed::{EngineEntry, Feed};
 use vpnte_update::policy::{self, SINGBOX, XRAY, bundled_version, engine_allowed};
-use vpnte_update::store::{EngineStore, InstallError, Installed, Origin, exe_name};
+use vpnte_update::store::{EngineStore, InstallError, Installed, Origin, Resolved, exe_name};
 use vpnte_update::version::Version;
 
 use super::checks::{Checks, Dyn};
@@ -90,33 +90,38 @@ impl ServiceEngines {
 
     fn resolve(&self) -> EngineExes {
         EngineExes {
-            singbox: self.exe(SINGBOX),
-            xray: self.exe(XRAY),
+            singbox: self.runnable(SINGBOX).exe,
+            xray: self.runnable(XRAY).exe,
         }
     }
 
     /// A downloaded version only from a folder users cannot change (it is created inside the
     /// admin-only install folder; checked anyway, as the install folder is at every start);
     /// otherwise the bundled file.
-    fn exe(&self, id: &str) -> PathBuf {
+    fn runnable(&self, id: &str) -> Resolved {
         let resolved = self.store.resolve(id);
-        if let Origin::Downloaded { version, .. } = resolved.origin {
-            let dir = resolved.exe.parent().unwrap_or(Path::new(""));
-            let fault = [dir, resolved.exe.as_path()].into_iter().find_map(self.vet);
-            match fault {
-                None => return resolved.exe,
-                Some(reason) => {
-                    tracing::error!(engine = id, %version, %reason, "downloaded engine not used")
-                }
-            }
+        if let Origin::Downloaded { version, .. } = resolved.origin
+            && let Some(reason) = self.rejection(&resolved.exe)
+        {
+            tracing::error!(engine = id, %version, %reason, "downloaded engine not used");
+            return Resolved {
+                exe: self.install.join(exe_name(id).unwrap_or_default()),
+                origin: Origin::Bundled,
+            };
         }
-        self.install.join(exe_name(id).unwrap_or_default())
+        resolved
+    }
+
+    fn rejection(&self, exe: &Path) -> Option<String> {
+        [exe.parent().unwrap_or(Path::new("")), exe]
+            .into_iter()
+            .find_map(self.vet)
     }
 
     /// The version Tunnel mode runs for `id`: the downloaded one, else the bundled one while its
     /// files match this build's pins (after an exe swap they are the previous release's).
     pub(crate) fn current(&self, id: &str) -> Option<Version> {
-        match self.store.resolve(id).origin {
+        match self.runnable(id).origin {
             Origin::Downloaded { version, .. } => Some(version),
             Origin::Bundled => bundled_version(id).filter(|_| self.bundled_pinned(id)),
         }
@@ -241,12 +246,7 @@ impl ServiceEngines {
     fn fallback_runs(&self, id: &str) -> bool {
         let fallback = self.store.fallback(id);
         match fallback.origin {
-            Origin::Downloaded { .. } => {
-                let dir = fallback.exe.parent().unwrap_or(Path::new(""));
-                [dir, fallback.exe.as_path()]
-                    .into_iter()
-                    .all(|p| (self.vet)(p).is_none())
-            }
+            Origin::Downloaded { .. } => self.rejection(&fallback.exe).is_none(),
             Origin::Bundled => self.bundled_pinned(id),
         }
     }
