@@ -1,0 +1,15 @@
+{
+  "core": {
+    "transfer": {
+      "format": "The configuration file is invalid or contains a malformed section.",
+      "version": "Choose a version 2.0 configuration file.",
+      "empty": "The file contains no supported configuration sections.",
+      "large": "The configuration file must not exceed 16 MiB.",
+      "changed": "The file changed while being read. Choose it again.",
+      "read": "The configuration file could not be read.",
+      "stale": "Settings changed after the preview. Open the file again.",
+      "write": "Could not save all selected settings. Changes were cancelled.",
+      "recovery": "An interrupted import could not be fully rolled back. The recovery record has been kept. Check data folder access and restart the app."
+    }
+  }
+}

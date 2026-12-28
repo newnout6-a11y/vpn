@@ -1,0 +1,18 @@
+{
+  "libwine.deb": {
+    "path": "pool/main/w/wine/libwine_11.0~repack-1_amd64.deb",
+    "sha256": "58a0efcce6fdf144a15cc32c02dd884aaaa32dc56f945f0fc7edbf9cd319d1fc"
+  },
+  "libz-mingw-w64.deb": {
+    "path": "pool/main/libz/libz-mingw-w64/libz-mingw-w64_1.4+dfsg-1_all.deb",
+    "sha256": "706dfa82ebb730e29e0edc5754f45144e18c66d32682f53143c9934080ce5879"
+  },
+  "wine-common.deb": {
+    "path": "pool/main/w/wine/wine-common_11.0~repack-1_all.deb",
+    "sha256": "fec402f9b88110d06ae3b8d57684a4d3c682ea200fad219f0b8c1b8a450ffc5e"
+  },
+  "wine64.deb": {
+    "path": "pool/main/w/wine/wine64_11.0~repack-1_amd64.deb",
+    "sha256": "4dac0617f677c3fa677aee013cc7ecb545ef9ca8cc277c3a7f79755e2018c786"
+  }
+}

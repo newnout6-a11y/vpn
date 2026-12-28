@@ -71,3 +71,51 @@ test('automatic restoration also cancels the counter before the next cut', () =>
   h.advance(90)
   assert.equal(h.blocked(), 6)
 })
+
+// Drive the page's own example button, mode switch and input handlers, without a browser or network.
+test('the DNS example and port 53 agree in both routing modes', () => {
+  const begin = source.indexOf('  function initRouting()')
+  const finish = source.indexOf('  function initParallax()', begin)
+  assert.ok(begin >= 0 && finish > begin)
+  const element = () => {
+    const classes = new Set()
+    const events = {}
+    return {
+      classes, events, dataset: {}, pressed: 'false',
+      addEventListener(name, fn) { events[name] = fn },
+      getAttribute() { return this.pressed },
+      setAttribute(_name, value) { this.pressed = value },
+      classList: { add: name => classes.add(name), remove: (...names) => names.forEach(name => classes.delete(name)) }
+    }
+  }
+  const elements = new Map()
+  const $ = key => {
+    if (!elements.has(key)) elements.set(key, element())
+    return elements.get(key)
+  }
+  const sample = element()
+  const page = readFileSync(new URL('../src/pages/index.html', import.meta.url), 'utf8')
+  sample.dataset.rtSample = page.match(/data-rt-sample="(dns:[^"]+)"/)[1]
+  let rows
+  const $$ = key => key === '[data-rt-sample]' ? [sample] :
+    rows ??= Array.from($('#rt-rules').innerHTML.matchAll(/data-id="([^"]+)"/g), m => ({ ...element(), id: m[1] }))
+  vm.runInNewContext(source.slice(begin, finish) + '\ninitRouting()', { $, $$, ICON: {}, reduce: true })
+  const hit = () => rows.find(row => row.classes.has('is-hit'))?.id ?? $('#rt-verdict').dataset.v
+  const type = value => {
+    const input = $('#rt-input')
+    input.value = value
+    input.events.input()
+    return hit()
+  }
+  sample.events.click()
+  assert.equal(hit(), 'direct')
+  assert.equal(type('example.com:53'), 'direct')
+  $('#rt-tun').events.click()
+  assert.equal(hit(), 'dns')
+  sample.events.click()
+  assert.equal(hit(), 'dns')
+  assert.equal(type('DNS://example.com'), 'dns')
+  assert.equal(type('dns:192.168.1.1'), 'dns')
+  assert.equal(type('[2001:db8::1]:443'), 'ipv6')
+  assert.equal(type('dns:[2001:db8::1]'), 'ipv6')
+})

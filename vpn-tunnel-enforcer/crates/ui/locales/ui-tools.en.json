@@ -1,0 +1,170 @@
+{
+  "ui": {
+    "availability": {
+      "description": "Paste a link: the app checks it through the protection and directly, and tells you whether this site needs the VPN.",
+      "ms": "{{n}} ms",
+      "ago": {
+        "seconds": "{{n}} s ago",
+        "minutes": "{{n}} min ago",
+        "hours": "{{n}} h ago",
+        "days": "{{n}} d ago"
+      },
+      "check": {
+        "title": "Check a link",
+        "label": "Link to check",
+        "placeholder": "https://youtube.com or just youtube.com",
+        "run": "Check",
+        "running": "Checking…",
+        "blank": "Enter a link, for example youtube.com or https://www.instagram.com",
+        "invalid": "Enter a URL like example.com or https://example.com/path (HTTP and HTTPS are supported).",
+        "tunnelOff": "Protection is off. Only the current path without VPN is checked. To compare with protection, turn it on on the dashboard and check again."
+      },
+      "result": {
+        "title": "Result",
+        "for": "Result for {{url}}"
+      },
+      "verdict": {
+        "worksBoth": "Works either way",
+        "worksOnlyWithVpn": "Needs VPN",
+        "worksOnlyWithoutVpn": "Only without VPN",
+        "blockedEverywhere": "Not responding",
+        "authRequired": "Sign-in required",
+        "unknown": "Inconclusive"
+      },
+      "path": {
+        "protected": "Through protection (VPN)",
+        "direct": "Without protection (direct)",
+        "noData": "No data.",
+        "tunnelWasOff": "Protection was off during the check.",
+        "noDirect": "No data for the direct path.",
+        "full": "full probe",
+        "httpOnly": "HTTP only",
+        "opens": "Opens",
+        "geoBlock": "Geo block",
+        "notMeasured": "Not measured",
+        "fails": "Does not open",
+        "geoBlocked": "The network lets it through, but the site itself is closed to this region.",
+        "where": "Where",
+        "dnsSuspicious": "suspicious: {{ip}}",
+        "dnsFailed": "not resolved",
+        "tcpOk": "connection open",
+        "tcpFailed": "did not open",
+        "tlsFailed": "handshake failed",
+        "httpNone": "no response"
+      },
+      "routing": {
+        "title": "Routing check",
+        "run": "Check",
+        "running": "Checking…",
+        "description": "Compares the IP seen through the VPN with the IP seen directly. Different addresses mean the tunnel really separates the traffic. With the Smart RU mode on, it also checks that Russian sites see your real address.",
+        "tunnelOff": "Turn protection on to check the routing.",
+        "viaVpn": "Through VPN:",
+        "direct": "Direct:",
+        "ruSite": "Russian site sees:",
+        "verdict": {
+          "ok": "Works",
+          "partial": "Partly",
+          "leak": "Leak",
+          "tunnelOff": "Protection off",
+          "inconclusive": "Not measured"
+        }
+      },
+      "history": {
+        "title": "Recent checks",
+        "clear": "Clear history",
+        "empty": "No history yet."
+      }
+    },
+    "speedTest": {
+      "time": "Time",
+      "server": "Server · profile",
+      "noResult": "No results yet: run a test.",
+      "uploadMissing": "The upload could not be measured.",
+      "estimate": "A short estimate: the test's data limit ran out before the rate settled.",
+      "plainHttp": "The download was measured over plain HTTP: the HTTPS test servers did not answer.",
+      "egressDirect": "The test reached the internet from your real address, bypassing the tunnel, so these figures do not describe the VPN.",
+      "egressNotChecked": "The exit IP was not checked during the test: it is unknown whether the measurement went through the tunnel.",
+      "egressSeen": "(test IP: {{ip}})",
+      "markChanged": "other IP",
+      "markDirect": "bypassed VPN",
+      "markNotChecked": "IP not checked",
+      "months": "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec",
+      "dateTime": "{{month}} {{day}}, {{time}}",
+      "about": "Latency, download and upload. The result is the steady rate once the streams are up to speed; latency is the median of repeated requests on an open connection.",
+      "path": {
+        "tunnel": "through the tunnel",
+        "proxy": "through the app's proxy",
+        "direct": "direct, without the VPN",
+        "otherVpn": "through another VPN"
+      },
+      "pathShort": {
+        "tunnel": "tunnel",
+        "proxy": "proxy",
+        "direct": "direct",
+        "otherVpn": "other VPN"
+      },
+      "pathColumn": "Path",
+      "next": {
+        "tunnel": "The test will go through the tunnel, server {{profile}}.",
+        "tunnelAnon": "The test will go through the tunnel.",
+        "proxy": "The test will go through the app's proxy, server {{profile}}.",
+        "proxyAnon": "The test will go through the app's proxy.",
+        "direct": "The VPN is not connected: the test will measure your line directly.",
+        "otherVpn": "The VPN is not connected and traffic goes through another VPN: the test will measure that VPN."
+      },
+      "live": {
+        "connecting": "Connecting to {{server}}…",
+        "latency": "Latency to {{server}}: {{ms}} ms, jitter {{jitter}} ms · samples: {{n}}",
+        "latencyFirst": "Latency to {{server}}: {{ms}} ms · samples: {{n}}",
+        "slot": "Next connection to the server in {{seconds}} s",
+        "download": "Download from {{server}} · {{mbps}} Mbit/s · streams: {{streams}} · {{data}} · {{seconds}} s",
+        "upload": "Upload to {{server}} · {{mbps}} Mbit/s · streams: {{streams}} · {{data}} · {{seconds}} s"
+      },
+      "method": {
+        "jitter": "latency jitter {{ms}} ms",
+        "streams": "streams: {{down}} down, {{up}} up",
+        "streamsDown": "download streams: {{down}}",
+        "connections": "connections: {{n}}",
+        "estimateDown": "download is a short estimate",
+        "estimateUp": "upload is a short estimate",
+        "estimateBoth": "download and upload are short estimates",
+        "data": "{{data}} used"
+      },
+      "jitter": "± {{ms}} ms",
+      "markPlainHttp": "over HTTP"
+    },
+    "tools": {
+      "demo": {
+        "badUrl": "Only HTTP and HTTPS links are supported.",
+        "routing": {
+          "ok": "The tunnel works: {{vpn}} is seen through the VPN, {{direct}} directly. The external address really changes.",
+          "okSmart": "Everything works as it should: foreign sites go through the VPN ({{vpn}}) and Russian sites go directly with your real IP ({{direct}}). The Smart RU mode really splits the traffic.",
+          "partial": "The tunnel works, but the Russian host went out through the VPN ({{ru}}) instead of directly ({{direct}}). The Russian domain lists may still be downloading; check again in a minute.",
+          "leak": "The same IP ({{vpn}}) is seen through the VPN and directly. The tunnel does not change the external address: this is a leak, or the proxy goes direct.",
+          "tunnelOff": "Protection is off: there is no routing to check.",
+          "inconclusive": "Could not measure both IPs (some echo servers did not answer). Check again."
+        },
+        "msg": {
+          "dns": "The name does not resolve to an IP.",
+          "tcp": "The TCP connection did not open: connection timed out.",
+          "tls": "The TLS handshake failed: connection reset. Possibly DPI blocking by SNI.",
+          "geo": "The site loaded but refused access for your region (geo block) (block text on a short page).",
+          "timeout": "The HTTP request returned no meaningful answer: connection timed out.",
+          "reset": "The HTTP request returned no meaningful answer: connection reset."
+        },
+        "reco": {
+          "both": "Your provider does not block the site (the network works). If the site still fails or says «Not supported in your country», it refuses access from Russia itself; turn the VPN on in that case.",
+          "onlyVpn": "The site works only through the VPN: your provider blocks it directly. Keep protection on.",
+          "onlyDirect": "The site works only without the VPN (typical for Russian services). Add it to the exceptions or turn protection off for a while.",
+          "geo": "The site itself blocks access from your region (content «not available in your country») although the network does not cut it. It opens through the VPN; keep protection on.",
+          "blocked": "The site answers neither through the VPN nor directly. It may be down right now or blocked by content (not by network); try another server.",
+          "auth": "The site answers but asks for a sign-in or refuses by IP: availability is not confirmed.",
+          "directOnly": "Your provider does not block the site (the network works). If the site still fails or says «Not supported in your country», it refuses access by IP itself; turn the VPN on.",
+          "directFailed": "The direct path fails, but the VPN path is not measured yet. Turn the VPN on and check again."
+        },
+        "historyError": "The history file is damaged and was not read.",
+        "hold": "The VPN is reconnecting: you can run the test once it is connected."
+      }
+    }
+  }
+}

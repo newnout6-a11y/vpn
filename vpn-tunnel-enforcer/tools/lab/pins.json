@@ -1,0 +1,70 @@
+{
+  "busybox-static.deb": {
+    "path": "pool/main/b/busybox/busybox-static_1.37.0-6+b9_amd64.deb",
+    "sha256": "598a3fd92bdafc34cd81196b2952ad36e910e47a4ecf162f8ce5e8e262598e53"
+  },
+  "iproute2.deb": {
+    "path": "pool/main/i/iproute2/iproute2_6.15.0-1_amd64.deb",
+    "sha256": "7b2dcade4a83ded723fcab21c5a53c47f29352c9c5e1661a089a1e481b3fb48a"
+  },
+  "libaio1t64.deb": {
+    "path": "pool/main/liba/libaio/libaio1t64_0.3.113-8+b1_amd64.deb",
+    "sha256": "490c8a2d116001a5f3b0a6d7a7aabf6a7b629366590dc5c3f75b078e931dd129"
+  },
+  "libcapstone5.deb": {
+    "path": "pool/main/c/capstone/libcapstone5_5.0.7-1~deb13u1_amd64.deb",
+    "sha256": "775187a7be26bb0b076d1979a02163b943dbc13eb4adb0efc503223a03c75422"
+  },
+  "libdaxctl1.deb": {
+    "path": "pool/main/n/ndctl/libdaxctl1_81-1_amd64.deb",
+    "sha256": "6296eb5c976743ba0defb7a061ef081238ca072cf569c6bb96fd3f9095c58a30"
+  },
+  "libfdt1.deb": {
+    "path": "pool/main/d/device-tree-compiler/libfdt1_1.7.2-2+b1_amd64.deb",
+    "sha256": "8e37034d7864807ae2063efcc82fc79aad59069546212e6e0908ed67f9f7e107"
+  },
+  "libndctl6.deb": {
+    "path": "pool/main/n/ndctl/libndctl6_81-1_amd64.deb",
+    "sha256": "fe60a05d42e61cb9f49a90b872aa5ca569363b13459ee0d405243c37a7de7c93"
+  },
+  "libpcap0.8t64.deb": {
+    "path": "pool/main/libp/libpcap/libpcap0.8t64_1.10.5-2_amd64.deb",
+    "sha256": "6a756d536a5b0cd3ef92f19ff9f22ed80c66baadbc0fe55d599f4aa0c27d3f86"
+  },
+  "libpmem1.deb": {
+    "path": "pool/main/p/pmdk/libpmem1_1.13.1-1.1+b1_amd64.deb",
+    "sha256": "7d972d6958e915ce602e4b90debc6b4b91a01dfea1fe003d0b013756e7d9d863"
+  },
+  "libslirp0.deb": {
+    "path": "pool/main/libs/libslirp/libslirp0_4.8.0-1+deb13u1_amd64.deb",
+    "sha256": "6125698173f8be0d0de01ff897a0df3c5e50fb09f70238b26dd6574aaa0934e1"
+  },
+  "liburing2.deb": {
+    "path": "pool/main/libu/liburing/liburing2_2.9-1_amd64.deb",
+    "sha256": "4b589c00c7a51172aace2cb2fb3d3ff32daf86c644023126dcfcaa840cc941ea"
+  },
+  "libvdeplug2t64.deb": {
+    "path": "pool/main/v/vdeplug4/libvdeplug2t64_4.0.1-5.1+b1_amd64.deb",
+    "sha256": "01291e2c8e28e91eac6b59c983a3a44e29ad0ddb8622699fbb84cbd5f26334a4"
+  },
+  "linux-image-6.12.117+deb13-cloud-amd64.deb": {
+    "path": "pool/main/l/linux-signed-amd64/linux-image-6.12.117+deb13-cloud-amd64_6.12.117-1_amd64.deb",
+    "sha256": "e9893e5295d0549b8852611f12a4b8b5f6cc4b8128dcc2086b9847793b904ab7"
+  },
+  "qemu-system-data.deb": {
+    "path": "pool/main/q/qemu/qemu-system-data_10.0.13+ds-0+deb13u1_all.deb",
+    "sha256": "a0e03c526cc09d4c2ab20aa19a8c12e916cdc49a170acb16a6563c28f70eafd3"
+  },
+  "qemu-system-x86.deb": {
+    "path": "pool/main/q/qemu/qemu-system-x86_10.0.13+ds-0+deb13u1_amd64.deb",
+    "sha256": "5e841d0723a657fd8bc2e9e1a085d24f47fcb3e4a0f94762e6c38b429f22fbb1"
+  },
+  "seabios.deb": {
+    "path": "pool/main/s/seabios/seabios_1.16.3-2_all.deb",
+    "sha256": "2b590534250b940f43222eeab9a8f57f337a9d9a73fc412a43ab8cd07a7e56f6"
+  },
+  "tcpdump.deb": {
+    "path": "pool/main/t/tcpdump/tcpdump_4.99.5-2_amd64.deb",
+    "sha256": "c35a180eb0ee118976c4648473de0beb36788dc2ec6986ab880722f5a9868ba6"
+  }
+}
