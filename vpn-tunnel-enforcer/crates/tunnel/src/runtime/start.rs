@@ -1110,7 +1110,9 @@ fn go_duration(text: &str) -> Option<Duration> {
             "h" => value * 3600.0,
             _ => return None,
         };
-        total += Duration::try_from_secs_f64(seconds).ok()?;
+        // A provider can supply several individually representable terms whose
+        // sum overflows before settle_of gets a chance to cap it.
+        total = total.checked_add(Duration::try_from_secs_f64(seconds).ok()?)?;
         rest = &rest[unit..];
     }
     Some(total).filter(|d| !d.is_zero())
@@ -1491,6 +1493,7 @@ mod settle_tests {
         let cases = [
             ("5s", Some(5_000)),
             ("1m30s", Some(90_000)),
+            ("2s500ms", Some(2_500)),
             ("500ms", Some(500)),
             ("2.5s", Some(2_500)),
             ("", None),
@@ -1502,6 +1505,16 @@ mod settle_tests {
             let got = go_duration(text).map(|d| u64::try_from(d.as_millis()).unwrap());
             assert_eq!(got, want, "{text}");
         }
+    }
+
+    #[test]
+    fn an_overflowing_provider_timeout_uses_the_default_settle_window() {
+        let timeout = "10000000000000000000s10000000000000000000s";
+        assert_eq!(go_duration(timeout), None);
+        let entry = json!({"balancerTag": "vpnte-balancer:b"});
+        let burst = json!({"pingConfig": {"timeout": timeout}});
+        let default = settle_of(&graph(entry.clone(), None));
+        assert_eq!(settle_of(&graph(entry, Some(burst))), default);
     }
 
     /// Lab live-7 F1: a balanced entry settles after the observatory's ping timeout (Xray's 5 s
