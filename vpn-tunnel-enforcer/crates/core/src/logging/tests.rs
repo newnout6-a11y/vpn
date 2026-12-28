@@ -347,11 +347,16 @@ fn a_checks_own_verdict_is_no_problem() {
             event_code = "health-check-summary",
             "health check: items need attention"
         );
-        tracing::warn!("a real warning");
+        tracing::info!("maintenance: auto-repair started");
+        tracing::info!(blocked = true, "maintenance: repair step finished");
+        tracing::warn!(step = "engines", "unknown process owner");
+        tracing::warn!(event_code = "auto-repair-summary", "repair needs attention");
+        tracing::error!(step = "filters", "filter removal failed");
+        tracing::error!(event_code = "auto-repair-summary", "repair failed");
     });
     let recent: Vec<String> = h.shared.recent().into_iter().map(|p| p.msg).collect();
-    assert_eq!(recent, ["a real warning"]);
-    assert_eq!(lines(&tmp).len(), 2, "both are written");
+    assert_eq!(recent, ["unknown process owner", "filter removal failed"]);
+    assert_eq!(lines(&tmp).len(), 7, "the full journal keeps every line");
 }
 
 /// §2.9 log viewer: a tail starts at a whole line; a missing file is reported, not an error.

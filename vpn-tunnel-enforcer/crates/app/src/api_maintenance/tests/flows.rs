@@ -136,7 +136,7 @@ async fn repair_is_refused_during_a_session() {
 
 /// NOADMIN §0 / AT-03-007: unelevated without the service, the two privileged steps are refused
 /// with their calm reason (never "done"; the filters are the service's, the old version's
-/// leftovers are not in this version) while our own stale engines are still swept, under the
+/// leftovers need an elevated app) while our own stale engines are still swept, under the
 /// resources dir only, sing-box first. The final view is the one published last.
 #[tokio::test]
 async fn unelevated_repair_refuses_privileged_steps_and_sweeps_engines() {
@@ -148,7 +148,7 @@ async fn unelevated_repair_refuses_privileged_steps_and_sweeps_engines() {
         view.steps[0],
         (RepairStep::Filters, StepState::Done(via_service))
     );
-    let not_here = StepOutcome::blocked(Msg::new("app.maintenance.repair.notInVersion"));
+    let not_here = StepOutcome::blocked(Msg::new("ui.maintenance.steps.legacyNeedsAdmin"));
     assert_eq!(
         view.steps[1],
         (RepairStep::Legacy, StepState::Done(not_here))

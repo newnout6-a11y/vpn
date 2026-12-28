@@ -2,8 +2,7 @@
 //! steps). Steps run in order, each independent of the others' outcome:
 //! 1. our WFP filters removed outside a session (through the helper service, or in this
 //!    elevated process; strict filters are kept),
-//! 2. the old version's network cleanup run again (elevated only: not in this version for the
-//!    app as the user runs it, and the helper service does not carry it),
+//! 2. the old version's network cleanup run again (elevated app only, not via the helper),
 //! 3. engines of ours that no session owns stopped (own processes: no elevation needed).
 //!
 //! A step this process may not run is `blocked` with the reason, never reported as done.
@@ -123,7 +122,7 @@ pub(crate) async fn run(shared: Arc<Shared>) -> AppResult<RepairView> {
         if !started {
             return Err(refused("app.maintenance.repair.running"));
         }
-        tracing::warn!("maintenance: auto-repair started");
+        tracing::info!("maintenance: auto-repair started");
         for step in RepairStep::ALL {
             set_step(&shared, step, StepState::Running);
             let outcome = match idle(&shared) {
@@ -131,12 +130,7 @@ pub(crate) async fn run(shared: Arc<Shared>) -> AppResult<RepairView> {
                 Err(err) => StepOutcome::blocked(err.user_msg()),
                 Ok(()) => run_step(&shared, step).await,
             };
-            tracing::info!(
-                step = step.id(),
-                success = outcome.success,
-                blocked = outcome.blocked,
-                "maintenance: repair step finished"
-            );
+            log_step(step, &outcome);
             set_step(&shared, step, StepState::Done(outcome));
         }
         shared.state.send_modify(|s| s.repair.running = false);
@@ -144,6 +138,34 @@ pub(crate) async fn run(shared: Arc<Shared>) -> AppResult<RepairView> {
         Ok(shared.state.borrow().repair.clone())
     })
     .await
+}
+
+/// Log each step once here, even when the user leaves the page. A skipped step still
+/// needs an explanation in the UI, but it isn't a new fault in the app-log check.
+fn step_level(outcome: &StepOutcome) -> tracing::Level {
+    match (outcome.blocked, outcome.success, outcome.warning) {
+        (true, _, _) => tracing::Level::INFO,
+        (false, false, _) => tracing::Level::ERROR,
+        (false, true, true) => tracing::Level::WARN,
+        (false, true, false) => tracing::Level::INFO,
+    }
+}
+
+fn log_step(step: RepairStep, outcome: &StepOutcome) {
+    let step = step.id();
+    let reason: Option<&str> = outcome.message.as_ref().map(|m| m.key.as_ref());
+    match step_level(outcome) {
+        tracing::Level::ERROR => tracing::error!(step, reason, "maintenance: repair step failed"),
+        tracing::Level::WARN => {
+            tracing::warn!(step, reason, "maintenance: repair step needs attention")
+        }
+        _ => tracing::info!(
+            step,
+            reason,
+            blocked = outcome.blocked,
+            "maintenance: repair step finished"
+        ),
+    }
 }
 
 /// The repair needs a tunnel without a session and without a transition.
@@ -221,7 +243,7 @@ fn refusal_or_failure(err: &AppError) -> StepOutcome {
 /// Step 2: the old version's leftovers, removed again ("run again" ignores the marker).
 async fn legacy_again(shared: &Arc<Shared>) -> StepOutcome {
     if !shared.backend.elevated {
-        return StepOutcome::blocked(Msg::new("app.maintenance.repair.notInVersion"));
+        return StepOutcome::blocked(Msg::new("ui.maintenance.steps.legacyNeedsAdmin"));
     }
     let ctx = match shared.backend.tunnel() {
         Ok(tunnel) => {
@@ -368,6 +390,28 @@ pub(crate) fn engines_outcome(result: AppResult<SweepReport>) -> StepOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repair_skips_are_not_new_faults_but_uncertainty_and_failure_still_count() {
+        let reason = Msg::new("test.reason");
+        let done = StepOutcome::done(Vec::new());
+        assert_eq!(step_level(&done), tracing::Level::INFO);
+        assert_eq!(
+            step_level(&StepOutcome::blocked(reason.clone())),
+            tracing::Level::INFO
+        );
+        assert_eq!(
+            step_level(&StepOutcome {
+                warning: true,
+                ..done
+            }),
+            tracing::Level::WARN
+        );
+        assert_eq!(
+            step_level(&StepOutcome::failed(reason)),
+            tracing::Level::ERROR
+        );
+    }
 
     #[test]
     fn ordinary_and_verbatim_paths_share_the_same_service_tree() {

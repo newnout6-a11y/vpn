@@ -28,6 +28,7 @@
         "title": "What the auto-repair does",
         "filters": "Network: remove the VPNTE filters",
         "legacy": "Old version leftovers: undo its changes",
+        "legacyNeedsAdmin": "Undoing changes from the old version requires administrator privileges.",
         "engines": "Processes: stop stuck sing-box/xray",
         "pending": "Waiting…",
         "running": "Running…",

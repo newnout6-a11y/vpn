@@ -5902,6 +5902,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "vpnte-base",
  "vpnte-view",
  "webview2-com",

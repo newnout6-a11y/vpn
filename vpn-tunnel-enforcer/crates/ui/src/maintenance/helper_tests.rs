@@ -41,7 +41,7 @@ fn text(dom: &VirtualDom, key: &str) -> String {
 
 /// No service: no filters to read back is said calmly (not a failure), the kill switch's line
 /// offers the install once, the filters step says it runs through the service and the old
-/// version's step that it is not in this version — before any click.
+/// version's step that it needs an elevated app — before any click.
 #[tokio::test]
 async fn without_the_service_the_page_says_so_before_a_click() {
     let (dom, seen) = page(HelperScene::Missing).await;
@@ -56,7 +56,7 @@ async fn without_the_service_the_page_says_so_before_a_click() {
         1
     );
     assert!(seen.shows(&text(&dom, "ui.helper.viaService")));
-    assert!(seen.shows(&text(&dom, "ui.helper.notInVersion")));
+    assert!(seen.shows(&text(&dom, "ui.maintenance.steps.legacyNeedsAdmin")));
 }
 
 /// Installed (and older, which carries the filters all the same): the filters step and the
@@ -73,7 +73,7 @@ async fn with_the_service_only_the_old_versions_step_is_marked() {
         );
         assert!(!seen.shows(&text(&dom, "ui.helper.install")), "{scene:?}");
         assert!(
-            seen.shows(&text(&dom, "ui.helper.notInVersion")),
+            seen.shows(&text(&dom, "ui.maintenance.steps.legacyNeedsAdmin")),
             "{scene:?}"
         );
         assert!(!seen.shows(&text(&dom, "ui.maintenance.protection.state.proxyOnly")));
@@ -87,7 +87,7 @@ async fn an_elevated_app_marks_nothing() {
     assert!(!seen.has("data-helper", "kill-switch"));
     for key in [
         "ui.helper.viaService",
-        "ui.helper.notInVersion",
+        "ui.maintenance.steps.legacyNeedsAdmin",
         "ui.helper.install",
     ] {
         assert!(!seen.shows(&text(&dom, key)), "{key}");

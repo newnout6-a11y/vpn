@@ -316,11 +316,20 @@ async fn cancellation_is_quiet_and_the_next_run_has_new_tokens() {
 #[tokio::test]
 async fn the_protection_test_needs_a_session() {
     let (mut dom, probe) = mount(TunnelPhase::Off);
+    let mut ctl = ctl(&probe);
+    dom.in_runtime(|| {
+        ctl.test.set(Some(ProtectionTest {
+            leak: leak_view(Msg::new("probes.leak.selfTest.okIp")),
+            route: route_ok(),
+        }))
+    });
     act(&dom, &probe, Controller::protection_test);
     settle(&mut dom, 6, 20).await;
     assert_eq!(probe.api.calls("leak") + probe.api.calls("route"), 0);
     let o = outcome(&dom, &probe).expect("line");
     assert_eq!(keys(&o), ["ui.maintenance.protectionTest.needsVpn"]);
+    assert_eq!(o.verdict, Verdict::NotChecked);
+    assert!(dom.in_runtime(|| ctl.test.peek().is_none()));
 }
 
 fn done(path: &str, cleanup_failed: bool) -> Option<ExportDone> {
@@ -461,6 +470,57 @@ async fn repair_is_refused_while_connected_and_always_ends_in_a_summary() {
             "ui.maintenance.repair.recheckFailed",
             "errors.internal"
         ]
+    );
+}
+
+/// The backend owns the step logs. A blocked step and an unknown process must still
+/// be visible to the user, but the UI must emit only the tagged summary, not new faults.
+#[tokio::test(start_paused = true)]
+async fn repair_does_not_feed_its_warnings_back_into_the_next_check() {
+    use tracing_subscriber::prelude::*;
+
+    struct Warnings(std::sync::mpsc::Sender<bool>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let meta = event.metadata();
+            if *meta.level() <= tracing::Level::WARN
+                && (meta.target() == "ui" || meta.target().starts_with("vpnte_ui::maintenance"))
+            {
+                self.0
+                    .send(meta.fields().field("event_code").is_some())
+                    .unwrap();
+            }
+        }
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let subscriber = tracing_subscriber::registry().with(Warnings(tx));
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let (mut dom, probe) = mount(TunnelPhase::Off);
+    act(&dom, &probe, Controller::protection_test);
+    let repair = reply(&probe.api.repairs);
+    let check = reply(&probe.api.reports);
+    act(&dom, &probe, Controller::repair);
+    let blocked = StepOutcome::blocked(Msg::new("ui.maintenance.steps.legacyNeedsAdmin"));
+    let unknown = StepOutcome {
+        warning: true,
+        ..fine()
+    };
+    repair.send(Ok(view([fine(), blocked, unknown]))).unwrap();
+    settle(&mut dom, 4, 20).await;
+    check.send(Ok(report_with(Verdict::Ok))).unwrap();
+    settle(&mut dom, 6, 20).await;
+    let o = outcome(&dom, &probe).unwrap();
+    assert_eq!(o.verdict, Verdict::Warn);
+    assert_eq!(keys(&o), ["ui.maintenance.repair.warned"]);
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        [true],
+        "one tagged summary only"
     );
 }
 

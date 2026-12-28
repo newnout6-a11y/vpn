@@ -214,7 +214,7 @@ pub fn step_up_front(step: RepairStep, cap: Option<&Capability>) -> Option<&'sta
         RepairStep::Filters if cap.kill_switch == Ability::NeedsService => {
             Some("ui.helper.viaService")
         }
-        RepairStep::Legacy if !cap.elevated => Some("ui.helper.notInVersion"),
+        RepairStep::Legacy if !cap.elevated => Some("ui.maintenance.steps.legacyNeedsAdmin"),
         _ => None,
     }
 }

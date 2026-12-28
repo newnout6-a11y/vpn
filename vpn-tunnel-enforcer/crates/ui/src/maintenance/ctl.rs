@@ -150,7 +150,7 @@ impl Controller {
             match run_health(&*api, token).await {
                 Ok((r, protection)) => {
                     let outcome = rules::health_outcome(Some(&protection), &r);
-                    log_health(outcome.verdict);
+                    log_summary("health check", "health-check-summary", outcome.verdict);
                     report.set(Some(r));
                     self.set_outcome(outcome);
                 }
@@ -172,8 +172,9 @@ impl Controller {
     }
 }
 
-/// The summary line of a health check, with the event code the app-log scan skips.
-fn log_health(verdict: Verdict) {
+/// A summary can include the app-log check itself. Keep its severity in the journal
+/// without feeding the verdict back into the next report as another fault.
+fn log_summary(action: &str, event_code: &str, verdict: Verdict) {
     let summary = match verdict {
         Verdict::Ok => "ok",
         Verdict::Warn => "warn",
@@ -182,13 +183,21 @@ fn log_health(verdict: Verdict) {
     };
     match rules::journal_level(verdict) {
         tracing::Level::ERROR => {
-            tracing::error!(target: "ui", event_code = "health-check-summary", summary, "maintenance: health check finished with failures")
+            tracing::error!(
+                event_code,
+                summary,
+                "maintenance: {action} finished with failures"
+            )
         }
         tracing::Level::WARN => {
-            tracing::warn!(target: "ui", event_code = "health-check-summary", summary, "maintenance: health check finished: items need attention")
+            tracing::warn!(
+                event_code,
+                summary,
+                "maintenance: {action} finished: items need attention"
+            )
         }
         _ => {
-            tracing::info!(target: "ui", event_code = "health-check-summary", summary, "maintenance: health check finished")
+            tracing::info!(event_code, summary, "maintenance: {action} finished")
         }
     }
 }
@@ -220,12 +229,11 @@ impl Controller {
                 Verdict::Warn,
                 Msg::new("ui.maintenance.repair.disconnectFirst"),
             );
-            journal(outcome.verdict, "auto-repair refused: a session is active");
+            tracing::info!("maintenance: auto-repair skipped: a session is active");
             toast(ToastKind::Warning, "ui.maintenance.title", &outcome);
             self.set_outcome(outcome);
             return;
         }
-        tracing::warn!(target: "ui", "maintenance: auto-repair started");
         let api = self.api();
         let mut report = self.report;
         self.repair.start(move |token| async move {
@@ -241,12 +249,6 @@ impl Controller {
                     return Ok(());
                 }
             };
-            for (step, state) in &view.steps {
-                if let super::StepState::Done(o) = state {
-                    let detail = rules::step_detail(o);
-                    journal(rules::step_status(o), &format!("repair step {}: {}", step.id(), detail.key));
-                }
-            }
             let mut outcome = rules::repair_outcome(&view.steps);
             // The previous health report predates changes made by this repair.
             report.set(None);
@@ -267,7 +269,7 @@ impl Controller {
                     outcome.parts.push(err.user_msg());
                 }
             }
-            journal(outcome.verdict, "auto-repair finished");
+            log_summary("auto-repair", "auto-repair-summary", outcome.verdict);
             let kind = if outcome.verdict == Verdict::Ok {
                 ToastKind::Success
             } else {
@@ -286,18 +288,19 @@ impl Controller {
         if self.busy() {
             return;
         }
+        let mut test = self.test;
+        test.set(None);
         if self.state.peek().tunnel != TunnelPhase::On {
             let outcome = Outcome::new(
-                Verdict::Warn,
+                Verdict::NotChecked,
                 Msg::new("ui.maintenance.protectionTest.needsVpn"),
             );
-            journal(outcome.verdict, "protection test needs an active session");
+            tracing::info!("maintenance: protection test needs an active session");
             self.set_outcome(outcome);
             return;
         }
         tracing::info!(target: "ui", "maintenance: protection test started");
         let api = self.api();
-        let mut test = self.test;
         self.protect.start(move |token| async move {
             let (leak_t, route_t) = (token.child_token(), token.child_token());
             let leak = async {
