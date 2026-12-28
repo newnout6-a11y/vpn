@@ -1,13 +1,14 @@
 //! The projection task: re-reads every section whenever a store, the tunnel or a local fact
 //! changes, and publishes only what differs (the page re-renders per changed snapshot).
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::watch;
 use vpnte_core::settings::RuleSetMode;
 use vpnte_engine::routing::rulesets::ActiveSource;
 use vpnte_engine::routing::rulesets::handover::RuleSetFiles;
-use vpnte_engine::routing::smart_ru::SmartRu;
+use vpnte_engine::routing::smart_ru::{RULE_SETS, SmartRu};
 use vpnte_service::proto::{RuleSetSource, RuleSetsWire};
 use vpnte_tunnel::fsm::{TunnelSnapshot, TunnelState};
 use vpnte_tunnel::lifecycle::SessionView;
@@ -27,21 +28,23 @@ const DEBOUNCE: Duration = Duration::from_millis(40);
 pub fn spawn(shared: &Arc<Shared>) {
     let tunnel = shared.backend.tunnel().ok().cloned();
     let (snapshot, session) = tunnel_now(tunnel.as_deref());
-    publish_stores(shared, &snapshot, session.as_ref());
+    let mut digest = DisplayDigest::default();
+    publish_stores(shared, &snapshot, session.as_ref(), &mut digest);
     let status = KillSwitchStatus {
         settings: shared.backend.protection.read(|d| d.settings.clone()),
         wfp: None,
     };
     let always = tunnel.as_deref().is_some_and(|t| t.always_available());
     publish(&shared.kill, kill_switch_view(&status, &snapshot, always));
-    tokio::spawn(run(shared.clone(), tunnel));
+    tokio::spawn(run(shared.clone(), tunnel, digest));
 }
 
-async fn run(shared: Arc<Shared>, tunnel: Option<Arc<dyn TunnelOps>>) {
+async fn run(shared: Arc<Shared>, tunnel: Option<Arc<dyn TunnelOps>>, mut digest: DisplayDigest) {
     let backend = shared.backend.clone();
     let mut settings = backend.settings.subscribe();
     let mut protection = backend.protection.subscribe();
     let mut rules = backend.rules.subscribe();
+    let mut rule_sets = backend.rule_sets.subscribe();
     let mut soft = backend.soft.subscribe();
     let mut themes = backend.themes.subscribe();
     let mut snapshot = tunnel.as_ref().map(|t| t.snapshot());
@@ -71,8 +74,24 @@ async fn run(shared: Arc<Shared>, tunnel: Option<Arc<dyn TunnelOps>>) {
 
     let mut kill_dirty = true;
     loop {
-        let (snap, sess) = tunnel_now(tunnel.as_deref());
-        publish_stores(&shared, &snap, sess.as_ref());
+        // Even selecting the active directory may hash release pins when elevated.
+        // Keep I/O off the runtime and retain one ordered producer of snapshots.
+        let project = shared.clone();
+        let host = tunnel.clone();
+        let projected = tokio::task::spawn_blocking(move || {
+            let (snap, sess) = tunnel_now(host.as_deref());
+            publish_stores(&project, &snap, sess.as_ref(), &mut digest);
+            (snap, digest)
+        })
+        .await;
+        let (snap, next) = match projected {
+            Ok(result) => result,
+            Err(err) => {
+                tracing::error!(%err, "settings projection failed");
+                return;
+            }
+        };
+        digest = next;
         if kill_dirty && let Some(tunnel) = &tunnel {
             let status = tunnel.kill_switch().await;
             publish(
@@ -84,6 +103,10 @@ async fn run(shared: Arc<Shared>, tunnel: Option<Arc<dyn TunnelOps>>) {
             () = backend.shutdown.cancelled() => break,
             () = changed(&mut settings) => false,
             () = changed(&mut rules) => false,
+            () = changed(&mut rule_sets) => {
+                digest = DisplayDigest::default();
+                false
+            },
             () = changed(&mut soft) => false,
             () = changed(&mut themes) => false,
             () = changed(&mut protection) => true,
@@ -110,7 +133,12 @@ fn tunnel_now(tunnel: Option<&dyn TunnelOps>) -> (TunnelSnapshot, Option<Session
 }
 
 /// Every section that comes from stores and local facts.
-fn publish_stores(shared: &Shared, snap: &TunnelSnapshot, session: Option<&SessionView>) {
+fn publish_stores(
+    shared: &Shared,
+    snap: &TunnelSnapshot,
+    session: Option<&SessionView>,
+    digest: &mut DisplayDigest,
+) {
     let backend = &shared.backend;
     let settings = backend.settings.snapshot();
     let lang = settings.locale.unwrap_or_else(vpnte_ui::lang::os_lang);
@@ -149,7 +177,7 @@ fn publish_stores(shared: &Shared, snap: &TunnelSnapshot, session: Option<&Sessi
         adaptive: (shared.automation.as_ref())
             .map(|a| auto::adaptive_view(&a.adaptive.status().borrow()))
             .unwrap_or_default(),
-        rule_sets: rule_set_view(backend, &settings, refreshing, last_error),
+        rule_sets: rule_set_view(backend, &settings, refreshing, last_error, digest),
         browser: browser.unwrap_or_default(),
         diagnostics_export_running: shared
             .maintenance
@@ -172,6 +200,49 @@ fn publish_stores(shared: &Shared, snap: &TunnelSnapshot, session: Option<&Sessi
     }
 }
 
+/// One display-only entry, never used for engine admission, pinning or handover.
+/// Generations are immutable but an installer or a repair can replace the bundled
+/// files in place. Even if timestamps are preserved, re-read on the next projection
+/// after 30 seconds. A failed read must be retried, not cached.
+#[derive(Default)]
+struct DisplayDigest(Option<CachedDigest>);
+
+struct CachedDigest {
+    dir: PathBuf,
+    files: Vec<(u64, SystemTime)>,
+    value: String,
+    at: Instant,
+}
+
+impl DisplayDigest {
+    fn read(&mut self, dir: &Path) -> Option<String> {
+        let files = RULE_SETS
+            .iter()
+            .map(|(_, name, _)| {
+                let meta = dir.join(name).metadata().ok()?;
+                meta.is_file()
+                    .then_some((meta.len(), meta.modified().ok()?))
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(entry) = &self.0
+            && entry.dir == dir
+            && Some(&entry.files) == files.as_ref()
+            && entry.at.elapsed() < Duration::from_secs(30)
+        {
+            return Some(entry.value.clone());
+        }
+        self.0 = None;
+        let value = RuleSetFiles::read(dir)?.digest();
+        self.0 = files.map(|files| CachedDigest {
+            dir: dir.to_owned(),
+            files,
+            value: value.clone(),
+            at: Instant::now(),
+        });
+        Some(value)
+    }
+}
+
 /// Which Smart RU lists the next engine start uses (the service's own choice rule), and a line
 /// when the helper service's running Tunnel session uses others (psmart-b2).
 fn rule_set_view(
@@ -179,6 +250,7 @@ fn rule_set_view(
     settings: &vpnte_core::settings::Settings,
     refreshing: bool,
     last_error: Option<vpnte_base::Msg>,
+    digest: &mut DisplayDigest,
 ) -> ui::RuleSetView {
     let managed = settings.smart_ru_rule_set_mode == RuleSetMode::Managed;
     let active = backend.rule_sets.active(managed);
@@ -188,8 +260,8 @@ fn rule_set_view(
     };
     let service = backend.tunnel().ok().and_then(|t| t.service_rule_sets());
     let tunnel_note = service.and_then(|report| {
-        let ours = active.as_ref().and_then(|(_, dir)| RuleSetFiles::read(dir));
-        tunnel_note(&report, ours.map(|files| files.digest()).as_deref())
+        let ours = active.as_ref().and_then(|(_, dir)| digest.read(dir));
+        tunnel_note(&report, ours.as_deref())
     });
     ui::RuleSetView {
         active_source,
@@ -244,6 +316,32 @@ async fn servers_changed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_digest_tracks_generation_replacement_and_failed_reads() {
+        use crate::api_settings::test_support::TempDir;
+        let first = TempDir::new("first");
+        let second = TempDir::new("second");
+        for (_, name, _) in RULE_SETS {
+            std::fs::write(first.0.join(name), b"A").unwrap();
+            std::fs::write(second.0.join(name), b"B").unwrap();
+        }
+        let mut cache = DisplayDigest::default();
+        let a = cache.read(&first.0).unwrap();
+        let stamp = cache.0.as_ref().unwrap().at;
+        assert_eq!(cache.read(&first.0).as_deref(), Some(a.as_str()));
+        assert_eq!(cache.0.as_ref().unwrap().at, stamp, "same entry reused");
+        let b = cache.read(&second.0).unwrap();
+        assert_ne!(a, b);
+        let path = second.0.join(RULE_SETS[0].1);
+        std::fs::write(&path, b"replacement").unwrap();
+        assert_ne!(cache.read(&second.0).unwrap(), b);
+        std::fs::write(&path, b"").unwrap();
+        assert!(cache.read(&second.0).is_none());
+        assert!(cache.0.is_none());
+        std::fs::write(&path, b"B").unwrap();
+        assert_eq!(cache.read(&second.0), Some(b));
+    }
 
     fn report(source: RuleSetSource, digest: &str) -> RuleSetsWire {
         RuleSetsWire {
