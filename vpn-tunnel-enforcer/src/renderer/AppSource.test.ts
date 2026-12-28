@@ -172,7 +172,6 @@ describe('App source regressions', () => {
 
     expect(card).toContain('handleStopAll')
     expect(card).toContain('window.electronAPI.externalProxyStopAll()')
-    expect(card).toContain('Остановить все внешние прокси')
     expect(card).toContain('processRunningCount === 0')
     expect(preload).toContain("externalProxyStopAll: () => invoke('external-proxy:stop-all')")
   })
