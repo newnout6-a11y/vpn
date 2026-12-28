@@ -250,6 +250,38 @@ fn staging_never_replaces_a_new_or_changed_destination() {
     }
 }
 
+/// Exercise `save` all the way to its last cancellation point, not just
+/// `emit` with an in-memory writer. A late cancellation must also remove
+/// the synced file after the OS delete-on-close flag has been cleared.
+fn check_cancelled_replacement(path: &Path) {
+    let bytes = vec![7; CHUNK + 1];
+    let checks = Cell::new(0);
+    save(path, &bytes, true, || {
+        checks.set(checks.get() + 1);
+        false
+    })
+    .expect("confirmed replacement");
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    let last = checks.get();
+    assert!(last > 1);
+    checks.set(0);
+    let result = save(path, &vec![8; bytes.len()], true, || {
+        checks.set(checks.get() + 1);
+        checks.get() == last
+    });
+    assert_eq!(result.unwrap_err().kind, ErrorKind::Cancelled);
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+}
+
+#[test]
+fn cancelling_a_staged_replacement_preserves_the_last_export() {
+    let dir = TempDir::new("cancel-replace");
+    let path = dir.0.join("экспорт.json");
+    fs::write(&path, b"original").unwrap();
+    check_cancelled_replacement(&path);
+}
+
 /// Native NTFS acceptance gate kept for the disposable Windows guest script.
 #[test]
 #[ignore = "requires a disposable native Windows VM and a private local NTFS temp directory"]
@@ -293,8 +325,7 @@ fn ntfs_publishes_privately_without_overwriting_or_leaving_cancelled_bytes() {
             .verify_file(&user)
             .unwrap();
     }
-    save(&path, b"replacement", true, || false).unwrap();
-    assert_eq!(fs::read(&path).unwrap(), b"replacement");
+    check_cancelled_replacement(&path);
     {
         let replaced = File::open(&path).unwrap();
         Descriptor::query(handle(&replaced))
