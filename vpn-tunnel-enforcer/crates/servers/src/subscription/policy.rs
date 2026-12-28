@@ -119,7 +119,9 @@ pub(crate) fn refuse_hop(
 pub(crate) fn is_local_name(url: &Url) -> bool {
     match url.host() {
         Some(url::Host::Domain(name)) => {
-            let name = name.to_ascii_lowercase();
+            // The URL parser retains the DNS root dot. A proxy route does
+            // not run a local lookup that could catch the equivalent name.
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
             name == "localhost" || name.ends_with(".localhost")
         }
         _ => false,

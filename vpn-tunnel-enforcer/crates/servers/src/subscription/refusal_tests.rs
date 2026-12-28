@@ -6,7 +6,7 @@ use vpnte_base::AppError;
 use vpnte_base::types::{ClientDevice, ProxyKind};
 use vpnte_core::net::{HostPort, Route};
 
-use super::tests::{KEY_A, Server, closed_port, machine, reply};
+use super::tests::{DNS, KEY_A, Server, local_answer, machine, reply};
 use super::*;
 use crate::model::FetchOutcome;
 
@@ -132,47 +132,38 @@ async fn a_linked_subscription_never_reaches_the_lan() {
 /// "local proxy only" included (no route is asked).
 #[tokio::test]
 async fn a_linked_literal_is_refused_on_every_route() {
-    let proxy = HostPort::new("127.0.0.1", closed_port().await).unwrap();
+    let witness = Server::start(|_| reply("200 OK", &[], KEY_A.as_bytes())).await;
+    let proxy = HostPort::new("127.0.0.1", witness.addr.port()).unwrap();
     let plan = RoutePlan {
         routes: vec![Route::proxy(ProxyKind::Http, &proxy, None)],
         doh: false,
         relay: false,
     };
     let f = SubscriptionFetcher::with_plan(Hwids::of(&machine(), None), plan);
-    for url in ["http://192.168.1.10/sub", "http://localhost:8080/sub"] {
+    for url in [
+        "http://192.168.1.10/sub",
+        "http://localhost:8080/sub",
+        "http://localhost.:8080/sub",
+        "http://api.localhost./sub",
+    ] {
         let mut req = request(Url::parse(url).unwrap(), false);
         req.from_link = true;
         let err = f.fetch_request(&req, &CancellationToken::new()).await;
         assert_eq!(err.unwrap_err(), FetchError::LocalTarget, "{url}");
     }
+    assert!(witness.seen().is_empty(), "no request reached the proxy");
 }
 
-/// phones-a11: a name counts by the addresses the system resolves it to. This PC's own name
-/// resolves to its LAN / link-local addresses (skipped quietly where it does not).
+/// phones-a11: a non-local name counts by the addresses the resolver gives it.
 #[tokio::test]
 async fn a_linked_name_resolving_into_the_lan_is_refused() {
-    let Ok(name) = std::env::var("COMPUTERNAME") else {
-        return;
-    };
-    let local = tokio::net::lookup_host((name.as_str(), 80)).await;
-    if !local.is_ok_and(|mut a| a.any(|a| !vpnte_core::net::is_public_ip(a.ip()))) {
-        return;
-    }
-    let port = closed_port().await;
-    let url = Url::parse(&format!("http://{name}:{port}/sub")).unwrap();
+    let panel = Server::start(|_| reply("200 OK", &[], KEY_A.as_bytes())).await;
+    let url = Url::parse(&format!("http://panel.test:{}/sub", panel.addr.port())).unwrap();
     let mut req = request(url, false);
     req.from_link = true;
-    assert_eq!(run(&req).await.unwrap_err(), FetchError::LocalTarget);
-}
-
-/// This PC's own name when the system resolves it into a non-public range (as a fake-ip
-/// resolver does for every name); `None` where it does not (the caller skips quietly).
-async fn locally_answered_name() -> Option<String> {
-    let name = std::env::var("COMPUTERNAME").ok()?;
-    let local = tokio::net::lookup_host((name.as_str(), 80)).await;
-    local
-        .is_ok_and(|mut a| a.any(|a| !vpnte_core::net::is_public_ip(a.ip())))
-        .then_some(name)
+    let result = DNS.scope(local_answer, run(&req)).await;
+    assert_eq!(result.unwrap_err(), FetchError::LocalTarget);
+    assert!(panel.seen().is_empty());
 }
 
 /// A fetcher whose plan is direct, then the HTTP proxy `proxy` (a loopback stand-in).
@@ -191,14 +182,14 @@ fn direct_then(proxy: &Server) -> SubscriptionFetcher {
 /// whose proxy resolves the name itself.
 #[tokio::test]
 async fn a_linked_name_answered_locally_goes_on_over_the_proxy() {
-    let Some(name) = locally_answered_name().await else {
-        return;
-    };
     let proxy = Server::start(|_| reply("200 OK", &[], KEY_A.as_bytes())).await;
-    let mut req = request(Url::parse(&format!("http://{name}:9/sub")).unwrap(), false);
+    let mut req = request(Url::parse("http://panel.test:9/sub").unwrap(), false);
     req.from_link = true;
-    let fetched = direct_then(&proxy)
-        .fetch_request(&req, &CancellationToken::new())
+    let fetched = DNS
+        .scope(
+            local_answer,
+            direct_then(&proxy).fetch_request(&req, &CancellationToken::new()),
+        )
         .await;
     assert_eq!(fetched.expect("over the proxy").report.profiles.len(), 1);
     assert_eq!(proxy.seen().len(), 1, "the proxy route was asked");
@@ -209,15 +200,15 @@ async fn a_linked_name_answered_locally_goes_on_over_the_proxy() {
 /// «ведёт в локальную сеть»).
 #[tokio::test]
 async fn a_linked_fallback_into_the_lan_fails_alone() {
-    let Some(name) = locally_answered_name().await else {
-        return;
-    };
     let proxy = Server::start(|_| reply("500 Internal Server Error", &[], b"")).await;
-    let mut req = request(Url::parse(&format!("http://{name}:9/sub")).unwrap(), false);
+    let mut req = request(Url::parse("http://panel.test:9/sub").unwrap(), false);
     req.from_link = true;
     req.fallback = Some(Url::parse("http://192.168.1.10/sub").unwrap());
-    let err = direct_then(&proxy)
-        .fetch_request(&req, &CancellationToken::new())
+    let err = DNS
+        .scope(
+            local_answer,
+            direct_then(&proxy).fetch_request(&req, &CancellationToken::new()),
+        )
         .await;
     assert_eq!(
         err.unwrap_err(),
@@ -251,7 +242,15 @@ async fn a_linked_hop_without_an_answer_is_refused() {
         origin_public: Some(true),
     };
     let cancel = CancellationToken::new();
-    let answer = http::get(&client, &panel.url("/s"), sends, hops, Some(&pin), &cancel).await;
+    let answer = DNS
+        .scope(
+            |host| {
+                assert_eq!(host, "nowhere.invalid");
+                Vec::new()
+            },
+            http::get(&client, &panel.url("/s"), sends, hops, Some(&pin), &cancel),
+        )
+        .await;
     assert!(
         matches!(
             answer,

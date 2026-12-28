@@ -549,24 +549,18 @@ async fn relocations_follow_the_redirect_rules() {
 }
 
 /// subs-b4: names are resolved by the system only for an answer that came direct; behind a proxy
-/// (or "local proxy only") a lookup would hand them to the local resolver the plan avoids. This
-/// machine's own name resolves locally to its LAN / link-local addresses: refused when resolved,
-/// not looked up (and so not refused) otherwise.
+/// (or "local proxy only") a lookup would hand them to the local resolver the plan avoids.
 #[tokio::test]
 async fn vetting_resolves_names_only_for_direct_answers() {
-    let Ok(name) = std::env::var("COMPUTERNAME") else {
-        return;
-    };
-    let local = tokio::net::lookup_host((name.as_str(), 443)).await;
-    let private =
-        local.is_ok_and(|mut addrs| addrs.any(|a| !vpnte_core::net::is_public_ip(a.ip())));
-    if !private {
-        return;
-    }
+    use super::tests::{DNS, local_answer};
     let base = Url::parse("https://8.8.8.8/sub").unwrap();
-    let target = Url::parse(&format!("https://{name}/next")).unwrap();
-    assert!(!super::http::vet_relocation(&base, &target, true).await);
-    assert!(super::http::vet_relocation(&base, &target, false).await);
+    let target = Url::parse("https://panel.test/next").unwrap();
+    let vet = |direct| super::http::vet_relocation(&base, &target, direct);
+    assert!(!DNS.scope(local_answer, vet(true)).await);
+    assert!(
+        DNS.scope(|_| panic!("unexpected local lookup"), vet(false))
+            .await
+    );
     let lan = Url::parse("https://192.168.1.1/next").unwrap();
     assert!(
         !super::http::vet_relocation(&base, &lan, false).await,

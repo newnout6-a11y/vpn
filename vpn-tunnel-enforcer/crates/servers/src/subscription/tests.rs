@@ -1,6 +1,6 @@
 //! Tests of the subscription fetcher. HTTP runs against a loopback server started by each test;
 //! nothing here touches the network, the user's proxies or real data. Credentials are fakes.
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,17 @@ use vpnte_profiles::device::MachineIdentity;
 
 use super::policy::{Refusal, refuse_hop};
 use super::*;
+
+tokio::task_local! {
+    /// Scope a resolver answer to one test future. No changes to the machine's DNS,
+    /// no dependence on its adapter list, and no sharing between concurrent fetches.
+    pub(super) static DNS: fn(&str) -> Vec<IpAddr>;
+}
+
+pub(super) fn local_answer(host: &str) -> Vec<IpAddr> {
+    assert_eq!(host, "panel.test");
+    vec![Ipv4Addr::LOCALHOST.into()]
+}
 
 /// The synthetic machine of the spec's HWID vectors (servers §7 "HWID / UA").
 pub(crate) fn machine() -> MachineIdentity {
@@ -392,11 +403,20 @@ fn redirect_policy_refuses_downgrade_and_private_targets() {
     );
     // A subscription the user typed in the LAN may redirect inside the LAN.
     assert_eq!(refuse_hop(&from, &private, false, &[ip]), None);
-    let local = Url::parse("https://api.localhost/x").unwrap();
-    assert_eq!(
-        refuse_hop(&from, &local, true, &[]),
-        Some(Refusal::PrivateTarget)
-    );
+    // A proxy resolves names itself: the check cannot rely on a local DNS answer.
+    for host in ["api.localhost", "localhost.", "API.LocalHost."] {
+        let local = Url::parse(&format!("https://{host}/x")).unwrap();
+        assert_eq!(
+            refuse_hop(&from, &local, true, &[]),
+            Some(Refusal::PrivateTarget),
+            "{host}"
+        );
+        assert_eq!(refuse_hop(&from, &local, false, &[]), None);
+    }
+    for host in ["notlocalhost.", "localhost.example."] {
+        let remote = Url::parse(&format!("https://{host}/x")).unwrap();
+        assert_eq!(refuse_hop(&from, &remote, true, &[]), None);
+    }
     let public = Url::parse("https://cdn.test/x").unwrap();
     let addrs = ["93.184.216.34".parse().unwrap()];
     assert_eq!(refuse_hop(&from, &public, true, &addrs), None);

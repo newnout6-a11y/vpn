@@ -358,6 +358,10 @@ pub(super) async fn lookup(url: &Url) -> Vec<IpAddr> {
     let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
         return Vec::new();
     };
+    #[cfg(test)]
+    if let Ok(answer) = super::tests::DNS.try_with(|resolve| resolve(host)) {
+        return answer;
+    }
     match tokio::time::timeout(HOP_LOOKUP, tokio::net::lookup_host((host, port))).await {
         Ok(Ok(addrs)) => addrs.map(|a| a.ip()).collect(),
         _ => Vec::new(),
