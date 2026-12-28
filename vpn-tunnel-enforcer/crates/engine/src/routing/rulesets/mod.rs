@@ -36,11 +36,11 @@ pub(crate) use content::decompile;
 #[cfg(test)]
 mod tests;
 
-/// Largest rule-set file accepted (the bundled ones are 50 KB, 1 KB, 520 KB and 200 KB).
+/// Largest rule-set file accepted.
 pub const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
-/// Version of the download checks (canaries and content bounds): a generation or a stored
-/// hand-over that passed older checks is checked again before use (fixlists-a7).
-const CHECKS: u32 = 1;
+/// Bump when changing canaries, content bounds or their bundled reference. A generation
+/// or a stored hand-over that passed older checks is checked again before use.
+const CHECKS: u32 = 2;
 const GEN_PREFIX: &str = "gen-";
 const STAGING: &str = "staging";
 /// After a refresh refused a file's content, an unforced refresh waits this long (ops4 / conn6).
@@ -57,6 +57,8 @@ pub struct RuleSetsDoc {
     /// Directory name of the active managed generation (`gen-<unix ms>`).
     pub current: Option<String>,
     pub last_check: Option<UnixMs>,
+    /// Version used for the last refresh attempt, including a refusal with no active files.
+    pub last_check_version: u32,
     pub last_ok: Option<UnixMs>,
     pub last_error: Option<RefreshFault>,
     /// The files of the current generation, by file name.
@@ -357,7 +359,8 @@ fn backing_off(doc: &RuleSetsDoc, now: UnixMs) -> Option<RefreshFault> {
     let recent = doc
         .last_check
         .is_some_and(|t| recent(t, now, INVALID_BACKOFF_MS));
-    (recent && matches!(fault, RefreshFault::Invalid { .. })).then(|| fault.clone())
+    (doc.last_check_version == CHECKS && recent && matches!(fault, RefreshFault::Invalid { .. }))
+        .then(|| fault.clone())
 }
 
 /// A future timestamp after a clock correction must not indefinitely suppress retries.
@@ -405,9 +408,11 @@ impl RuleSetService {
         }
         let doc = self.store.snapshot();
         let interval_ms = i64::from(interval_h) * 3_600_000;
-        let fresh = doc
-            .last_ok
-            .is_some_and(|t| recent(t, now_ms(), interval_ms))
+        let fresh = doc.checks >= CHECKS
+            && doc.last_error.is_none()
+            && doc
+                .last_ok
+                .is_some_and(|t| recent(t, now_ms(), interval_ms))
             && doc
                 .current
                 .as_ref()
@@ -463,6 +468,7 @@ impl RuleSetService {
         );
         let record = self.store.update(|d| {
             d.last_check = Some(started);
+            d.last_check_version = CHECKS;
             d.last_error = Some(fault.clone());
         });
         if let Err(err) = record {
@@ -585,6 +591,7 @@ impl RuleSetService {
             .update(|d| {
                 d.current = Some(generation.clone());
                 d.last_check = Some(started);
+                d.last_check_version = CHECKS;
                 d.last_ok = Some(started);
                 d.last_error = None;
                 d.files = files;

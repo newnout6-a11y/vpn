@@ -82,10 +82,11 @@ repo = "resources/geoip-ru.srs"
 install = "resources/geoip-ru.srs"
 sha256 = "133d045108290b7e1ea929e3021807ad1842876d959bfc5ae347fdc7db4b5865"
 
+# SagerNet/sing-geosite, rule-set, f6bc1e84dede3f9fad94c25d1de3e841715696c6 (2026-12-28).
 [[local]]
 repo = "resources/geosite-category-gov-ru.srs"
 install = "resources/geosite-category-gov-ru.srs"
-sha256 = "9d30a966cc2cfbf59b918320c0d5e9f83ab05e514c3d9609904e89825548200d"
+sha256 = "dbb137980ab985f026cbf954a4fd20d75e1dc2daf4050b73ed36fdef2850284a"
 
 # Sites blocked in Russia (Smart RU sends them through the tunnel even when hosted in RU): runetfreedom
 # russia-v2ray-rules-dat, branch `release`, sing-box/rule-set-geosite/geosite-ru-blocked.srs and

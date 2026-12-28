@@ -9,7 +9,7 @@
 //! most of the copy (fixlists-b5): a shrunk blocked list sends blocked Russian sites to the
 //! ISP's resolver and out directly.
 //! Only the files' content is judged: an engine that cannot run is not a bad file (a6).
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io;
 use std::net::IpAddr;
 use std::path::Path;
@@ -37,7 +37,7 @@ const NEW_SPACE_SHARE: f64 = 0.1;
 /// Share of the copy's names or addresses a blocked set keeps (registry churn stays far
 /// below; a crafted shrink does not).
 const KEPT_SHARE: f64 = 0.5;
-/// New gov names outside the Russian zones that pass (logged); upstream added three in 2026.
+/// Distinct gov names outside the Russian zones not already covered by the release.
 const MAX_NEW_FOREIGN_NAMES: usize = 8;
 /// The zones a gov name may lie in without counting as foreign.
 const RU_ZONES: [&str; 3] = ["ru", "su", "xn--p1ai"];
@@ -84,7 +84,8 @@ pub(super) async fn check(engine: &Path, file: &Path, tag: &str, reference: &Pat
         Err(OutOfBounds::Size(got))
     };
     if let Err(why) = &verdict {
-        tracing::warn!(%why, file = %file.display(), "rule set out of bounds");
+        // The caller reports the failure once, for the entire generation.
+        tracing::info!(%why, file = %name.to_string_lossy(), "rule set out of bounds");
     }
     Some(verdict.is_ok())
 }
@@ -134,13 +135,11 @@ fn ranges_of(net: &str) -> Ranges {
 /// The gov list: plain `domain` / `domain_suffix` rules naming sites under the Russian zones,
 /// the copy's own names, or a few other sites (logged), never a zone or a foreign service.
 fn name_bounds(json: &str, release: &str) -> Result<(), OutOfBounds> {
-    let known: HashSet<String> = names(strict(release, "domain_suffix")?)?
-        .into_iter()
-        .collect();
-    let mut new = Vec::new();
-    for name in names(strict(json, "domain_suffix")?)? {
+    let known = Matcher::of(entries(&strict(release, "domain_suffix")?)?);
+    let mut new = BTreeSet::new();
+    for (name, form) in entries(&strict(json, "domain_suffix")?)? {
         let in_zone = RU_ZONES.iter().any(|z| name.ends_with(&format!(".{z}")));
-        if known.contains(&name) || in_zone {
+        if in_zone || known.keeps(&name, form) {
             continue;
         }
         let related = |site: &str| {
@@ -151,7 +150,7 @@ fn name_bounds(json: &str, release: &str) -> Result<(), OutOfBounds> {
         if !name.contains('.') || FOREIGN_SITES.into_iter().any(related) {
             return Err(OutOfBounds::Zone(name));
         }
-        new.push(name);
+        new.insert(name);
     }
     if new.len() > MAX_NEW_FOREIGN_NAMES {
         return Err(OutOfBounds::ForeignNames(new.len()));
@@ -261,11 +260,6 @@ fn cidr(text: &str) -> Option<(IpAddr, u8)> {
         len.parse().ok()?
     };
     (len <= full).then_some((ip, len))
-}
-
-/// Every name of the rules' `domain` / `domain_suffix` lists, lower case without the dot.
-fn names(rules: Vec<Value>) -> Result<Vec<String>, OutOfBounds> {
-    Ok(entries(&rules)?.into_iter().map(|(name, _)| name).collect())
 }
 
 /// Which hosts a name rule matches (sing-box): `domain` the name only, `domain_suffix` the name

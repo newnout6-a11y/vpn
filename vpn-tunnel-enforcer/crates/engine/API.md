@@ -694,7 +694,8 @@ impl HitTracker { pub fn observe<'a>(&mut self, rules: &[DomainRule], poll: impl
 // routing::rulesets — Smart RU rule sets; Document `cache/rulesets.json` (VERSION 1)
 pub const MAX_FILE_BYTES: usize = 8 MiB;
 pub struct RuleSetsDoc { pub current: Option<String> /* gen-<ms> */, pub last_check: Option<UnixMs>,
-    pub last_ok: Option<UnixMs>, pub last_error: Option<RefreshFault>, pub files: BTreeMap<String, FileInfo> }
+    pub last_check_version: u32, pub last_ok: Option<UnixMs>, pub last_error: Option<RefreshFault>,
+    pub files: BTreeMap<String, FileInfo>, pub checks: u32 }
 pub struct FileInfo { pub size: u64, pub sha256: String, pub route: RouteKind }
 pub enum RouteKind { Session, Direct, UserProxy, HappSocks, HappHttp } // .label() -> Msg
 pub enum RefreshFault { Download { file: String }, Invalid { file: String }, EngineUnavailable, Storage } // .msg()
@@ -710,9 +711,9 @@ impl RefreshOutcome { pub fn notice(&self) -> Option<Notice>; }   // toast it
 pub struct RuleSetService;
 impl RuleSetService {
     pub fn new(store: Arc<Store<RuleSetsDoc>>, dirs: &DataDirs) -> Self;  // <data>\cache\rulesets, resources\
-    pub fn active(&self, managed: bool) -> Option<(ActiveSource, PathBuf)>; // dir with both .srs files; None = neither
+    pub fn active(&self, managed: bool) -> Option<(ActiveSource, PathBuf)>; // dir with all four .srs files; None = neither
                                                                           // ELEVATED: never a managed generation (no pin);
-                                                                          // bundled only while both .srs match the pins of
+                                                                          // bundled only while all .srs match the pins of
                                                                           // resources/engines.toml (held open), else None
     pub async fn refresh(&self, cfg: &RefreshSettings, force: bool, cancel: &CancellationToken) -> RefreshOutcome;
     pub fn prune(&self) -> usize;                                         // blocking; only before an engine start
@@ -725,14 +726,18 @@ bundled `sing-box rule-set match` with canaries, then bounded against the bundle
 (`rulesets::content`, psmart-b3 / fixlists-b1/b5 / lab F-10: size 1/4..4x; every set decompiled:
 geoip-ru plain `ip_cidr` only, new space <= 1/10 of the bundled space and none inside a well-known
 provider (resolvers, Google, Cloudflare, Meta, Telegram, CloudFront, Apple, GitHub, X); gov-ru plain
-names: the bundled names whatever the zone, new ones under `.ru` / `.su` / `.xn--p1ai`, up to 8 new
-others (logged), never a zone or a well-known foreign service; the blocked sets keep >= 1/2 of the
+names: hosts covered by the bundled rules, new ones under `.ru` / `.su` / `.xn--p1ai`, up to 8 distinct
+new names elsewhere (logged; extending an exact match to its subdomains counts as new), never a
+zone or a well-known foreign service; the blocked sets keep >= 1/2 of the
 bundled names / addresses; a decompile that fails is "engine unavailable", not an invalid file), written
 with `sync_all`, and all are promoted together as a new immutable generation (a generation without
 all four files counts as incomplete). A forced refresh during a running one waits for it.
 `RuleSetsDoc::checks` records the version of the checks a generation passed: `active` passes over a
 generation of older checks until the next refresh checks it once (kept when it passes, dropped for
-the bundled files when not; fixlists-a7).
+the bundled files when not; fixlists-a7). `last_check_version` records the checks used for the last
+attempt, not the active files. An invalid download delays automatic retries for an hour only under
+the same checks. A new release with revised checks retries on the next refresh, even if the old
+client never promoted a generation. A failed attempt is never reported as `Fresh`.
 
 ```rust
 // routing::rulesets::handover — the active set as the app hands it to the helper service (pipe protocol 3)

@@ -396,6 +396,54 @@ fn counted(
     }
 }
 
+#[tokio::test]
+async fn gov_refusal_from_the_previous_release_does_not_delay_the_first_refresh() {
+    let Some(exe) = singbox_exe() else { return };
+    let t = TempDir::new("rulesets-upgrade");
+    let s = service(&t);
+    let gov = "geosite-category-gov-ru.srs";
+    let cancel = CancellationToken::new();
+    let old = serde_json::json!({
+        "current": null, "lastCheck": now_ms(), "lastOk": null, "files": {}, "checks": 0,
+        "lastError": {"kind":"invalid", "file":gov}
+    });
+    s.store
+        .update(|d| *d = serde_json::from_value(old).unwrap())
+        .unwrap();
+    let first = s.refresh_with(false, 24, &cancel, fake(None, None)).await;
+    assert!(matches!(first, RefreshOutcome::Updated { .. }), "{first:?}");
+    let active = s.store.snapshot();
+    assert_eq!(active.last_error, None);
+    assert_eq!(active.files.len(), RULE_SETS.len());
+    let release = decompile(&exe, &resources().join(gov)).await.unwrap();
+    let mut json: serde_json::Value = serde_json::from_str(&release).unwrap();
+    let names = json["rules"][0]["domain_suffix"].as_array_mut().unwrap();
+    names.extend((0..9).map(|i| serde_json::Value::from(format!("unknown{i}.example"))));
+    let bad = compiled(&exe, &t, &json.to_string()).await;
+    let refused = s
+        .refresh_with(true, 24, &cancel, fake(Some(gov), Some(bad)))
+        .await;
+    assert_eq!(
+        refused,
+        RefreshOutcome::Failed(RefreshFault::Invalid { file: gov.into() })
+    );
+    assert!(refused.notice().is_some());
+    // A previous success inside the normal 24-hour interval must not hide the newer fault.
+    assert_eq!(
+        s.refresh_with(false, 24, &cancel, fake(None, None)).await,
+        refused
+    );
+    let after = s.store.snapshot();
+    assert_eq!(after.current, active.current);
+    assert_eq!(after.files, active.files);
+    assert_eq!(after.last_ok, active.last_ok);
+    let (source, dir) = s.select(true, false).unwrap();
+    assert!(matches!(source, ActiveSource::Managed { .. }));
+    for (_, file, _) in RULE_SETS {
+        assert_eq!(std::fs::read(dir.join(file)).unwrap(), bundled(file));
+    }
+}
+
 /// ops4 / conn6: a refused file is not fetched again by every session start for an hour (the
 /// same fault comes back, so the caller's one-notice-per-streak rule holds); a forced refresh
 /// and a download failure still try at once. Lab before: 4 downloads + checks per start.
@@ -450,7 +498,6 @@ async fn a_refused_file_is_not_fetched_again_within_the_hour() {
         RefreshOutcome::Failed(RefreshFault::Download { .. })
     ));
     let before = n.load(SeqCst);
-    s.store.update(|d| d.last_ok = None).unwrap();
     let retry = s
         .refresh_with(false, 24, &cancel, counted(&n, None, None))
         .await;
@@ -727,6 +774,7 @@ fn refresh_windows_expire_at_the_boundary_and_ignore_future_timestamps() {
     }
     let d = RuleSetsDoc {
         last_check: Some(200),
+        last_check_version: CHECKS,
         last_error: Some(RefreshFault::Invalid {
             file: "fixture".into(),
         }),
@@ -734,4 +782,11 @@ fn refresh_windows_expire_at_the_boundary_and_ignore_future_timestamps() {
     };
     assert!(backing_off(&d, 201).is_some());
     assert!(backing_off(&d, 199).is_none());
+    assert!(backing_off(&d, 200 + INVALID_BACKOFF_MS).is_none());
+    let older = RuleSetsDoc {
+        last_check_version: CHECKS - 1,
+        checks: CHECKS,
+        ..d
+    };
+    assert!(backing_off(&older, 201).is_none());
 }

@@ -314,6 +314,19 @@ fn smart_ru_adds_its_gov_list_minus_blocked_and_pinned_names() {
 }
 
 #[test]
+fn the_same_name_in_both_smart_lists_stays_in_the_tunnel() {
+    use crate::routing::smart_ru::SmartRoute;
+
+    let gov = r#"{"rules":[{"domain_suffix":["sergiev-posad.ru","gosuslugi.ru"]}]}"#;
+    let blocked = r#"{"rules":[{"domain_suffix":["sergiev-posad.ru"]}]}"#;
+    let lists = SmartLists::parse(gov, blocked).unwrap();
+    assert_eq!(auto(&[], &[], SMART, Some(&lists)), ["gosuslugi.ru"]);
+    for name in ["sergiev-posad.ru", "www.sergiev-posad.ru"] {
+        assert_eq!(SMART.route_of(name, Some(&lists)), Some(SmartRoute::Vpn));
+    }
+}
+
+#[test]
 fn smart_ru_off_or_unreadable_adds_no_gov_entry() {
     let rules = [rule("google.com", DomainAction::Direct)];
     // Off: the engine has no pins and no gov rule, the user's rule alone decides.
