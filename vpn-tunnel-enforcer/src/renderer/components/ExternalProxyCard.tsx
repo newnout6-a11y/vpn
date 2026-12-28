@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { Loader2, Plus, RefreshCw, Square } from 'lucide-react'
 import { cn } from '../design-system/utils'
 import { MacSelect, type SelectOption } from '../design-system/MacSelect'
@@ -87,7 +88,7 @@ function renderedStatusKey(status: ExternalProxyStatus): string {
     instance.health,
     instance.profileName,
     instance.country,
-    instance.egressIp,
+    instance.port,
     instance.latencyMs,
     instance.proxyUrl,
     instance.lastError
@@ -104,6 +105,7 @@ function firstAvailableSlot(instances: ExternalProxyInstanceStatus[]): number {
 }
 
 export function ExternalProxyCard() {
+  const { t } = useTranslation()
   const active = usePageActive()
   const addLog = useAppStore(s => s.addLog)
   const addGlobalToast = useAppStore(s => s.addGlobalToast)
@@ -224,14 +226,18 @@ export function ExternalProxyCard() {
         : action === 'stop'
           ? await window.electronAPI.externalProxyStop(slot)
           : await window.electronAPI.externalProxyRotate(slot)
-      applyStatus(next ?? STOPPED)
+      if (!next) throw new Error(t('proxyPanel.unconfirmed'))
+      applyStatus(next)
       void refreshStatus()
       scheduleRefreshRef.current()
+      if (action === 'stop' && next.instances.some(row => row.slot === slot && row.processRunning)) {
+        throw new Error(t('proxyPanel.unconfirmed'))
+      }
       return next
     } catch (err: any) {
       const message = err?.message || String(err)
       setError(message)
-      addGlobalToast('error', 'Внешний прокси: операция не выполнена', message)
+      addGlobalToast('error', t('proxyPanel.actionError'), message)
       addLog('error', `Внешний прокси ${slot}: ${message}`)
       return null
     } finally {
@@ -242,7 +248,7 @@ export function ExternalProxyCard() {
   const handleAdd = async () => {
     const selectedProfile = availableProfiles.find((profile) => profile.id === selectedProfileId)
     if (!selectedProfile) {
-      setError('Выберите конкретный сервер для внешнего прокси')
+      setError(t('proxyPanel.select'))
       return
     }
     const slot = firstAvailableSlot(instances)
@@ -251,17 +257,17 @@ export function ExternalProxyCard() {
     nudgeMascot('proxy-start')
     const next = await runAction(slot, 'start', selectedProfile.id)
     if (next?.processRunning) {
-      addGlobalToast('success', `Внешний прокси ${slot} запущен`, next.proxyUrl ?? undefined)
+      addGlobalToast('success', t('proxyPanel.started', { slot }), next.proxyUrl ?? undefined)
       addLog('info', `Внешний прокси ${slot} запущен: ${next.proxyUrl} (${next.profileName ?? 'без имени'})`)
     }
   }
 
   const handleStop = async (instance: ExternalProxyInstanceStatus) => {
     addLog('info', `Внешний прокси ${instance.slot}: останавливаем`)
-    nudgeMascot('proxy-stop')
     const next = await runAction(instance.slot, 'stop')
     if (next) {
-      addGlobalToast('info', `Внешний прокси ${instance.slot} остановлен`)
+      nudgeMascot('proxy-stop')
+      addGlobalToast('info', t('proxyPanel.stopped', { slot: instance.slot }))
       addLog('info', `Внешний прокси ${instance.slot} остановлен`)
     }
   }
@@ -271,7 +277,7 @@ export function ExternalProxyCard() {
     nudgeMascot('proxy-rotate')
     const next = await runAction(instance.slot, 'rotate')
     if (next?.processRunning) {
-      addGlobalToast('success', `Профиль прокси ${instance.slot} сменён`, next.profileName ?? undefined)
+      addGlobalToast('success', t('proxyPanel.rotated', { slot: instance.slot }), next.profileName ?? undefined)
       addLog('info', `Внешний прокси ${instance.slot}: ${next.profileName ?? 'без имени'}`)
     }
   }
@@ -283,15 +289,18 @@ export function ExternalProxyCard() {
     addLog('info', 'Внешние прокси: останавливаем все')
     try {
       const next = await window.electronAPI.externalProxyStopAll()
-      applyStatus(next ?? STOPPED)
+      if (!next) throw new Error(t('proxyPanel.unconfirmed'))
+      applyStatus(next)
+      void refreshStatus()
       scheduleRefreshRef.current()
+      if (next.instances.some(row => row.processRunning)) throw new Error(t('proxyPanel.unconfirmed'))
       nudgeMascot('proxy-stop-all')
-      addGlobalToast('info', `Остановлено внешних прокси: ${processRunningCount}`)
+      addGlobalToast('info', t('proxyPanel.allStopped'))
       addLog('info', `Внешние прокси: остановлено ${processRunningCount}`)
     } catch (err: any) {
       const message = err?.message || String(err)
       setError(message)
-      addGlobalToast('error', 'Не удалось остановить все внешние прокси', message)
+      addGlobalToast('error', t('proxyPanel.stopAllError'), message)
       addLog('error', `Внешние прокси: ошибка массовой остановки: ${message}`)
     } finally {
       setBusy(null)
@@ -306,14 +315,14 @@ export function ExternalProxyCard() {
         ? 'danger' as const
         : 'muted' as const
     const indicatorLabel = profile.status === 'online'
-      ? 'Сервер доступен'
+      ? t('proxyPanel.online')
       : profile.status === 'offline'
-        ? 'Сервер не отвечает'
-        : 'Сервер не проверен'
+        ? t('proxyPanel.offline')
+        : t('proxyPanel.unknown')
     const assignmentLabel = profile.active
-      ? 'уже в прокси'
+      ? t('proxyPanel.inUse')
       : profile.selectedForVpn
-        ? 'текущий VPN'
+        ? t('proxyPanel.currentVpn')
         : null
     return {
       value: profile.id,
@@ -325,19 +334,19 @@ export function ExternalProxyCard() {
   })
   return (
     // «Пломба» column of the dashboard panel row: count, picker + start, one line per proxy
-    <section className="swiss-panel">
+    <section className="swiss-panel swiss-proxy-panel">
       <header className="swiss-panel-head" data-perch="proxies" data-perch-y="bottom" data-perch-scale="0.32" data-perch-fit="gap">
-        <span className="swiss-label swiss-label-ink">Внешние прокси</span>
-        <button type="button" className="swiss-fact-action" onClick={handleStopAll} disabled={isBusy || processRunningCount === 0} title="Остановить все внешние прокси">
-          {busy?.action === 'stopAll' && <Loader2 className="mr-1 inline h-3 w-3 animate-spin" />}
-          стоп все
+        <span className="swiss-label swiss-label-ink">{t('proxyPanel.title')}</span>
+        <button type="button" className="swiss-fact-action" onClick={handleStopAll} disabled={isBusy || processRunningCount === 0} title={t('proxyPanel.stopAllTitle')}>
+          {busy?.action === 'stopAll' && <Loader2 className="mr-1 inline h-3 w-3 motion-safe:animate-spin" />}
+          {t('proxyPanel.stopAll')}
         </button>
       </header>
 
       <div className="swiss-proxy-top">
         <div className="swiss-proxy-summary">
           <span className="swiss-proxy-count">{processRunningCount}</span>
-          <span className="swiss-label">запущено</span>
+          <span className="swiss-label">{t('proxyPanel.running')}</span>
           {countrySummary && (
             <span className="swiss-mono swiss-proxy-countries" title={activeCountries.join(', ')}>
               {countrySummary}
@@ -348,11 +357,11 @@ export function ExternalProxyCard() {
           <MacSelect
             className="swiss-proxy-select"
             size="sm"
-            label="Сервер для нового прокси"
+            label={t('proxyPanel.server')}
             options={profileOptions}
             value={selectedProfileId}
             onChange={setSelectedProfileId}
-            placeholder={profileOptions.length ? 'Выберите сервер' : 'Нет доступных серверов'}
+            placeholder={profileOptions.length ? t('proxyPanel.select') : t('proxyPanel.noServers')}
             disabled={isBusy || profileOptions.length === 0}
           />
           <button
@@ -360,35 +369,42 @@ export function ExternalProxyCard() {
             className="swiss-proxy-start"
             onClick={handleAdd}
             disabled={isBusy || !selectedProfileId}
-            aria-label="Запустить прокси"
-            title="Запустить выбранный сервер как внешний прокси"
+            aria-label={t('proxyPanel.start')}
+            title={t('proxyPanel.startTitle')}
           >
-            {busy?.action === 'start' ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
+            {busy?.action === 'start' ? <Loader2 className="h-4 w-4 motion-safe:animate-spin" /> : <Plus className="h-4 w-4" />}
           </button>
         </div>
       </div>
 
       <div className="swiss-panel-body">
         {instances.length === 0 ? (
-          <p className="swiss-empty swiss-proxy-empty">Ни одного прокси не запущено.</p>
+          <p className="swiss-empty swiss-proxy-empty">{t('proxyPanel.empty')}</p>
         ) : (
           instances.map((instance) => {
             const rowBusy = busy?.slot === instance.slot
             const starting = instance.health === 'starting' || instance.health === 'rotating'
+            const health = t(`proxyPanel.health.${instance.autoDisabled ? 'disabled' : instance.health}`)
+            const rotate = t('proxyPanel.rotate', { slot: instance.slot })
+            const stop = t('proxyPanel.stop', { slot: instance.slot })
             return (
               <div key={instance.slot} className="swiss-proxy-row">
                 <div className="min-w-0">
                   <div className="swiss-proxy-name">
                     <span
                       className={cn('swiss-health-dot shrink-0', starting && 'is-unknown is-wait', !starting && instance.health !== 'healthy' && 'is-offline')}
-                      title={instance.lastError ?? instance.health}
+                      role="img"
+                      aria-label={health}
+                      title={instance.lastError ? `${health}: ${instance.lastError}` : health}
                     />
-                    <span className="truncate">{instance.profileName ?? 'Без имени'}</span>
+                    <span className="truncate">{instance.profileName ?? t('proxyPanel.unnamed')}</span>
                     {instance.country && <span className="swiss-mono swiss-proxy-cc">{instance.country}</span>}
                   </div>
                   <div className="swiss-mono swiss-proxy-meta" title={instance.proxyUrl ?? undefined}>
-                    {instance.port ? ':' + instance.port : instance.proxyUrl ?? '—'}
-                    {starting ? ' · запуск…' : instance.latencyMs !== null ? ' · ' + instance.latencyMs + ' мс' : ''}
+                    {instance.autoDisabled ? health : <>
+                      {instance.port ? ':' + instance.port : instance.proxyUrl ?? '—'}
+                      {starting ? ` · ${health}` : instance.latencyMs !== null ? ` · ${t('proxyPanel.latency', { ms: instance.latencyMs })}` : ''}
+                    </>}
                   </div>
                 </div>
                 <div className="swiss-proxy-actions">
@@ -397,20 +413,20 @@ export function ExternalProxyCard() {
                     className="swiss-icon-btn"
                     onClick={() => handleRotate(instance)}
                     disabled={isBusy}
-                    aria-label={`Сменить профиль прокси ${instance.slot}`}
-                    title={`Сменить профиль прокси ${instance.slot}`}
+                    aria-label={rotate}
+                    title={rotate}
                   >
-                    {rowBusy && busy?.action === 'rotate' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                    {rowBusy && busy?.action === 'rotate' ? <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
                   </button>
                   <button
                     type="button"
                     className="swiss-icon-btn is-danger"
                     onClick={() => handleStop(instance)}
                     disabled={isBusy}
-                    aria-label={`Остановить прокси ${instance.slot}`}
-                    title={`Остановить прокси ${instance.slot}`}
+                    aria-label={stop}
+                    title={stop}
                   >
-                    {rowBusy && busy?.action === 'stop' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Square className="h-3.5 w-3.5" />}
+                    {rowBusy && busy?.action === 'stop' ? <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" /> : <Square className="h-3.5 w-3.5" />}
                   </button>
                 </div>
               </div>

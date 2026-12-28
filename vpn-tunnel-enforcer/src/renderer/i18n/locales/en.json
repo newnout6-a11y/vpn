@@ -1,4 +1,42 @@
 {
+  "proxyPanel": {
+    "title": "External proxies",
+    "running": "running",
+    "server": "Server for new proxy",
+    "select": "Select a server",
+    "noServers": "No servers available",
+    "online": "Server online",
+    "offline": "Server not responding",
+    "unknown": "Server not checked",
+    "inUse": "already in use",
+    "currentVpn": "current VPN",
+    "start": "Start proxy",
+    "startTitle": "Start the selected server as an external proxy",
+    "stopAll": "Stop all",
+    "stopAllTitle": "Stop all external proxies",
+    "stop": "Stop proxy {{slot}}",
+    "rotate": "Switch profile for proxy {{slot}}",
+    "empty": "No proxies running.",
+    "unnamed": "Unnamed",
+    "latency": "{{ms}} ms",
+    "started": "External proxy {{slot}} started",
+    "stopped": "External proxy {{slot}} stopped",
+    "rotated": "Switched profile for proxy {{slot}}",
+    "allStopped": "All external proxies stopped",
+    "unconfirmed": "Could not confirm the new proxy status.",
+    "actionError": "External proxy action failed",
+    "stopAllError": "Could not stop all external proxies",
+    "health": {
+      "disabled": "Auto-disabled",
+      "stopped": "Stopped",
+      "starting": "Starting…",
+      "healthy": "Healthy",
+      "degraded": "Degraded",
+      "rotating": "Switching servers…",
+      "quarantined": "Quarantined",
+      "failed": "Failed"
+    }
+  },
   "tunnel": {
     "started": "Tunnel started. VPN connectivity is being checked.",
     "startedSmartRu": "Tunnel started with Smart RU: selected Russian resources connect directly. VPN connectivity is being checked."

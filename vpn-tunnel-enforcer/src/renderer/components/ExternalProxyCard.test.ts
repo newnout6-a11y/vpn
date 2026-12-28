@@ -1,7 +1,13 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { createElement } from 'react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import i18n from '../i18n'
+import { MASCOT_EVENT } from '../swiss/useMascot'
+import { useAppStore } from '../store'
 import {
+  ExternalProxyCard,
   EXTERNAL_PROXY_HEALTHY_REFRESH_INTERVAL_MS,
   EXTERNAL_PROXY_IDLE_REFRESH_INTERVAL_MS,
   EXTERNAL_PROXY_UNSTABLE_REFRESH_INTERVAL_MS,
@@ -69,15 +75,110 @@ describe('external proxy UI refresh policy', () => {
   })
 })
 
-describe('explicit external proxy assignment', () => {
-  const cardSource = readFileSync(join(process.cwd(), 'src', 'renderer', 'components', 'ExternalProxyCard.tsx'), 'utf8')
-  const serversSource = readFileSync(join(process.cwd(), 'src', 'renderer', 'pages', 'Servers.tsx'), 'utf8')
+// AT-09-008/009/011: exercise the actual picker and announcements, not TSX spelling.
+describe('external proxy dashboard', () => {
+  const toast = vi.fn()
+  const mascot = vi.fn((e: Event) => (e as CustomEvent).detail)
+  const original = useAppStore.getState()
+  const proxy = instanceFor({ slot: 2 })
+  const active = statusFor([proxy])
+  const stopped = statusFor([])
+  const api = {
+    externalProxyStatus: vi.fn(async () => active),
+    externalProxyList: vi.fn(async () => [
+      { id: 'busy', name: 'VPN', protocol: 'socks', selectedForVpn: true },
+      { id: 'a', name: 'Alpha', protocol: 'socks' },
+      { id: 'b', name: 'Beta', protocol: 'socks' }
+    ]),
+    externalProxyStart: vi.fn(),
+    externalProxyStop: vi.fn(),
+    externalProxyStopAll: vi.fn()
+  }
 
-  it('requires a selected profile when starting a new proxy slot', () => {
-    expect(cardSource).toContain('label="Сервер для нового прокси"')
-    expect(cardSource).toContain('externalProxyStart({ slot, profileId })')
-    expect(cardSource).not.toContain('externalProxyStart({ slot })')
+  beforeEach(async () => {
+    await i18n.changeLanguage('ru')
+    useAppStore.setState({ addGlobalToast: toast, addLog: vi.fn() })
+    vi.stubGlobal('electronAPI', api)
+    window.addEventListener(MASCOT_EVENT, mascot)
   })
+  afterEach(() => {
+    cleanup()
+    window.removeEventListener(MASCOT_EVENT, mascot)
+    vi.unstubAllGlobals()
+    vi.clearAllMocks()
+    useAppStore.setState(original)
+  })
+
+  it('skips the current VPN and starts the keyboard-selected profile in the first free slot', async () => {
+    api.externalProxyStart.mockResolvedValueOnce(active)
+    render(createElement(ExternalProxyCard))
+    await screen.findByText(/Alpha/)
+    const picker = screen.getByRole('combobox', { name: 'Сервер для нового прокси' })
+    fireEvent.click(picker)
+    fireEvent.keyDown(picker, { key: 'End' })
+    fireEvent.keyDown(picker, { key: 'Enter' })
+    fireEvent.click(screen.getByRole('button', { name: 'Запустить прокси' }))
+    await waitFor(() => expect(api.externalProxyStart).toHaveBeenCalledWith({ slot: 1, profileId: 'b' }))
+  })
+
+  it('does not announce a failed stop or remove the still-running proxy', async () => {
+    api.externalProxyStop.mockRejectedValueOnce(new Error('lease active'))
+    render(createElement(ExternalProxyCard))
+    fireEvent.click(await screen.findByRole('button', { name: 'Остановить прокси 2' }))
+    await screen.findByText('lease active')
+    expect(mascot).not.toHaveBeenCalled()
+    expect(screen.getByText('profile-1')).toBeTruthy()
+  })
+
+  it('announces a confirmed stop of just the selected slot', async () => {
+    api.externalProxyStop.mockResolvedValueOnce(stopped)
+    api.externalProxyStatus.mockResolvedValueOnce(active).mockResolvedValueOnce(stopped)
+    render(createElement(ExternalProxyCard))
+    fireEvent.click(await screen.findByRole('button', { name: 'Остановить прокси 2' }))
+    await screen.findByText('Ни одного прокси не запущено.')
+    expect(api.externalProxyStop).toHaveBeenCalledWith(2)
+    expect(mascot.mock.results.map(r => r.value)).toEqual(['proxy-stop'])
+  })
+
+  it('does not report all stopped when the returned snapshot still has an active proxy', async () => {
+    api.externalProxyStopAll.mockResolvedValueOnce(active)
+    render(createElement(ExternalProxyCard))
+    await screen.findByText('profile-1')
+    fireEvent.click(screen.getByTitle('Остановить все внешние прокси'))
+    await waitFor(() => expect(toast).toHaveBeenCalled())
+    expect(toast.mock.calls[0][0]).toBe('error')
+    expect(mascot).not.toHaveBeenCalled()
+  })
+
+  it('reports stop-all only after confirmation and makes released profiles available again', async () => {
+    api.externalProxyStatus.mockResolvedValueOnce(active).mockResolvedValueOnce(stopped)
+    api.externalProxyList.mockResolvedValueOnce([])
+    api.externalProxyStopAll.mockResolvedValueOnce(stopped)
+    render(createElement(ExternalProxyCard))
+    await screen.findByText('profile-1')
+    const stopAll = screen.getByTitle('Остановить все внешние прокси') as HTMLButtonElement
+    fireEvent.click(stopAll)
+    await screen.findByText(/Alpha/)
+    expect(api.externalProxyStopAll).toHaveBeenCalledTimes(1)
+    expect(stopAll.disabled).toBe(true)
+    expect(mascot.mock.results.map(r => r.value)).toEqual(['proxy-stop-all'])
+  })
+
+  it('exposes automatic disablement visibly, retains the reason and disables stop-all', async () => {
+    await i18n.changeLanguage('en')
+    api.externalProxyStatus.mockResolvedValueOnce(statusFor([instanceFor({
+      processRunning: false, running: false, autoDisabled: true, health: 'failed', lastError: 'transport failed'
+    })]))
+    render(createElement(ExternalProxyCard))
+    await screen.findByText('profile-1')
+    expect(screen.getByText('Auto-disabled')).toBeTruthy()
+    expect(screen.getByRole('img', { name: 'Auto-disabled' }).title).toContain('transport failed')
+    expect((screen.getByRole('button', { name: 'Stop all' }) as HTMLButtonElement).disabled).toBe(true)
+  })
+})
+
+describe('explicit external proxy assignment', () => {
+  const serversSource = readFileSync(join(process.cwd(), 'src', 'renderer', 'pages', 'Servers.tsx'), 'utf8')
 
   it('starts exactly one selected server from its row action', () => {
     expect(serversSource).toContain('externalProxyStartProfiles([profile.id])')

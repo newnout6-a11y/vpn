@@ -101,6 +101,12 @@ export const MacSelect: React.FC<MacSelectProps> = ({
     setDropdownOpen(false)
   }
 
+  // Focus stays on the combobox, so keyboard navigation does not scroll
+  // its active descendant into view automatically.
+  useEffect(() => {
+    if (open) document.getElementById(`${listboxId}-option-${activeIndex}`)?.scrollIntoView?.({ block: 'nearest' })
+  }, [open, activeIndex, listboxId])
+
   // Close on outside click
   useEffect(() => {
     if (!open) return
@@ -220,6 +226,7 @@ export const MacSelect: React.FC<MacSelectProps> = ({
                   key={option.value}
                   id={`${listboxId}-option-${optionIndex}`}
                   role="option"
+                    aria-disabled={option.disabled || undefined}
                   aria-selected={option.value === value}
                   className={cn(
                     size === 'sm' ? 'px-2 py-1 text-xs' : 'px-3 py-1.5 text-sm',

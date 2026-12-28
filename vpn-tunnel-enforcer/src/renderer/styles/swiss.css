@@ -763,7 +763,8 @@
 }
 @media (max-width: 860px) {
   .swiss-panels { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .swiss-skin > .space-y-6 > .swiss-panels { min-height: 380px; grid-template-rows: repeat(2, minmax(0, 1fr)); }
+  /* Leave room for one complete proxy row, including its status and controls. */
+  .swiss-skin > .space-y-6 > .swiss-panels { min-height: 420px; grid-template-rows: minmax(190px, 1fr) minmax(230px, 1fr); }
   .swiss-panels > :last-child { grid-column: 1 / -1; }
 }
 
@@ -774,6 +775,10 @@
 .c-swiss .swiss-slab-side .swiss-power { height: clamp(52px, 7.5vh, 68px); }
 
 /* External proxies column */
+/* The panel is at the bottom of the window. Expand over the slab, not into
+   the clipped row list. Keep that list independently scrollable. */
+.swiss-panels > .swiss-proxy-panel:has([role="listbox"]) { overflow: visible; }
+.swiss-proxy-select [role="listbox"] { bottom: calc(100% + 4px); }
 .swiss-proxy-top { display: flex; flex-shrink: 0; flex-direction: column; gap: 10px; padding: 12px 20px; }
 .swiss-proxy-summary { display: flex; min-width: 0; align-items: baseline; gap: 8px; }
 .c-swiss .swiss-proxy-count { font-size: 32px; font-weight: 900; line-height: 1; letter-spacing: -0.05em; font-variant-numeric: tabular-nums; }
