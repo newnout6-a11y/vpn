@@ -18,7 +18,7 @@
     "maintenance": {
       "protection": {
         "state": {
-          "proxyOnly": "Without the helper service there are no filters: protection works through the system proxy."
+          "proxyOnly": "Filters cannot be checked without the helper service. In Proxy mode, protection works through the system proxy."
         }
       }
     }

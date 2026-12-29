@@ -102,7 +102,9 @@ async fn the_running_session_follows_the_list() {
     let proxy = Arc::new(MemProxy(Mutex::new(users_proxy()), AtomicBool::new(false)));
     let journal = Arc::new(Journal::open(&place.dir, hardening::admit));
     let soft = Soft::new(journal.clone(), place.system(&proxy));
-    let addr = HostPort::parse("127.0.0.1:20811").unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let addr = HostPort::new("127.0.0.1", port).unwrap();
     let session = Arc::new(Applied {
         soft: soft.clone(),
         journal,
@@ -117,6 +119,9 @@ async fn the_running_session_follows_the_list() {
         .await
         .unwrap();
     assert_eq!(bring_up_to_date(&session).await, Follow::Current);
+    let pid = std::process::id();
+    assert_eq!(check_binding(&session, port, pid), Some(true));
+    assert_eq!(check_binding(&session, port, pid + 1), Some(false));
 
     // The user moved bank.example to the VPN: the next list drops it.
     sysproxy::set_bypass(list(&["shop.example"]));
@@ -133,6 +138,7 @@ async fn the_running_session_follows_the_list() {
 
     // Another program took the proxy over: left to the user.
     *proxy.0.lock() = users_proxy();
+    assert_eq!(check_binding(&session, port, pid), Some(false));
     sysproxy::set_bypass(list(&["other.example"]));
     assert_eq!(bring_up_to_date(&session).await, Follow::NotOurs);
     assert_eq!(*proxy.0.lock(), users_proxy());
@@ -161,6 +167,8 @@ async fn the_running_session_follows_the_list() {
     let want = sysproxy::applied_with(&addr, &list(&["retry.example"]));
     assert_eq!(*proxy.0.lock(), want);
 
+    drop(listener);
+    assert_eq!(check_binding(&session, port, pid), Some(false));
     // The session ended: its rollback is final.
     soft.rollback().await.unwrap();
     sysproxy::set_bypass(list(&["late.example"]));

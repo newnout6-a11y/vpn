@@ -81,8 +81,9 @@ impl DemoMaintenanceApi {
 fn proxy_only(p: &mut ProtectionView) {
     p.kill_switch = KillSwitchState::ProxyOnly;
     p.leak_protection_active = false;
-    p.dynamic_filters = 0;
-    p.persistent_filters = 0;
+    p.dynamic_filters = None;
+    p.persistent_filters = None;
+    p.last_verified = None;
 }
 
 /// Waits `ms`, or fails with `Cancelled` when `token` fires first.
@@ -123,10 +124,10 @@ impl MaintenanceApi for DemoMaintenanceApi {
     async fn verify_protection(&self) -> AppResult<ProtectionView> {
         tokio::time::sleep(Duration::from_millis(300)).await;
         let mut p = protection(self.scene);
+        p.last_verified = Some(now_ms());
         if self.proxy_only.get() {
             proxy_only(&mut p);
         }
-        p.last_verified = Some(now_ms());
         self.state.send_modify(|s| s.protection = Some(p.clone()));
         Ok(p)
     }
@@ -138,8 +139,13 @@ impl MaintenanceApi for DemoMaintenanceApi {
         let (scene, state) = (self.scene, self.state.clone());
         // Its own task: the page may go away, the repair still finishes every step.
         let task = tokio::spawn(async move {
+            let before = HealthSample {
+                report: report(scene),
+                protection: protection(scene),
+            };
             state.send_modify(|s| {
                 s.repair.running = true;
+                s.repair.evidence = None;
                 for (_, st) in &mut s.repair.steps {
                     *st = StepState::Pending;
                 }
@@ -154,11 +160,19 @@ impl MaintenanceApi for DemoMaintenanceApi {
                 s.repair.running = false;
                 if scene == Scene::Problems {
                     s.protection = Some(ProtectionView {
-                        persistent_filters: 0,
+                        persistent_filters: Some(0),
                         last_verified: Some(now_ms()),
                         ..protection(scene)
                     });
                 }
+                let after = HealthSample {
+                    report: report(scene),
+                    protection: s.protection.clone().unwrap_or_else(|| protection(scene)),
+                };
+                s.repair.evidence = Some(Arc::new(RepairEvidence {
+                    before,
+                    after: Ok(after),
+                }));
             });
             state.borrow().repair.clone()
         });

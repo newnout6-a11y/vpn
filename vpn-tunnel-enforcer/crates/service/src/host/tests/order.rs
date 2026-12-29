@@ -9,6 +9,40 @@ fn kill_switch(level: KillSwitchLevel) -> Request {
     }))
 }
 
+/// The observed policy can change while a repair waits in the service's
+/// queue. The automatic request must not turn into an unconditional reset.
+#[tokio::test]
+async fn evidence_service_rechecks_queued_filter_repair_and_preserves_always() {
+    let h = harness();
+    let mut c = Raw::open(&h).await;
+    let repair = || Request::RepairIdleFilters {
+        expected: KillSwitchLevel::Off,
+    };
+    c.send(2, repair()).await;
+    assert!(
+        matches!(c.answer(2).await, ServerFrame::Reply { reply, .. } if matches!(*reply, Reply::Cleaned { filters: 1, .. }))
+    );
+    h.kill.gate.send_replace(false);
+    c.send(3, kill_switch(KillSwitchLevel::Strict)).await;
+    wait_for("new level being applied", || {
+        h.kill.applying.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    c.send(4, repair()).await;
+    h.kill.gate.send_replace(true);
+    assert!(matches!(c.answer(3).await, ServerFrame::Reply { .. }));
+    assert!(matches!(c.answer(4).await, ServerFrame::Failed { .. }));
+    c.send(
+        5,
+        Request::RepairIdleFilters {
+            expected: KillSwitchLevel::Strict,
+        },
+    )
+    .await;
+    assert!(matches!(c.answer(5).await, ServerFrame::Failed { .. }));
+    assert_eq!(h.kill.level(), KillSwitchLevel::Strict);
+}
+
 /// Review service-a1: the second change waits for the first; the one sent last wins, for the
 /// kill switch and for the routing inputs alike.
 #[tokio::test]

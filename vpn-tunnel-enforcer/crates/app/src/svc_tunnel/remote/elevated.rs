@@ -22,10 +22,8 @@ use super::Remote;
 use super::tests::NoInputs;
 use crate::api_settings::test_support::TempDir;
 use crate::boot::service::RealService;
+use crate::support::test_user::Child;
 use crate::svc_core::docs::ProtectionDoc;
-
-#[path = "../../../tests/common/mod.rs"]
-mod common;
 
 const RESOURCES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../resources");
 /// Set only in the child: the helper proxy's port, and where it writes what happened.
@@ -180,7 +178,7 @@ async fn elevated_remote_tun_session_from_an_unelevated_app() {
         (CHILD_REPORT, report.as_os_str()),
     ];
     let args = [CHILD_TEST, "--exact", "--ignored", "--test-threads=1"];
-    let mut child = common::Child::spawn(&exe, &args, &envs);
+    let mut child = Child::spawn(&exe, &args, &envs);
     let code = tokio::task::spawn_blocking(move || child.exit_within(Duration::from_secs(180)))
         .await
         .expect("wait for the child");

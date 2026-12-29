@@ -25,6 +25,8 @@ pub(crate) struct Census {
     pub session_block: bool,
     /// Keep these IDs for cleanup but do not claim they protect traffic.
     pub unconfirmed_session: bool,
+    /// An unexpected persistent row cannot count as protection, or as absence.
+    pub unconfirmed_persistent: bool,
 }
 
 /// What [`super::remove_all`] deleted.
@@ -185,8 +187,13 @@ fn census_of(filters: Vec<(FilterInfo, u32)>) -> Census {
     let mut census = Census::default();
     for (f, conditions) in filters {
         if f.is_persistent() {
-            if f.flags_valid(false) {
+            if f.flags_valid(false)
+                && f.provider == Some(PROVIDER_KEY)
+                && f.sublayer == SUBLAYER_KEY
+            {
                 census.persistent.push(f.id);
+            } else {
+                census.unconfirmed_persistent = true;
             }
             continue;
         }
@@ -318,6 +325,20 @@ mod tests {
             let report = census_of(vec![(inactive, 0)]);
             assert!(report.unconfirmed_session && !report.session_block);
             assert_eq!(report.dynamic, [42], "still visible to cleanup");
+        }
+        for bad in [
+            FilterInfo {
+                flags: FWPM_FILTER_FLAG_PERSISTENT.0 | FWPM_FILTER_FLAG_DISABLED.0,
+                ..row.clone()
+            },
+            FilterInfo {
+                flags: FWPM_FILTER_FLAG_PERSISTENT.0,
+                sublayer: GUID::zeroed(),
+                ..row.clone()
+            },
+        ] {
+            let census = census_of(vec![(bad, 0)]);
+            assert!(census.persistent.is_empty() && census.unconfirmed_persistent);
         }
         let strict = census_of(vec![(
             FilterInfo {

@@ -50,7 +50,6 @@ pub fn MaintenancePage() -> Element {
         .iter()
         .position(|p| *p == Page::Maintenance)
         .map(nav_number);
-    let test = ctl.test.read().clone();
     let fault = state.read().fault.clone();
     rsx! {
         div { class: "c-swiss swiss-skin mt-page",
@@ -61,11 +60,9 @@ pub fn MaintenancePage() -> Element {
             }
             div { class: "mt-sections",
                 view::StatePanel { ctl }
-                view::StepsPanel { ctl }
+                view::TestPanel { ctl }
                 view::ResultsPanel { ctl }
-                if let Some(test) = test {
-                    view::LeakPanel { test: test.leak }
-                }
+                view::StepsPanel { ctl }
                 network::NetworkPanel { state }
                 capture::CapturePanel { ctl }
                 if let Some(fault) = fault {

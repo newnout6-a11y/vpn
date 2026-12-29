@@ -15,7 +15,36 @@ use super::rules::{self, Outcome};
 use crate::lang::tr;
 use crate::widgets::{JobSlot, ToastKind, Toasts, UiError};
 
-/// Page state and jobs (Copy handles owned by the page root, so they die with it).
+/// Only completed results survive remounts, in this window's memory. Never
+/// persist addresses or logs to preferences or resurrect jobs and dialogs.
+#[derive(Clone, Default)]
+pub(crate) struct Results {
+    context: Option<(u64, TunnelPhase)>,
+    pub outcome: Option<Outcome>,
+    pub report: Option<SystemReport>,
+    pub test: Option<ProtectionTest>,
+    pub health_error: Option<Outcome>,
+    pub protection_error: Option<Outcome>,
+}
+
+impl Results {
+    pub fn stale(&self, state: &MaintenanceState) -> bool {
+        self.context
+            .is_some_and(|context| context != (state.revision, state.tunnel))
+    }
+
+    pub fn has_checks(&self) -> bool {
+        self.report.is_some() || self.test.is_some() || self.errors().next().is_some()
+    }
+
+    pub fn errors(&self) -> impl Iterator<Item = &Outcome> {
+        self.health_error.iter().chain(&self.protection_error)
+    }
+}
+
+static LAST: GlobalSignal<Results> = Signal::global(Results::default);
+
+/// The page owns the jobs; the window owns the last results.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Controller {
     api: CopyValue<Rc<dyn MaintenanceApi>>,
@@ -26,12 +55,7 @@ pub(crate) struct Controller {
     pub export: JobSlot<()>,
     pub capture: JobSlot<()>,
     pub legacy: JobSlot<()>,
-    /// The state panel's result line (health check, repair, protection test, ZIP).
-    pub outcome: Signal<Option<Outcome>>,
-    /// The last system report («Проверить» or the re-check after a repair).
-    pub report: Signal<Option<SystemReport>>,
-    /// The last finished protection test (leak result panel).
-    pub test: Signal<Option<ProtectionTest>>,
+    pub results: Signal<Results>,
     pub capture_outcome: Signal<Option<Outcome>>,
     pub legacy_outcome: Signal<Option<Outcome>>,
 }
@@ -50,9 +74,7 @@ pub(crate) fn use_controller(
         export: JobSlot::new(),
         capture: JobSlot::new(),
         legacy: JobSlot::new(),
-        outcome: Signal::new(None),
-        report: Signal::new(None),
-        test: Signal::new(None),
+        results: LAST.signal(),
         capture_outcome: Signal::new(None),
         legacy_outcome: Signal::new(None),
     })
@@ -132,38 +154,60 @@ impl Controller {
             || state.repair.running
     }
 
-    fn set_outcome(self, outcome: Outcome) {
-        let mut slot = self.outcome;
-        slot.set(Some(outcome));
+    fn prepare(mut self) {
+        let state = self.state.peek();
+        let mut results = self.results.write();
+        if results.context.is_none() || results.stale(&state) {
+            *results = Results {
+                context: Some((state.revision, state.tunnel)),
+                ..Results::default()
+            };
+        }
+        results.outcome = None;
+    }
+
+    /// Consult the sender, not the last frame: a session can change
+    /// between the last probe and the next render of the page.
+    fn still_current(self) -> bool {
+        !self.results.peek().stale(&self.api().state().borrow())
+    }
+
+    fn set_outcome(mut self, outcome: Outcome) {
+        self.results.write().outcome = Some(outcome);
     }
 
     /// «Проверить»: report + protection; the result line and the log say whether anything needs
     /// attention (`health-check-summary`, AT-00-005).
-    pub fn health_check(self) {
+    pub fn health_check(mut self) {
         if self.busy() {
             return;
         }
         tracing::info!(target: "ui", "maintenance: health check started");
         let api = self.api();
-        let mut report = self.report;
+        self.prepare();
+        self.results.write().report = None;
+        self.results.write().health_error = None;
         self.health.start(move |token| async move {
-            match run_health(&*api, token).await {
+            let answer = run_health(&*api, token).await;
+            if !self.still_current() {
+                return Ok(());
+            }
+            match answer {
                 Ok((r, protection)) => {
                     let outcome = rules::health_outcome(Some(&protection), &r);
                     log_summary("health check", "health-check-summary", outcome.verdict);
-                    report.set(Some(r));
+                    self.results.write().report = Some(r);
                     self.set_outcome(outcome);
                 }
                 Err(err) if err.kind == ErrorKind::Cancelled => return Err(err),
                 Err(err) => {
-                    // An old green report must not keep the state badge green.
-                    report.set(None);
                     tracing::error!(target: "ui", error = %err, "maintenance: health check failed");
                     let outcome = Outcome {
                         verdict: Verdict::Fail,
                         parts: vec![Msg::new("ui.maintenance.health.failed"), err.user_msg()],
                     };
                     toast(ToastKind::Error, "ui.maintenance.title", &outcome);
+                    self.results.write().health_error = Some(outcome.clone());
                     self.set_outcome(outcome);
                 }
             }
@@ -217,13 +261,13 @@ fn repair_allowed(tunnel: TunnelPhase) -> bool {
 }
 
 impl Controller {
-    /// «Починить» (after the confirmation): refused here while a session exists; otherwise the
-    /// backend runs the steps, then the health check runs again. Every path ends in a result
-    /// line (U-13).
-    pub fn repair(self) {
+    /// The backend owns both measurements as well as the individual operations.
+    /// Leaving this page must not cancel the final read-back.
+    pub fn repair(mut self) {
         if self.busy() {
             return;
         }
+        self.prepare();
         if !repair_allowed(self.state.peek().tunnel) {
             let outcome = Outcome::new(
                 Verdict::Warn,
@@ -235,47 +279,49 @@ impl Controller {
             return;
         }
         let api = self.api();
-        let mut report = self.report;
-        self.repair.start(move |token| async move {
+        self.results.write().report = None;
+        self.results.write().test = None;
+        self.results.write().health_error = None;
+        self.results.write().protection_error = None;
+        self.repair.start(move |_| async move {
             let view = match api.repair().await {
                 Ok(view) => view,
                 Err(err) if err.kind == ErrorKind::Cancelled => return Err(err),
                 Err(err) => {
                     let err = UiError::from(err);
                     let outcome = Outcome::new(error_verdict(&err), err.msg.clone());
-                    journal(outcome.verdict, &format!("auto-repair not run: {}", err.msg.key));
-                    toast(toast_kind(outcome.verdict), "ui.maintenance.title", &outcome);
+                    log_summary(
+                        "auto-repair refused",
+                        "auto-repair-summary",
+                        outcome.verdict,
+                    );
+                    toast(
+                        toast_kind(outcome.verdict),
+                        "ui.maintenance.title",
+                        &outcome,
+                    );
                     self.set_outcome(outcome);
                     return Ok(());
                 }
             };
-            let mut outcome = rules::repair_outcome(&view.steps);
-            // The previous health report predates changes made by this repair.
-            report.set(None);
-            match run_health(&*api, token).await {
-                Ok((r, protection)) => {
-                    let check = rules::health_outcome(Some(&protection), &r);
-                    if check.verdict != Verdict::Ok {
-                        outcome.verdict = rules::combine(outcome.verdict, check.verdict);
-                        outcome.parts.extend(check.parts);
-                    }
-                    report.set(Some(r));
-                }
-                Err(err) if err.kind == ErrorKind::Cancelled => return Err(err),
-                Err(err) => {
-                    tracing::warn!(target: "ui", error = %err, "maintenance: re-check after repair failed");
-                    outcome.verdict = rules::combine(outcome.verdict, Verdict::Warn);
-                    outcome.parts.push(Msg::new("ui.maintenance.repair.recheckFailed"));
-                    outcome.parts.push(err.user_msg());
-                }
+            let outcome = rules::repair_outcome(&view);
+            if !self.still_current() {
+                return Ok(());
+            }
+            if let Some(evidence) = &view.evidence
+                && let Ok(after) = &evidence.after
+                && after.report.ran_at > evidence.before.report.ran_at
+                && after.protection.idle
+                && !view.running
+            {
+                self.results.write().report = Some(after.report.clone());
             }
             log_summary("auto-repair", "auto-repair-summary", outcome.verdict);
-            let kind = if outcome.verdict == Verdict::Ok {
-                ToastKind::Success
-            } else {
-                ToastKind::Warning
-            };
-            toast(kind, "ui.maintenance.title", &outcome);
+            toast(
+                toast_kind(outcome.verdict),
+                "ui.maintenance.title",
+                &outcome,
+            );
             self.set_outcome(outcome);
             Ok(())
         });
@@ -284,12 +330,13 @@ impl Controller {
     /// «Проверить защиту»: the leak and routing self-tests in parallel with their own tokens
     /// (children of the run's token: leaving the page cancels both; one failure cancels the
     /// other); only with an active session.
-    pub fn protection_test(self) {
+    pub fn protection_test(mut self) {
         if self.busy() {
             return;
         }
-        let mut test = self.test;
-        test.set(None);
+        self.prepare();
+        self.results.write().test = None;
+        self.results.write().protection_error = None;
         if self.state.peek().tunnel != TunnelPhase::On {
             let outcome = Outcome::new(
                 Verdict::NotChecked,
@@ -317,13 +364,17 @@ impl Controller {
                 }
                 r
             };
-            match try_join(leak, route).await {
+            let answer = try_join(leak, route).await;
+            if !self.still_current() {
+                return Ok(());
+            }
+            match answer {
                 Ok((leak, route)) => {
                     let t = ProtectionTest { leak, route };
                     let outcome = rules::protection_outcome(&t);
-                    journal(outcome.verdict, &format!("protection test: leak {} / route {:?}", t.leak.verdict.name(), t.route.verdict));
+                    log_summary("protection test", "protection-test-summary", outcome.verdict);
                     toast(toast_kind(outcome.verdict), "ui.maintenance.protectionTest.title", &outcome);
-                    test.set(Some(t));
+                    self.results.write().test = Some(t);
                     self.set_outcome(outcome);
                 }
                 Err(err) if err.kind == ErrorKind::Cancelled => return Err(err),
@@ -331,6 +382,7 @@ impl Controller {
                     tracing::error!(target: "ui", error = %err, "maintenance: protection test failed");
                     let outcome = Outcome::error(&UiError::from(err));
                     toast(ToastKind::Error, "ui.maintenance.protectionTest.title", &outcome);
+                    self.results.write().protection_error = Some(outcome.clone());
                     self.set_outcome(outcome);
                 }
             }

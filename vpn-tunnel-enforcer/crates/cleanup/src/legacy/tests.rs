@@ -34,7 +34,8 @@ fn unelevated_calls_change_nothing() {
     }
     let dir = TempDir::new("run");
     let marker = Store::<CleanupMarker>::open(dir.path());
-    for mode in [Mode::Startup, Mode::Again] {
+    assert_eq!(has_leftovers().unwrap_err().kind, ErrorKind::Permission);
+    for mode in [Mode::Startup, Mode::Repair] {
         let err = run(&marker, &ctx(), mode).unwrap_err();
         assert_eq!(err.kind, ErrorKind::Permission);
         assert_eq!(err.user_msg().key, "cleanup.legacy.needsAdmin");
@@ -54,6 +55,32 @@ fn root_is_under_program_data() {
 
 fn record(step: StepId, outcome: Outcome) -> StepRecord {
     StepRecord::new(step, outcome, "")
+}
+
+#[test]
+fn repair_needs_clean_readback_even_when_every_command_reported_success() {
+    let mut report = CleanupReport::default();
+    assert!(!repair_verified(&report, Some(Evidence::default())));
+    report.push(record(StepId::Files, Outcome::Done).changed(true));
+    assert!(!repair_verified(&report, None));
+    assert!(!repair_verified(
+        &report,
+        Some(Evidence {
+            files: true,
+            ..Evidence::default()
+        })
+    ));
+    assert!(!repair_verified(
+        &report,
+        Some(Evidence {
+            tasks: true,
+            ..Evidence::default()
+        })
+    ));
+    assert!(repair_verified(&report, Some(Evidence::default())));
+    report.push(record(StepId::LegacyWfp, Outcome::Skipped));
+    assert!(!repair_verified(&report, Some(Evidence::default())));
+    assert!(!Evidence::default().matches(&journals()));
 }
 
 fn journals() -> Journals {

@@ -5,7 +5,7 @@
 use vpnte_base::{AppError, AppResult};
 use vpnte_service::pipe::client::CallError;
 use vpnte_service::proto::{Reply, Request};
-use vpnte_winnet::wfp::{ProtectionSettings, ProtectionStatus, RemoveReport};
+use vpnte_winnet::wfp::{FilterCleanup, ProtectionSettings, ProtectionStatus, RemoveReport};
 
 use super::{Remote, unexpected};
 
@@ -41,10 +41,14 @@ impl Remote {
         block_on(async { Ok(self.refresh().await?.protection.to_status()) })
     }
 
-    /// Removes every filter of ours (the service refuses it while a session runs).
-    pub(in crate::svc_tunnel) fn cleanup(&self) -> AppResult<RemoveReport> {
+    /// No fallback to `Cleanup`: an older service must refuse idle repair.
+    pub(in crate::svc_tunnel) fn cleanup(&self, mode: FilterCleanup) -> AppResult<RemoveReport> {
+        let request = match mode {
+            FilterCleanup::Manual => Request::Cleanup,
+            FilterCleanup::RepairIdle { expected } => Request::RepairIdleFilters { expected },
+        };
         block_on(async {
-            match self.call(Request::Cleanup).await? {
+            match self.call(request).await? {
                 Reply::Cleaned {
                     filters,
                     sublayer,

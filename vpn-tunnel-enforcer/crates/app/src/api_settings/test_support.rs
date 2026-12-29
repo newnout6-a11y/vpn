@@ -32,7 +32,8 @@ use vpnte_tunnel::history::History;
 use vpnte_tunnel::lifecycle::{ConnError, Done, SessionView, ShutdownReport};
 use vpnte_winnet::autostart::{AutostartOs, AutostartState};
 use vpnte_winnet::wfp::{
-    ExceptionKind, KillSwitchException, ProtectionSettings, RemoveReport, Toggles,
+    ExceptionKind, FilterCleanup, KillSwitchException, ProtectionSettings, ProtectionStatus,
+    RemoveReport, Toggles,
 };
 
 use crate::services::{Backend, Engines, KillSwitchStatus, TunnelOps};
@@ -144,6 +145,8 @@ pub struct FakeTunnel {
     pub evidence: watch::Sender<IpEvidence>,
     pub traffic: watch::Sender<TrafficStats>,
     pub level: Mutex<KillSwitchLevel>,
+    pub filter_reads: Mutex<std::collections::VecDeque<ProtectionStatus>>,
+    pub filter_actions: Mutex<Vec<FilterCleanup>>,
     /// Optional synthetic owner that can fail after persisting, like a failed restart.
     pub protection_store: Mutex<Option<Arc<Store<ProtectionDoc>>>>,
     pub fail_after_toggle: std::sync::atomic::AtomicBool,
@@ -183,6 +186,8 @@ impl FakeTunnel {
             evidence: watch::Sender::new(IpEvidence::default()),
             traffic: watch::Sender::new(TrafficStats::default()),
             level: Mutex::new(KillSwitchLevel::Off),
+            filter_reads: Default::default(),
+            filter_actions: Default::default(),
             protection_store: Mutex::new(None),
             fail_after_toggle: Default::default(),
             fail_after_level: Default::default(),
@@ -245,13 +250,10 @@ impl TunnelOps for FakeTunnel {
     fn snapshot(&self) -> watch::Receiver<TunnelSnapshot> {
         self.snapshot.subscribe()
     }
-    async fn repair_engines(
-        &self,
-        sweep: crate::services::SweepEngines,
-    ) -> AppResult<vpnte_winnet::process::SweepReport> {
+    async fn repair_idle(&self, job: crate::services::IdleRepair) -> AppResult<()> {
         // Let tests move the runtime after the initial check, before actual admission.
         tokio::task::yield_now().await;
-        sweep()
+        job()
     }
     fn session(&self) -> watch::Receiver<Option<SessionView>> {
         self.session.subscribe()
@@ -283,7 +285,7 @@ impl TunnelOps for FakeTunnel {
                 level: *self.level.lock(),
                 ..ProtectionSettings::default()
             },
-            wfp: None,
+            wfp: self.filter_reads.lock().pop_front(),
         }
     }
     async fn set_kill_switch_level(&self, level: KillSwitchLevel) -> AppResult<()> {
@@ -336,8 +338,15 @@ impl TunnelOps for FakeTunnel {
     async fn remove_exception(&self, _id: String) -> AppResult<()> {
         Err(needs_admin())
     }
-    async fn release_kill_switch(&self) -> AppResult<RemoveReport> {
-        Err(needs_admin())
+    async fn cleanup_filters(&self, mode: FilterCleanup) -> AppResult<RemoveReport> {
+        self.filter_actions.lock().push(mode);
+        if !self.tun_available() {
+            return Err(needs_admin());
+        }
+        Ok(RemoveReport {
+            filters: 1,
+            ..RemoveReport::default()
+        })
     }
     fn ip_evidence(&self) -> watch::Receiver<IpEvidence> {
         self.evidence.subscribe()

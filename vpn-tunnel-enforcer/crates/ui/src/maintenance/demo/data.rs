@@ -24,16 +24,17 @@ pub(super) fn protection(scene: Scene) -> ProtectionView {
             KillSwitchState::Armed
         },
         leak_protection_active: connected,
-        dynamic_filters: if connected { 14 } else { 0 },
-        persistent_filters: 0,
-        bfe_running: true,
-        firewall_blocks: Vec::new(),
+        idle: !connected,
+        dynamic_filters: Some(if connected { 14 } else { 0 }),
+        persistent_filters: Some(0),
+        bfe_running: Some(true),
+        firewall_blocks: Some(Vec::new()),
         last_verified: Some(now_ms() - 40_000),
     };
     if scene == Scene::Problems {
-        p.bfe_running = false;
-        p.persistent_filters = 6;
-        p.firewall_blocks = vec![
+        p.bfe_running = Some(false);
+        p.persistent_filters = Some(6);
+        p.firewall_blocks = Some(vec![
             FirewallBlock {
                 profile: FwProfile::Private,
                 active: true,
@@ -42,7 +43,7 @@ pub(super) fn protection(scene: Scene) -> ProtectionView {
                 profile: FwProfile::Domain,
                 active: false,
             },
-        ];
+        ]);
     }
     p
 }
@@ -145,6 +146,7 @@ pub(super) fn legacy(scene: Scene) -> LegacyView {
 
 pub(super) fn initial_state(scene: Scene) -> MaintenanceState {
     MaintenanceState {
+        revision: 0,
         tunnel: if scene.connected() {
             TunnelPhase::On
         } else {
@@ -464,14 +466,18 @@ pub(super) fn route_result(scene: Scene) -> RouteTestView {
     if scene.connected() {
         RouteTestView {
             verdict: RouteVerdict::Ok,
-            message: demo("route.ok")
-                .arg("vpn", "203.0.113.40")
-                .arg("direct", "198.51.100.23"),
+            message: Msg::new("ui.maintenance.protectionTest.routeOk"),
+            detail: Some(
+                demo("route.ok")
+                    .arg("vpn", "203.0.113.40")
+                    .arg("direct", "198.51.100.23"),
+            ),
         }
     } else {
         RouteTestView {
             verdict: RouteVerdict::TunnelOff,
             message: demo("route.off"),
+            detail: None,
         }
     }
 }

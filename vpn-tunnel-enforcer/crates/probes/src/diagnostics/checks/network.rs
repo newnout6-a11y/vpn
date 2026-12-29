@@ -20,8 +20,12 @@ pub enum ProxyState {
         external_tunnel: bool,
         listeners: usize,
     },
-    /// The proxy and whether it accepted a TCP connection.
-    Probed { addr: String, open: bool },
+    /// A public HTTPS echo succeeded, or the proxy explicitly refused connections.
+    Probed {
+        addr: String,
+        open: bool,
+    },
+    Unverified,
 }
 
 /// System proxy settings as report rows (credentials stripped).
@@ -59,12 +63,19 @@ pub fn system_proxy_rows(sp: &SystemProxy) -> Vec<String> {
 /// `proxy-current`: the local proxy Hard mode uses (B: never a warning in Direct VPN mode).
 pub fn proxy_item(state: &ProxyState, rows: Vec<String>) -> CheckItem {
     let (verdict, value) = match state {
+        ProxyState::Unverified => (
+            Some(Verdict::NotChecked),
+            Msg::new("probes.diag.proxy.unknown"),
+        ),
         ProxyState::DirectVpn(true) => (None, Msg::new("probes.diag.proxy.directVpnUnused")),
         ProxyState::DirectVpn(false) => (None, Msg::new("probes.diag.proxy.directVpnIdle")),
         ProxyState::Missing {
             external_tunnel: true,
             ..
-        } => (None, Msg::new("probes.diag.proxy.externalTunnel")),
+        } => (
+            Some(Verdict::NotChecked),
+            Msg::new("probes.diag.proxy.externalTunnel"),
+        ),
         ProxyState::Missing { listeners, .. } if *listeners > 0 => (
             Some(Verdict::Warn),
             Msg::new("probes.diag.proxy.notSelected").arg("count", listeners),
@@ -127,7 +138,7 @@ pub fn adapter_items(inventory: &Result<Vec<Adapter>, String>) -> [CheckItem; 2]
                     id,
                     Category::Network,
                     label,
-                    Some(Verdict::Fail),
+                    Some(Verdict::NotChecked),
                     Msg::new("probes.diag.readFailed"),
                 )
                 .details(vec![e.clone()], 1)
@@ -205,12 +216,12 @@ pub const CAPTURE_PREFIXES: [&str; 6] = [
     "8000::/1",
 ];
 
-/// `routes`: default / half-default routes. While our TUN runs they (or the best route to the
-/// Internet) must go through it; a TUN without them is a warning, not "fine".
+/// A route table may include a perfectly valid, unused half-default route.
+/// Only the stack's effective selection for our session can confirm capture.
 pub fn routes_item(
     routes: &Result<Vec<Route>, String>,
     alias_of: impl Fn(u64) -> String,
-    tun_luid: Option<u64>,
+    running: bool,
     best_via_tun: Option<bool>,
 ) -> CheckItem {
     let routes = match routes {
@@ -220,7 +231,11 @@ pub fn routes_item(
                 "routes",
                 Category::Network,
                 "probes.diag.routes.label",
-                Some(Verdict::Fail),
+                Some(if running && best_via_tun == Some(false) {
+                    Verdict::Fail
+                } else {
+                    Verdict::NotChecked
+                }),
                 Msg::new("probes.diag.readFailed"),
             )
             .details(vec![e.clone()], 1);
@@ -242,13 +257,15 @@ pub fn routes_item(
             )
         })
         .collect();
-    let via_tun = tun_luid.is_some_and(|luid| capture.iter().any(|r| r.luid == luid))
-        || best_via_tun == Some(true);
-    let (verdict, value) = match (tun_luid.is_some(), via_tun) {
-        (true, true) => (Some(Verdict::Ok), Msg::new("probes.diag.routes.viaTun")),
-        (true, false) => (
-            Some(Verdict::Warn),
+    let (verdict, value) = match (running, best_via_tun) {
+        (true, Some(true)) => (Some(Verdict::Ok), Msg::new("probes.diag.routes.viaTun")),
+        (true, Some(false)) => (
+            Some(Verdict::Fail),
             Msg::new("probes.diag.routes.notViaTun"),
+        ),
+        (true, None) => (
+            Some(Verdict::NotChecked),
+            Msg::new("probes.diag.routes.unknown"),
         ),
         (false, _) => (
             None,
@@ -268,6 +285,17 @@ pub fn routes_item(
 /// `dns-resolve`: the OS resolver answers for `example.com` (A and AAAA count independently).
 pub fn dns_item(answer: &Result<Vec<IpAddr>, String>) -> CheckItem {
     let (verdict, value, rows) = match answer {
+        Ok(ips)
+            if ips
+                .iter()
+                .any(|addr| !vpnte_core::net::is_public_ip(vpnte_core::net::unmap(*addr))) =>
+        {
+            (
+                Verdict::NotChecked,
+                Msg::new("probes.diag.dns.synthetic"),
+                Vec::new(),
+            )
+        }
         Ok(ips) if !ips.is_empty() => (
             Verdict::Ok,
             Msg::new("probes.diag.dns.records").arg("count", ips.len()),
@@ -292,42 +320,53 @@ pub fn dns_item(answer: &Result<Vec<IpAddr>, String>) -> CheckItem {
     .details(rows, 8)
 }
 
-/// `proxy-listeners` / `proxy-processes`: clients found on this machine. Expected in local-proxy
-/// mode (none = warning); informational in Direct VPN mode, where none is normal.
+/// Names and typical ports are hints, never proof that the actual upstream
+/// works or is missing. A custom client on an arbitrary port is valid too.
 pub fn client_items(
-    listeners: &[crate::diagnostics::ListenerInfo],
-    processes: &[ProcessRow],
+    listeners: Option<&[crate::diagnostics::ListenerInfo]>,
+    processes: Option<&[ProcessRow]>,
     direct_vpn: bool,
 ) -> [CheckItem; 2] {
-    let judge = |n: usize| match (direct_vpn, n) {
-        (true, _) => None,
-        (false, 0) => Some(Verdict::Warn),
-        (false, _) => Some(Verdict::Ok),
+    let item = |id, label: &'static str, value: &'static str, rows: Option<Vec<String>>| match rows
+    {
+        Some(rows) => CheckItem::new(
+            id,
+            Category::Proxy,
+            label,
+            None,
+            Msg::new(value).arg("count", rows.len()),
+        )
+        .details(rows, 16),
+        None => CheckItem::new(
+            id,
+            Category::Proxy,
+            label,
+            (!direct_vpn).then_some(Verdict::NotChecked),
+            Msg::new("probes.diag.readFailed"),
+        ),
     };
-    let l_rows = listeners
-        .iter()
-        .map(|l| format!("{}:{} pid={}", l.process, l.addr, l.pid))
-        .collect();
-    let p_rows = processes
-        .iter()
-        .map(|p| format!("{} pid={}", p.name, p.pid))
-        .collect();
+    let l_rows = listeners.map(|list| {
+        list.iter()
+            .map(|l| format!("{}:{} pid={}", l.process, l.addr, l.pid))
+            .collect()
+    });
+    let p_rows = processes.map(|list| {
+        list.iter()
+            .map(|p| format!("{} pid={}", p.name, p.pid))
+            .collect()
+    });
     [
-        CheckItem::new(
+        item(
             "proxy-listeners",
-            Category::Proxy,
             "probes.diag.listeners.label",
-            judge(listeners.len()),
-            Msg::new("probes.diag.listeners.value").arg("count", listeners.len()),
-        )
-        .details(l_rows, 16),
-        CheckItem::new(
+            "probes.diag.listeners.value",
+            l_rows,
+        ),
+        item(
             "proxy-processes",
-            Category::Proxy,
             "probes.diag.processes.label",
-            judge(processes.len()),
-            Msg::new("probes.diag.processes.value").arg("count", processes.len()),
-        )
-        .details(p_rows, 16),
+            "probes.diag.processes.value",
+            p_rows,
+        ),
     ]
 }

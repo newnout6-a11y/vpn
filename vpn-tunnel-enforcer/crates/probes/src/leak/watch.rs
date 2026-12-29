@@ -243,8 +243,12 @@ mod tests {
     }
 
     fn runs(env: &FakeEnv) -> usize {
-        // default read + one cross-check + one bound probe per run on the clean fixture
-        env.calls.load(Ordering::SeqCst) / 3
+        // Count actual requests of one type, independent of the number of adapters.
+        env.urls
+            .lock()
+            .iter()
+            .filter(|u| u.as_str() == super::super::self_test::DEFAULT_URL)
+            .count()
     }
 
     /// AT-07-002: with the gate closed nothing runs (periodic or triggered); open, the periodic

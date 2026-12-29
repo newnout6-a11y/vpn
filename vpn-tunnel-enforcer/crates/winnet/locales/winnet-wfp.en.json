@@ -20,6 +20,8 @@
         "wfp": "WFP filter error ({{code}}); the previous filters stay in place.",
         "persist": "The protection settings could not be saved.",
         "sessionActive": "Disconnect the VPN before repairing the firewall rules: the kill switch cannot be removed safely while the TUN is active.",
+        "repairRefused": "Could not confirm that the filters are no longer needed. Protection was left unchanged.",
+        "cleanupUnverified": "Could not confirm the removal of leftover filters after repair.",
         "levelUnconfirmed": "The protection level change was not confirmed",
         "exceptionsUnconfirmed": "The exception update and its rollback were not confirmed. Core protection is kept. Check the firewall and try again."
       },

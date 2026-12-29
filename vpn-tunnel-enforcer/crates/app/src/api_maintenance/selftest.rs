@@ -2,13 +2,12 @@
 //! cross-checked) and the routing self-test (VPN exit vs direct exit, Smart RU). Both only with
 //! a session; no elevation needed. Soft sessions block nothing outside the system proxy
 //! (NOADMIN §2): reach from a physical address is judged as with the kill switch off, and the
-//! routing test, which measures the OS route, says it does not apply.
-use std::net::IpAddr;
+//! routing test measures the session's actual proxy, never the plain OS route.
 
 use tokio_util::sync::CancellationToken;
-use vpnte_base::types::{ClientDevice, KillSwitchLevel};
+use vpnte_base::types::KillSwitchLevel;
 use vpnte_base::{AppResult, Msg};
-use vpnte_probes::diagnostics::{self, RoutingInputs, RoutingVerdict};
+use vpnte_probes::diagnostics::{RoutingResult, RoutingVerdict};
 use vpnte_probes::leak::{
     AddrProbe, Reach, SelfTestResult, SelfTestVerdict, SystemEnv, report, run_self_test,
 };
@@ -38,37 +37,73 @@ pub(crate) async fn leak(shared: &Shared, cancel: CancellationToken) -> AppResul
         .during(run_self_test(&SystemEnv, level, &cancel))
         .await?
         .with_scope(listed_only);
-    tracing::info!(verdict = ?report(&result).verdict, probes = result.probes.len(),
-        "maintenance: leak self-test finished");
-    Ok(leak_view(&result))
+    let view = leak_view(&result);
+    let blocked = result
+        .probes
+        .iter()
+        .filter(|p| matches!(p.reach, Reach::NotReached { .. }))
+        .count();
+    let unknown: Vec<_> = result
+        .probes
+        .iter()
+        .filter_map(|p| match p.reach {
+            Reach::Inconclusive { why, curl_exit } => Some((why, curl_exit)),
+            _ => None,
+        })
+        .collect();
+    tracing::info!(
+        verdict = ?view.verdict, reason = %view.headline.key, level = ?level, listed_only,
+        inspected = result.inspection_complete, default_seen = result.default_v4.is_some(),
+        cross_checked = result.cross_checked, disagreement = result.services_disagree.is_some(),
+        probes = result.probes.len(), reached = result.reached().count(), blocked,
+        unknown = ?unknown, "maintenance: leak self-test finished"
+    );
+    Ok(view)
 }
 
 /// The routing self-test of the running session.
 pub(crate) async fn route(shared: &Shared, cancel: CancellationToken) -> AppResult<RouteTestView> {
-    let tunnel = shared.backend.tunnel()?.as_ref();
     let observed = session_run(shared, &cancel)?;
-    if !is_tun(&observed.status) {
-        return Ok(RouteTestView {
-            verdict: RouteVerdict::Inconclusive,
-            message: Msg::new("app.maintenance.route.softMode"),
-        });
-    }
     let settings = shared.backend.settings.snapshot();
-    let inputs = RoutingInputs {
-        tunnel_active: true,
-        direct: tunnel.probe_ctx(ClientDevice::default()).net.tun_direct,
-        tun_source: Some(IpAddr::V4(vpnte_winnet::adapters::TUN_V4.addr())),
-        smart_ru: settings.smart_ru_split,
-        disable_geo_lookup: settings.disable_geo_lookup,
-        other_vpn: observed.during(other_vpn()).await?,
-    };
+    let listed = listed_run(&shared.run_scope, &observed.status, || {
+        scope::saved_listed(&shared.backend.settings)
+    });
     let result = observed
-        .during(diagnostics::routing_test(inputs, cancel.clone()))
+        .during(crate::api_tools::measure_routing(
+            &observed.status,
+            &settings,
+            listed,
+            cancel.clone(),
+        ))
         .await??;
-    Ok(RouteTestView {
+    Ok(route_view(result))
+}
+
+/// Keep the endpoint observations for the full report. On the first screen
+/// say what the comparison actually proves, including an unverified RU path.
+pub(super) fn route_view(result: RoutingResult) -> RouteTestView {
+    let ru = result.smart_ru;
+    let key = match result.verdict {
+        RoutingVerdict::Leak => Some("app.maintenance.route.same"),
+        RoutingVerdict::Ok if ru.ru_goes_direct == Some(true) => {
+            Some("app.maintenance.route.smartOk")
+        }
+        RoutingVerdict::Ok => Some("ui.maintenance.protectionTest.routeOk"),
+        RoutingVerdict::Partial if ru.ru_goes_direct == Some(false) => {
+            Some("app.maintenance.route.ruViaVpn")
+        }
+        RoutingVerdict::Partial if ru.enabled => Some("app.maintenance.route.ruUnknown"),
+        _ => None,
+    };
+    let (message, detail) = match key {
+        Some(key) => (Msg::new(key), Some(result.message)),
+        None => (result.message, None),
+    };
+    RouteTestView {
         verdict: route_verdict(result.verdict),
-        message: result.message,
-    })
+        message,
+        detail,
+    }
 }
 
 /// Another VPN's tunnel carries the default route now, so the routing test's direct path leaves
@@ -109,7 +144,7 @@ fn is_tun(status: &TunStatus) -> bool {
 /// around it (p-app-split). The run's own scope labels and judges it, never the saved one: a
 /// flipped switch applies from the next connection (appsplit-b4, p-follow3). `saved` is read
 /// only for a run nobody has seen yet.
-fn listed_run(run: &RunScope, status: &TunStatus, saved: impl FnOnce() -> bool) -> bool {
+pub(super) fn listed_run(run: &RunScope, status: &TunStatus, saved: impl FnOnce() -> bool) -> bool {
     run.observe(scope::run_start(status), saved);
     is_tun(status) && run.listed()
 }

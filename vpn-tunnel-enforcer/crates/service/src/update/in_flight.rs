@@ -12,7 +12,7 @@ use tokio::sync::{broadcast, watch};
 use tokio::time::Instant;
 use vpnte_base::AppResult;
 use vpnte_base::types::{KillSwitchLevel, Notice};
-use vpnte_winnet::wfp::{ProtectionSettings, RemoveReport};
+use vpnte_winnet::wfp::{FilterCleanup, ProtectionSettings, RemoveReport};
 
 use crate::host::KillSwitch;
 use crate::proto::ProtectionWire;
@@ -122,9 +122,9 @@ impl<K: KillSwitch> KillSwitch for Counted<K> {
         self.inner.notices()
     }
 
-    async fn cleanup(&self) -> AppResult<RemoveReport> {
+    async fn cleanup(&self, mode: FilterCleanup) -> AppResult<RemoveReport> {
         let _call = self.in_flight.enter();
-        self.inner.cleanup().await
+        self.inner.cleanup(mode).await
     }
 
     async fn remove_all(&self) -> AppResult<()> {

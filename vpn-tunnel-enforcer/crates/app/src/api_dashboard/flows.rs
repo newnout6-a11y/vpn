@@ -230,7 +230,11 @@ impl TunnelOps for FakeTunnel {
     async fn remove_exception(&self, _id: String) -> AppResult<()> {
         Err(crate::svc_core::needs_admin())
     }
-    async fn release_kill_switch(&self) -> AppResult<RemoveReport> {
+    async fn cleanup_filters(
+        &self,
+        mode: vpnte_winnet::wfp::FilterCleanup,
+    ) -> AppResult<RemoveReport> {
+        assert_eq!(mode, vpnte_winnet::wfp::FilterCleanup::Manual);
         Err(crate::svc_core::needs_admin())
     }
     fn ip_evidence(&self) -> watch::Receiver<IpEvidence> {

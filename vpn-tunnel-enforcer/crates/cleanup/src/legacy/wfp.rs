@@ -10,6 +10,19 @@ use super::report::{Outcome, StepId, StepRecord};
 pub(crate) const LEGACY_SUBLAYER_NAME: &str = "VPNTE.IPv6.v1";
 const LAYERS: [Layer; 3] = [Layer::Connect6, Layer::Accept6, Layer::OutboundIpPacket6];
 
+/// The legacy GUID alone, without its historical name, is not an ownership proof.
+pub(super) fn pending() -> Option<bool> {
+    match Engine::open_persistent()
+        .ok()?
+        .sublayer(&LEGACY_IPV6_SUBLAYER)
+        .ok()?
+    {
+        None => Some(false),
+        Some(layer) if layer.name == LEGACY_SUBLAYER_NAME => Some(true),
+        Some(_) => None,
+    }
+}
+
 enum Cleanup<T> {
     Absent,
     Foreign,

@@ -204,7 +204,7 @@ fn load(
         };
     }
     let mut bytes = Vec::new();
-    if std::fs::File::open(&path)
+    if vpnte_core::paths::open_plain_input(&path)
         .and_then(|f| f.take(MAX_BYTES + 1).read_to_end(&mut bytes))
         .is_err()
     {

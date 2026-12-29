@@ -8,9 +8,11 @@ use vpnte_base::{ErrorKind, Msg};
 
 use super::routing::{
     EchoFn, EchoPath, RU_ECHOES, RoutingInputs, RoutingVerdict, TUNNEL_ECHOES,
-    derive_routing_verdict, first_ipv4, parse_echo, routing_test_with,
+    derive_routing_verdict, parse_echo, routing_test_with,
 };
 use super::*;
+
+mod evidence;
 
 fn ip(s: &str) -> IpAddr {
     s.parse().unwrap()
@@ -75,7 +77,16 @@ fn summary_rule() {
         summarize(&[item(Profile, Some(Verdict::Warn))]),
         Verdict::Warn
     );
-    // B-SD-2: not-checked rows count like information, never as "fine".
+    // Not-checked rows are not information, and never "fine".
+    let good = item(Network, Some(Verdict::Ok));
+    assert_eq!(
+        summarize(&[good.clone(), good.clone()]),
+        Verdict::NotChecked
+    );
+    assert_eq!(
+        summarize(&[good, item(Windows, Some(Verdict::NotChecked))]),
+        Verdict::NotChecked
+    );
     assert_eq!(
         summarize(&[item(Routing, Some(Verdict::NotChecked)), item(App, None)]),
         Verdict::NotChecked
@@ -85,7 +96,7 @@ fn summary_rule() {
             item(Routing, Some(Verdict::NotChecked)),
             item(Proxy, Some(Verdict::Ok))
         ]),
-        Verdict::Ok
+        Verdict::NotChecked
     );
 }
 
@@ -198,8 +209,8 @@ fn routing_compares_canonical_ips() {
     assert_eq!((v, split), (RoutingVerdict::Inconclusive, false));
 }
 
-/// Owner logs O-6 (15.11): another default-route VPN carries the direct path (its own RU
-/// routing sends the Russian host out by a third address): Ok with a calm note, never Partial;
+/// AT-04-001: another default-route VPN can change the RU exit.
+/// A third address cannot confirm the direct route;
 /// the Russian host on our own exit stays a real Partial there too.
 #[test]
 fn another_vpn_makes_the_ru_comparison_no_evidence() {
@@ -217,7 +228,7 @@ fn another_vpn_makes_the_ru_comparison_no_evidence() {
     assert_eq!(
         v("7.7.7.7"),
         (
-            RoutingVerdict::Ok,
+            RoutingVerdict::Partial,
             "probes.routing.smartOtherVpn".into(),
             true,
             None
@@ -227,26 +238,27 @@ fn another_vpn_makes_the_ru_comparison_no_evidence() {
     assert_eq!(v("5.5.5.5").1, "probes.routing.smartOk");
 }
 
-/// Echo bodies: strict for egress, octet-checked first quad for the RU page (junk skipped).
+/// AT-04-001: all echoes must be a single IPv4 answer, including the Russian one.
 #[test]
 fn echo_parsing() {
-    assert_eq!(parse_echo("203.0.113.9\n"), Some(ip("203.0.113.9")));
-    assert_eq!(parse_echo("\"203.0.113.9\""), Some(ip("203.0.113.9")));
+    assert_eq!(parse_echo("8.8.4.4\n"), Some(ip("8.8.4.4")));
+    assert_eq!(parse_echo("\"8.8.4.4\""), Some(ip("8.8.4.4")));
     assert_eq!(
-        parse_echo("fl=1\nh=1.1.1.1\nip=2001:db8::5\nts=1"),
-        Some(ip("2001:db8::5"))
+        parse_echo("fl=1\nh=1.1.1.1\nip=8.8.4.4\nts=1"),
+        Some(ip("8.8.4.4"))
     );
-    assert_eq!(parse_echo("<html>Your IP 203.0.113.9</html>"), None);
-    assert_eq!(
-        first_ipv4("Ваш IP: 5.5.5.5").map(IpAddr::V4),
-        Some(ip("5.5.5.5"))
-    );
-    let page = "<script>var layout=\"384.518.844.978\";</script>\nIP address: 62.118.134.108";
-    assert_eq!(first_ipv4(page).map(IpAddr::V4), Some(ip("62.118.134.108")));
-    assert_eq!(
-        first_ipv4("build 1.2.3.4.5, mask 10.0.0.256, id a1.2.3.4"),
-        None
-    );
+    for body in [
+        "<html>Your IP 8.8.4.4</html>",
+        "Ваш IP: 5.5.5.5",
+        "ip=1.1.1.1\nip=2.2.2.2",
+        "<script>\nip=5.5.5.5\n</script>",
+        "203.0.113.88",
+        "127.0.0.1",
+        "2606:4700::1",
+        "\"8.8.4.4",
+    ] {
+        assert_eq!(parse_echo(body), None, "{body}");
+    }
     assert!(
         RU_ECHOES
             .iter()
@@ -300,15 +312,15 @@ async fn routing_test_runs_the_paths() {
         (RoutingVerdict::Ok, Some(ip("9.9.9.9")), Some(ip("5.5.5.5")))
     );
     assert_eq!(r.smart_ru.ru_goes_direct, Some(true));
-    assert_eq!(calls.lock().len(), 3);
+    assert_eq!(calls.lock().len(), 5);
 
-    // Smart RU with geo lookups off: one call, the VPN echo; RU unknown.
+    // Smart RU with geo lookups off: only VPN echoes; RU unknown.
     let (f, calls) = echo("9.9.9.9", "", "");
     let r = routing_test_with(&inputs(true, true, false), &f, CancellationToken::new())
         .await
         .unwrap();
     assert_eq!((r.smart_ru.enabled, r.smart_ru.ru_host_ip), (true, None));
-    assert_eq!(*calls.lock(), vec![TUNNEL_ECHOES[0].to_string()]);
+    assert_eq!(*calls.lock(), TUNNEL_ECHOES);
     assert_eq!(r.verdict, RoutingVerdict::Inconclusive);
 }
 

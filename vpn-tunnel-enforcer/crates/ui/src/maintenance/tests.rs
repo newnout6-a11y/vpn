@@ -8,6 +8,8 @@ use super::model::*;
 use super::rules::*;
 use crate::widgets::{Tone, UiError};
 
+mod comparison;
+
 fn item(id: &str, category: DiagCategory, verdict: Option<Verdict>) -> DiagItem {
     DiagItem {
         id: id.into(),
@@ -29,16 +31,39 @@ fn healthy() -> ProtectionView {
         level: KillSwitchLevel::Standard,
         kill_switch: KillSwitchState::Engaged,
         leak_protection_active: true,
-        dynamic_filters: 12,
-        persistent_filters: 0,
-        bfe_running: true,
-        firewall_blocks: Vec::new(),
+        idle: false,
+        dynamic_filters: Some(12),
+        persistent_filters: Some(0),
+        bfe_running: Some(true),
+        firewall_blocks: Some(Vec::new()),
         last_verified: Some(1),
     }
 }
 
 fn keys(outcome: &Outcome) -> Vec<String> {
     outcome.parts.iter().map(|m| m.key.to_string()).collect()
+}
+
+/// AT-04-001: a new check must affect the headline without a hardcoded row ID.
+#[test]
+fn evidence_missing_critical_measurement_is_visible() {
+    for category in [
+        DiagCategory::Network,
+        DiagCategory::Routing,
+        DiagCategory::Proxy,
+        DiagCategory::Windows,
+        DiagCategory::Profile,
+    ] {
+        let r = report(vec![
+            item("ok", DiagCategory::App, Some(Verdict::Ok)),
+            item("new-check", category, Some(Verdict::NotChecked)),
+        ]);
+        assert_eq!(
+            health_summary(Some(&healthy()), Some(&r)),
+            Verdict::NotChecked
+        );
+        assert_eq!(important_items(&r), vec![&r.items[1]]);
+    }
 }
 
 /// AT-00-005: a Network warning with the protection fine → «есть пункты для внимания», logged
@@ -69,7 +94,7 @@ fn health_summary_levels() {
 }
 
 /// §7.6 `systemSummary`: none → not checked; only App ok → ok; a Proxy warn → warn; only
-/// non-critical categories count for nothing.
+/// a non-critical failure is visible but does not mean the tunnel failed.
 #[test]
 fn system_summary_counts_critical_categories_only() {
     assert_eq!(system_summary(None), Verdict::NotChecked);
@@ -84,11 +109,10 @@ fn system_summary_counts_critical_categories_only() {
         item("svc", DiagCategory::Windows, Some(Verdict::Fail)),
         item("info", DiagCategory::Tun, None),
     ]);
-    assert_eq!(system_summary(Some(&windows_only)), Verdict::NotChecked);
+    assert_eq!(system_summary(Some(&windows_only)), Verdict::Warn);
 }
 
-/// §7.6 `importantItems([{App,fail},{App,warn},{Proxy,warn},{Security,fail}])` → `[App fail,
-/// Proxy warn]` (Rust has no Security group; Windows is the non-critical stand-in); at most 8.
+/// AT-04-001: failures first, then warnings; at most eight independent of category.
 #[test]
 fn important_items_filter_and_limit() {
     let r = report(vec![
@@ -98,7 +122,7 @@ fn important_items_filter_and_limit() {
         item("d", DiagCategory::Windows, Some(Verdict::Fail)),
     ]);
     let ids: Vec<&str> = important_items(&r).iter().map(|i| i.id.as_str()).collect();
-    assert_eq!(ids, ["a", "c"]);
+    assert_eq!(ids, ["a", "d", "b", "c"]);
     let many = report(
         (0..12)
             .map(|i| item(&format!("n{i}"), DiagCategory::Network, Some(Verdict::Fail)))
@@ -146,7 +170,7 @@ fn step_detail_vectors() {
     assert_eq!(step_detail(&silent).key, "ui.maintenance.steps.done");
 }
 
-fn steps(outcomes: [StepState; 3]) -> Vec<(RepairStep, StepState)> {
+fn steps(outcomes: [StepState; RepairStep::ALL.len()]) -> Vec<(RepairStep, StepState)> {
     RepairStep::ALL.into_iter().zip(outcomes).collect()
 }
 
@@ -158,15 +182,11 @@ fn ok() -> StepState {
 /// cleanup and a partial rollback are failures that keep their evidence; all fine → done; a step
 /// without an outcome never reads as done.
 #[test]
-fn repair_outcome_is_honest() {
+fn receipts_alone_only_judge_the_steps() {
     let refused = StepState::Done(StepOutcome::blocked(Msg::new("conflict")));
-    let o = repair_outcome(&steps([ok(), refused, ok()]));
     assert_eq!(
-        (o.verdict, keys(&o)),
-        (
-            Verdict::Warn,
-            vec!["ui.maintenance.repair.warned".to_owned()]
-        )
+        steps_verdict(&steps([ok(), refused, ok(), ok()])),
+        Verdict::Warn
     );
 
     let partial = StepOutcome::failed(
@@ -174,8 +194,10 @@ fn repair_outcome_is_honest() {
             .arg("killed", 1)
             .arg("total", 2),
     );
-    let o = repair_outcome(&steps([ok(), ok(), StepState::Done(partial.clone())]));
-    assert_eq!(keys(&o), ["ui.maintenance.repair.failed"]);
+    assert_eq!(
+        steps_verdict(&steps([ok(), ok(), StepState::Done(partial.clone()), ok()])),
+        Verdict::Fail
+    );
     assert_eq!(step_status(&partial), Verdict::Fail);
     assert!(
         step_detail(&partial)
@@ -186,18 +208,17 @@ fn repair_outcome_is_honest() {
 
     let rollback = StepState::Done(StepOutcome::failed(Msg::new("errors.permission")));
     assert_eq!(
-        repair_outcome(&steps([ok(), rollback, ok()])).verdict,
+        steps_verdict(&steps([ok(), rollback, ok(), ok()])),
         Verdict::Fail
     );
 
-    let o = repair_outcome(&steps([ok(), ok(), ok()]));
     assert_eq!(
-        (o.verdict, keys(&o)),
-        (Verdict::Ok, vec!["ui.maintenance.repair.done".to_owned()])
+        steps_verdict(&steps(std::array::from_fn(|_| ok()))),
+        Verdict::Ok
     );
 
     assert_eq!(
-        repair_outcome(&steps([ok(), StepState::Idle, ok()])).verdict,
+        steps_verdict(&steps([ok(), StepState::Idle, ok(), ok()])),
         Verdict::Warn
     );
 }
@@ -209,7 +230,12 @@ fn leak(verdict: LeakVerdict, headline: Msg) -> LeakTestView {
         cancelled: false,
         headline,
         tun_ip: Some("1.2.3.4".into()),
-        adapters: Vec::new(),
+        adapters: vec![AdapterProbe {
+            alias: "Ethernet".into(),
+            local: Some("192.168.0.2".into()),
+            reach: ProbeReach::NotReached { curl_exit: 7 },
+            stderr_tail: None,
+        }],
         disagreement: None,
     }
 }
@@ -220,26 +246,23 @@ fn test_of(leak_verdict: LeakVerdict, route_verdict: RouteVerdict) -> Protection
         route: RouteTestView {
             verdict: route_verdict,
             message: Msg::new("route.message"),
+            detail: None,
         },
     }
 }
 
 /// AT-00-008 evidence (§7.6): only Ok + Ok passes; an inconclusive or possible leak is a warning
-/// and never says «пройдена»; a leak in either half fails; both halves' sentences follow.
+/// and never says «пройдена»; a leak in either half fails.
 #[test]
 fn protection_outcome_vectors() {
     use LeakVerdict as L;
     use RouteVerdict as R;
     let passed = protection_outcome(&test_of(L::Ok, R::Ok));
     assert_eq!(passed.verdict, Verdict::Ok);
-    assert_eq!(
-        keys(&passed),
-        [
-            "ui.maintenance.protectionTest.passed",
-            "leak.headline",
-            "route.message"
-        ]
-    );
+    let mut missing = test_of(L::Ok, R::Ok);
+    missing.leak.adapters.clear();
+    assert_ne!(protection_outcome(&missing).verdict, Verdict::Ok);
+    assert_eq!(keys(&passed), ["ui.maintenance.protectionTest.passed"]);
     let warnings = [
         (L::Inconclusive, R::Ok),
         (L::PossibleLeak, R::Ok),
@@ -263,29 +286,46 @@ fn protection_outcome_vectors() {
     }
 }
 
-/// §7.6 "evidence retained": the leaked address, the services' disagreement and «Тест отменён»
-/// reach the result line (and with it the toast and the log).
-#[test]
-fn protection_outcome_keeps_the_evidence() {
-    let has_arg = |o: &Outcome, value: &str| {
-        o.parts
-            .iter()
-            .any(|m| m.args.iter().any(|(_, v)| v == value))
-    };
-    let mut t = test_of(LeakVerdict::Leak, RouteVerdict::Ok);
-    t.leak.headline = Msg::new("leak.reached").arg("ip", "5.6.7.8");
-    assert!(has_arg(&protection_outcome(&t), "5.6.7.8"));
-
-    let mut t = test_of(LeakVerdict::PossibleLeak, RouteVerdict::Ok);
-    t.leak.disagreement = Some(Msg::new("leak.disagree").arg("other", "5.6.7.8"));
-    assert!(has_arg(&protection_outcome(&t), "5.6.7.8"));
-
-    let mut t = test_of(LeakVerdict::Inconclusive, RouteVerdict::Ok);
-    t.leak.cancelled = true;
-    t.leak.headline = Msg::new("probes.leak.selfTest.cancelled");
-    let o = protection_outcome(&t);
-    assert_eq!(o.verdict, Verdict::Warn);
-    assert_eq!(o.parts[1].key, "probes.leak.selfTest.cancelled");
+/// §7.6: addresses and probe failures remain inspectable without printing
+/// them in the toast or repeating them above the disclosure.
+#[tokio::test]
+async fn protection_evidence_survives_without_leaking_into_the_toast() {
+    use super::view::TestResult;
+    use crate::test_support::shown;
+    use dioxus::prelude::*;
+    fn root() -> Element {
+        let test = use_context::<ProtectionTest>();
+        rsx! { TestResult { test } }
+    }
+    crate::test_locales::init_locales();
+    for lang in [Lang::Ru, Lang::En] {
+        let mut test = test_of(LeakVerdict::PossibleLeak, RouteVerdict::Partial);
+        let raw = |text: &str| Msg::new("ui.maintenance.demo.raw").arg("text", text);
+        test.leak.headline = raw("user finding");
+        test.route.message = raw("route finding");
+        test.leak.disagreement = Some(raw("5.6.7.8"));
+        test.route.detail = Some(raw("route evidence"));
+        test.leak.adapters[0].stderr_tail = Some("technical error".into());
+        let summary = render(lang, &protection_outcome(&test));
+        assert!(!summary.contains("5.6.7.8"));
+        let mut dom = VirtualDom::new(root).with_root_context(test);
+        dom.in_runtime(|| *crate::lang::LANG.write() = lang);
+        let seen = shown(&mut dom).await;
+        // Mutations are not emitted in DOM order. Check the rendered
+        // content here; the webview checks the collapsed/expanded states.
+        assert!(
+            seen.shows(&crate::test_locales::text(lang, "ui.maintenance.results.details").unwrap())
+        );
+        for evidence in [
+            "user finding",
+            "route finding",
+            "technical error",
+            "5.6.7.8",
+            "route evidence",
+        ] {
+            assert!(seen.shows(evidence), "{evidence}: {:?}", seen.texts);
+        }
+    }
 }
 
 /// AT-08-004/005, F-198 (§7.9): an unconfirmed stop wins over everything; a legacy leftover
@@ -359,18 +399,22 @@ fn protection_read_back_vectors() {
     assert_eq!(protection_verdict(&healthy()), Verdict::Ok);
     let strict_blocking = |p: &mut ProtectionView| {
         p.level = KillSwitchLevel::Strict;
-        p.persistent_filters = 9;
+        p.persistent_filters = Some(9);
         p.kill_switch = KillSwitchState::Blocking;
     };
     type Change<'a> = &'a dyn Fn(&mut ProtectionView);
-    let cases: [(Change, Verdict); 8] = [
-        (&|p| p.bfe_running = false, Verdict::Fail),
+    let cases: &[(Change, Verdict)] = &[
+        (&|p| p.bfe_running = Some(false), Verdict::Fail),
+        (&|p| p.bfe_running = None, Verdict::NotChecked),
+        (&|p| p.firewall_blocks = None, Verdict::NotChecked),
+        (&|p| p.persistent_filters = None, Verdict::NotChecked),
+        (&|p| p.idle = true, Verdict::Warn),
         (
             &|p| p.kill_switch = KillSwitchState::Failed(Msg::new("x")),
             Verdict::Fail,
         ),
         (&|p| p.level = KillSwitchLevel::Strict, Verdict::Fail),
-        (&|p| p.persistent_filters = 3, Verdict::Warn),
+        (&|p| p.persistent_filters = Some(3), Verdict::Warn),
         (
             &|p| p.kill_switch = KillSwitchState::Blocking,
             Verdict::Warn,
@@ -378,33 +422,33 @@ fn protection_read_back_vectors() {
         (&strict_blocking, Verdict::Ok),
         (
             &|p| {
-                p.firewall_blocks = vec![FirewallBlock {
+                p.firewall_blocks = Some(vec![FirewallBlock {
                     profile: FwProfile::Public,
                     active: true,
-                }]
+                }])
             },
             Verdict::Warn,
         ),
         (
             &|p| {
-                p.firewall_blocks = vec![FirewallBlock {
+                p.firewall_blocks = Some(vec![FirewallBlock {
                     profile: FwProfile::Domain,
                     active: false,
-                }]
+                }])
             },
             Verdict::Ok,
         ),
     ];
-    for (i, (change, expected)) in cases.into_iter().enumerate() {
+    for (i, &(change, expected)) in cases.iter().enumerate() {
         let mut p = healthy();
         change(&mut p);
         assert_eq!(protection_verdict(&p), expected, "case {i}");
     }
     let mut p = healthy();
-    p.firewall_blocks = vec![FirewallBlock {
+    p.firewall_blocks = Some(vec![FirewallBlock {
         profile: FwProfile::Private,
         active: true,
-    }];
+    }]);
     let lines = protection_lines(&p);
     assert!(
         lines
@@ -413,13 +457,14 @@ fn protection_read_back_vectors() {
     );
 }
 
-/// Unelevated, our filters cannot be enumerated (`last_verified: None`): no «0 / 0» count line
-/// that would read as a verified clean state; the state line says why.
+/// An old success cannot supply today's unreadable counts.
 #[test]
 fn unread_filter_counts_are_not_shown() {
     let unread = ProtectionView {
         kill_switch: KillSwitchState::Failed(Msg::new("app.base.needsAdmin")),
-        last_verified: None,
+        dynamic_filters: None,
+        persistent_filters: None,
+        last_verified: Some(7),
         ..healthy()
     };
     let lines = protection_lines(&unread);
@@ -538,6 +583,8 @@ fn every_key_the_code_uses_exists() {
         include_str!("../maintenance.rs"),
         include_str!("ctl.rs"),
         include_str!("rules.rs"),
+        include_str!("rules/comparison.rs"),
+        include_str!("network.rs"),
         include_str!("model.rs"),
         include_str!("view.rs"),
         include_str!("capture.rs"),
@@ -592,8 +639,7 @@ fn render(lang: Lang, outcome: &Outcome) -> String {
         .join(" ")
 }
 
-/// §7.10 "permission rejection → «Недостаточно прав для операции» and «Выберите локальную
-/// личную папку»"; §7.6 "leak probe rejects (network) → «Сетевая операция не выполнена»".
+/// §7.10 A permission rejection includes a concrete location the user can try.
 #[test]
 fn rendered_error_lines() {
     let perm = UiError::from(vpnte_base::AppError::new(ErrorKind::Permission));
@@ -602,7 +648,7 @@ fn rendered_error_lines() {
         text.starts_with("Не удалось создать архив: Недостаточно прав для операции"),
         "{text}"
     );
-    assert!(text.contains("Выберите локальную личную папку"), "{text}");
+    assert!(text.contains("«Документы»"), "{text}");
     let net = UiError::from(vpnte_base::AppError::new(ErrorKind::Network));
     assert_eq!(
         render(Lang::Ru, &Outcome::error(&net)),
@@ -668,14 +714,14 @@ fn list_check_counts_failed_groups() {
 
 #[test]
 fn refresh_guard_missing_or_duplicate_steps_are_not_a_confirmed_repair() {
-    let mut all = steps([ok(), ok(), ok()]);
+    let mut all = steps(std::array::from_fn(|_| ok()));
     for n in 0..all.len() {
-        assert_eq!(repair_outcome(&all[..n]).verdict, Verdict::Warn);
+        assert_eq!(steps_verdict(&all[..n]), Verdict::Warn);
     }
     all[0].0 = RepairStep::Legacy;
-    assert_eq!(repair_outcome(&all).verdict, Verdict::Warn);
+    assert_eq!(steps_verdict(&all), Verdict::Warn);
     all[0].1 = StepState::Done(StepOutcome::failed(Msg::new("x")));
-    assert_eq!(repair_outcome(&all).verdict, Verdict::Fail);
+    assert_eq!(steps_verdict(&all), Verdict::Fail);
 }
 
 #[test]

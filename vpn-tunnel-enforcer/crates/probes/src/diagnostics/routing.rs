@@ -3,7 +3,7 @@
 //! direct-out). With Smart RU on, a Russian echo reached through the normal TUN path must show
 //! the real IP. Reusing the direct path for the RU check only proves that direct-out works and
 //! once created false "smart RU ok" confidence, so without a reliable echo the RU part is unknown.
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,7 +19,10 @@ use vpnte_core::net::{self, HostPort, Route};
 pub const TUNNEL_ECHOES: [&str; 2] = ["https://api.ipify.org/", "https://ifconfig.me/ip"];
 /// Echo services for the direct path. Disjoint from [`TUNNEL_ECHOES`], so one provider never
 /// sees both the VPN exit and the real address of the same user seconds apart.
-pub const DIRECT_ECHOES: [&str; 2] = ["https://1.1.1.1/cdn-cgi/trace", "https://icanhazip.com/"];
+pub const DIRECT_ECHOES: [&str; 2] = [
+    "https://1.1.1.1/cdn-cgi/trace",
+    "https://ipv4.icanhazip.com/",
+];
 /// Russian echo reached through the TUN path (Yandex Internetometer machine endpoint; answers
 /// a JSON string). Never `2ip.ru`.
 pub const RU_ECHOES: [&str; 1] = ["https://ipv4-internet.yandex.net/api/v0/ip"];
@@ -98,11 +101,16 @@ pub fn derive_routing_verdict(
     match (smart_ru, ru) {
         (true, None) => (Partial, msg("probes.routing.smartUnverified"), true, None),
         (true, Some(ru)) if ru == direct => (Ok, msg("probes.routing.smartOk"), true, Some(true)),
-        // Owner logs O-6 (15.11): under another default-route VPN the Russian host leaving by
-        // neither address proves nothing about ours; only our own exit would.
-        (true, Some(ru)) if other_vpn && ru != vpn => (
-            Ok,
-            msg("probes.routing.smartOtherVpn").arg("ru", ru),
+        // A third exit is not evidence for either route. In particular, do not
+        // claim that traffic used our VPN simply because it did not use the ISP.
+        (true, Some(ru)) if ru != vpn => (
+            Partial,
+            msg(if other_vpn {
+                "probes.routing.smartOtherVpn"
+            } else {
+                "probes.routing.thirdExit"
+            })
+            .arg("ru", ru),
             true,
             None,
         ),
@@ -116,56 +124,16 @@ pub fn derive_routing_verdict(
     }
 }
 
-/// An echo body that is exactly an address: the whole trimmed body (quotes allowed, as in a
-/// JSON string) or an `ip=` line (Cloudflare trace). Anything else is refused, so a captive
-/// portal page with some dotted quad in it never passes as an egress IP.
-pub fn parse_echo(body: &str) -> Option<IpAddr> {
-    let whole = body.trim().trim_matches('"');
-    whole.parse().ok().or_else(|| {
-        body.lines().find_map(|l| {
-            l.trim()
-                .strip_prefix("ip=")
-                .and_then(|ip| ip.trim().parse().ok())
-        })
-    })
-}
-
-/// The first dotted quad whose octets are all ≤ 255 (skips junk like `384.518.844.978`).
-pub fn first_ipv4(text: &str) -> Option<Ipv4Addr> {
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_digit() && (i == 0 || !is_word(bytes[i - 1])) {
-            let end = bytes[i..]
-                .iter()
-                .position(|&b| !(b.is_ascii_digit() || b == b'.'))
-                .map_or(bytes.len(), |p| i + p);
-            let token = text[i..end].trim_end_matches('.');
-            let parts: Vec<&str> = token.split('.').collect();
-            let boundary = end == bytes.len() || !is_word(bytes[end]);
-            if boundary
-                && parts.len() == 4
-                && parts.iter().all(|p| (1..=3).contains(&p.len()))
-                && let Ok(ip) = token.parse::<Ipv4Addr>()
-            {
-                return Some(ip);
-            }
-            i = end.max(i + 1);
-        } else {
-            i += 1;
-        }
-    }
-    None
-}
-
-fn is_word(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+/// Only a complete public IPv4 echo is comparable to both the v4 direct
+/// reference and the v4 TUN. Never search arbitrary text for a dotted quad.
+pub(super) fn parse_echo(body: &str) -> Option<IpAddr> {
+    crate::ip_echo::public_echo(body).filter(IpAddr::is_ipv4)
 }
 
 /// Which way an echo request leaves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EchoPath {
-    /// The normal OS route (= the TUN while it runs), optionally bound to the TUN address.
+    /// The capture path: bound TUN source, or the session's Soft-mode proxy.
     Tunnel,
     /// The engine's direct inbound.
     Direct,
@@ -181,7 +149,7 @@ pub struct RoutingInputs {
     pub tunnel_active: bool,
     /// `mixed-direct-in` with its per-session credentials; `None` = no direct measurement.
     pub direct: Option<Loopback>,
-    /// Source address for the TUN-path requests (the TUN interface address); `None` = OS route.
+    /// Source address for TUN requests. Without it `HttpEcho` cannot prove this path.
     pub tun_source: Option<IpAddr>,
     pub smart_ru: bool,
     /// Geo lookups off: the Russian echo is not asked.
@@ -190,34 +158,50 @@ pub struct RoutingInputs {
     pub other_vpn: bool,
 }
 
-/// Echo requests over reqwest: no system proxy, no redirects, [`ECHO_TIMEOUT`] each.
+/// Real TUN requests leave from the OS curl process, not the WFP-exempt app.
+/// Only the authenticated direct reference uses an in-process client.
 pub struct HttpEcho {
-    tunnel: Option<reqwest::Client>,
+    tun_source: Option<IpAddr>,
     direct: Option<reqwest::Client>,
 }
 
 impl HttpEcho {
     /// Clients for both paths (a path whose client cannot be built answers `None`).
     pub fn new(inputs: &RoutingInputs) -> Self {
-        let tunnel = net::builder_for(&Route::Direct, ECHO_TIMEOUT)
-            .ok()
-            .map(|b| b.local_address(inputs.tun_source).pool_max_idle_per_host(0))
-            .and_then(|b| b.build().ok());
         let direct = inputs.direct.as_ref().and_then(|d| direct_client(d).ok());
-        Self { tunnel, direct }
+        Self {
+            tun_source: inputs.tun_source,
+            direct,
+        }
     }
 
     /// The echo function over these clients.
     pub fn into_fn(self) -> EchoFn {
         let this = Arc::new(self);
         Arc::new(move |path, url| {
-            let client = match path {
-                EchoPath::Tunnel => this.tunnel.clone(),
-                EchoPath::Direct => this.direct.clone(),
-            };
-            Box::pin(async move { fetch(client?, url).await })
+            let source = this.tun_source;
+            let direct = this.direct.clone();
+            Box::pin(async move {
+                match path {
+                    EchoPath::Direct => fetch(direct?, url).await,
+                    EchoPath::Tunnel => through_tun(source?, url).await,
+                }
+            })
         })
     }
+}
+
+async fn through_tun(source: IpAddr, url: &str) -> Option<String> {
+    let mut args = crate::curl::request(ECHO_TIMEOUT.as_secs());
+    args.extend([
+        "-4".into(),
+        "--interface".into(),
+        source.to_string(),
+        url.into(),
+    ]);
+    let out = crate::curl::run_curl(args, ECHO_TIMEOUT).await;
+    let response = out.complete()?;
+    (response.local == Some(source)).then(|| response.body.to_owned())
 }
 
 fn direct_client(direct: &Loopback) -> AppResult<reqwest::Client> {
@@ -230,34 +214,50 @@ fn direct_client(direct: &Loopback) -> AppResult<reqwest::Client> {
     net::client_for(&route, ECHO_TIMEOUT)
 }
 
-async fn fetch(client: reqwest::Client, url: &str) -> Option<String> {
+/// Read a bounded, complete HTTP echo; also used by the system-proxy check.
+pub async fn fetch(client: reqwest::Client, url: &str) -> Option<String> {
     let response = client.get(url).send().await.ok()?;
-    if !response.status().is_success() {
+    if response.status() != reqwest::StatusCode::OK
+        || response
+            .headers()
+            .contains_key(reqwest::header::CONTENT_RANGE)
+    {
         return None;
     }
     probe_body::text(response, ECHO_LIMIT).await.ok()
 }
 
-async fn first_echo(
-    echo: &EchoFn,
-    path: EchoPath,
-    urls: &[&'static str],
-    parse: fn(&str) -> Option<IpAddr>,
-) -> Option<IpAddr> {
-    for url in urls {
+/// A missing witness is not a vote. Keep conflicts distinct from outages and
+/// do not pick whichever provider happened to answer first.
+#[derive(Debug, Default)]
+struct Samples {
+    ip: Option<IpAddr>,
+    replies: usize,
+    conflict: bool,
+}
+
+async fn measure(echo: &EchoFn, path: EchoPath, urls: &[&'static str]) -> Samples {
+    let reads = urls.iter().map(|url| async move {
         let body = tokio::time::timeout(ECHO_TIMEOUT, echo(path, url))
             .await
             .ok()
-            .flatten();
-        if let Some(ip) = body.as_deref().and_then(parse) {
-            return Some(ip);
-        }
+            .flatten()?;
+        parse_echo(&body)
+    });
+    let mut result = Samples::default();
+    for ip in futures_util::future::join_all(reads)
+        .await
+        .into_iter()
+        .flatten()
+    {
+        result.replies += 1;
+        result.conflict |= result.ip.is_some_and(|seen| seen != ip);
+        result.ip = Some(ip);
     }
-    None
-}
-
-fn parse_ru(body: &str) -> Option<IpAddr> {
-    parse_echo(body).or_else(|| first_ipv4(body).map(IpAddr::V4))
+    if result.conflict {
+        result.ip = None;
+    }
+    result
 }
 
 /// The real ISP address through the engine's direct inbound (also used for the IP monitor's
@@ -295,55 +295,71 @@ pub async fn routing_test_with(
     if cancel.is_cancelled() {
         return Err(AppError::cancelled());
     }
-    let ru_wanted = inputs.smart_ru && !inputs.disable_geo_lookup;
-    let work = async {
-        if !inputs.tunnel_active {
-            return (None, None, None);
+    let enabled = inputs.tunnel_active;
+    let ru_wanted = enabled && inputs.smart_ru && !inputs.disable_geo_lookup;
+    let check = |needed, path, urls| async move {
+        if needed {
+            measure(echo, path, urls).await
+        } else {
+            Samples::default()
         }
-        let vpn = first_echo(echo, EchoPath::Tunnel, &TUNNEL_ECHOES, parse_echo);
-        let direct = async {
-            match inputs.direct {
-                Some(_) => first_echo(echo, EchoPath::Direct, &DIRECT_ECHOES, parse_echo).await,
-                None => None,
-            }
-        };
-        let (vpn, direct) = tokio::join!(vpn, direct);
-        let ru = match ru_wanted {
-            true => first_echo(echo, EchoPath::Tunnel, &RU_ECHOES, parse_ru).await,
-            false => None,
-        };
-        (vpn, direct, ru)
+    };
+    let work = async {
+        tokio::join!(
+            check(enabled, EchoPath::Tunnel, TUNNEL_ECHOES.as_slice()),
+            check(
+                enabled && inputs.direct.is_some(),
+                EchoPath::Direct,
+                DIRECT_ECHOES.as_slice()
+            ),
+            check(ru_wanted, EchoPath::Tunnel, RU_ECHOES.as_slice()),
+        )
     };
     let (vpn, direct, ru) = tokio::select! {
+        biased;
         _ = cancel.cancelled() => return Err(AppError::cancelled()),
         r = work => r,
     };
-    let (verdict, message, split_works, ru_goes_direct) = derive_routing_verdict(
-        inputs.tunnel_active,
-        vpn,
-        direct,
-        inputs.smart_ru,
-        ru,
-        inputs.other_vpn,
-    );
-    let tail = |ip: Option<IpAddr>| {
-        ip.map(|ip| {
-            ip.to_string()
-                .rsplit(['.', ':'])
-                .next()
-                .unwrap_or_default()
-                .to_owned()
-        })
+    if cancel.is_cancelled() {
+        return Err(AppError::cancelled());
+    }
+    let (verdict, message, split_works, ru_goes_direct) = if vpn.conflict || direct.conflict {
+        (
+            RoutingVerdict::Inconclusive,
+            Msg::new("probes.routing.conflict"),
+            false,
+            None,
+        )
+    } else if enabled
+        && vpn.ip.is_some()
+        && direct.ip.is_some()
+        && (vpn.replies < 2 || direct.replies < 2)
+    {
+        (
+            RoutingVerdict::Inconclusive,
+            Msg::new("probes.routing.insufficient")
+                .arg("vpn", vpn.replies)
+                .arg("direct", direct.replies),
+            false,
+            None,
+        )
+    } else {
+        derive_routing_verdict(
+            enabled,
+            vpn.ip,
+            direct.ip,
+            inputs.smart_ru,
+            ru.ip,
+            inputs.other_vpn,
+        )
     };
     tracing::info!(
-        verdict = ?verdict,
-        split_works,
-        smart_ru = inputs.smart_ru,
-        vpn_ip_tail = tail(vpn).as_deref(),
-        direct_ip_tail = tail(direct).as_deref(),
-        ru_echo_skipped = inputs.smart_ru && !ru_wanted,
+        verdict = ?verdict, reason = %message.key, split_works,
+        smart_ru = inputs.smart_ru, vpn_answers = vpn.replies, direct_answers = direct.replies,
+        ru_answers = ru.replies, ru_echo_skipped = inputs.smart_ru && !ru_wanted,
         "routing self-test completed"
     );
+    let (vpn, direct, ru) = (vpn.ip, direct.ip, ru.ip);
     Ok(RoutingResult {
         ran_at: now_ms(),
         tunnel_active: inputs.tunnel_active,
@@ -376,7 +392,7 @@ mod response_tests {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut buf = [0; 1024];
                 assert!(socket.read(&mut buf).await.unwrap() > 0);
-                let mut body = "ip=192.0.2.31\n".to_owned();
+                let mut body = "ip=8.8.4.4\n".to_owned();
                 body.push_str(&" ".repeat(n - body.len()));
                 let response = format!(
                     "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n{n:x}\r\n{body}\r\n0\r\n\r\n"
@@ -386,7 +402,7 @@ mod response_tests {
         });
         let client = net::client_for(&Route::Direct, Duration::from_secs(3)).unwrap();
         let body = fetch(client.clone(), &url).await.unwrap();
-        assert_eq!(parse_echo(&body), Some(IpAddr::from([192, 0, 2, 31])));
+        assert_eq!(parse_echo(&body), Some(IpAddr::from([8, 8, 4, 4])));
         assert!(fetch(client, &url).await.is_none());
         reply.await.unwrap();
     }

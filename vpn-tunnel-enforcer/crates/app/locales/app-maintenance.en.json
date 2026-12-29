@@ -2,31 +2,66 @@
   "app": {
     "maintenance": {
       "tunnelBusy": "Please wait: connecting or disconnecting has not finished yet.",
+      "inputsChanged": "The network, settings or connection changed. Run the check again.",
       "snapshotsFailed": "Could not create the snapshots folder.",
       "capture": {
         "unavailable": "Packet capture is not available in this version of the app."
       },
       "protection": {
+        "mismatch": "The saved protection mode differs from the mode in Windows.",
+        "inconsistent": "The protection status does not match the actual Windows filters.",
         "failed": "The protection could not be applied.",
         "unreadable": "The protection filters could not be read."
       },
       "repair": {
+        "noBaseline": "Could not obtain a fresh baseline. Repair did not start.",
+        "unknownSession": "Could not confirm that the VPN stopped. No changes made.",
         "running": "The repair is already running.",
         "disconnectFirst": "Disconnect the VPN first: the repair runs only without an active connection.",
-        "strictKept": "Strict mode: the persistent filters were kept. To remove them, turn strict mode off in Settings.",
+        "strictKept": "Strict mode restrictions were kept.",
         "filtersRemoved": "VPNTE filters removed: {{count}}",
         "legacyDeferred": "The old version is still running: close it and repeat the repair.",
         "legacyInstalled": "The old version is still installed: its protection is left alone. Uninstall it and repeat the repair.",
         "checkRunning": "A server check is running: no processes were stopped, repeat after it finishes.",
-        "viaService": "Works through the helper service."
+        "viaService": "This step needs the helper service."
+      },
+      "engines": {
+        "label": "Engines after disconnection",
+        "left": "VPNTE engine processes still running: {{count}}.",
+        "busy": "Another check is using the engines.",
+        "none": "No running copies of the VPNTE engines found."
+      },
+      "smartRu": {
+        "label": "Smart RU lists",
+        "off": "Smart RU is off.",
+        "bundled": "The built-in lists match this release.",
+        "managed": "The downloaded lists passed verification.",
+        "fallback": "The downloaded lists are damaged or unverified. Built-in lists are available.",
+        "absent": "No downloaded lists. Built-in lists are available.",
+        "update": "The last update failed. The current lists passed verification.",
+        "install": "The built-in lists are damaged or missing. Reinstall the app.",
+        "disabled": "Automatic list updates are off. No files were changed.",
+        "changed": "Settings, network or session changed. Check the lists again.",
+        "restored": "Smart RU lists restored and verified.",
+        "unconfirmed": "Could not confirm the integrity of the lists after the update."
       },
       "selfTest": {
         "needsSession": "The protection test works only with an active connection."
       },
       "route": {
-        "softMode": "The routing test works only in Tunnel mode."
+        "proxyUnknown": "Could not verify the system proxy. Reconnect the VPN.",
+        "proxyChanged": "The system proxy has changed. Reconnect the VPN.",
+        "same": "Your public address is unchanged. Check your VPN connection.",
+        "smartOk": "Smart RU: the Russian service used a direct connection. The other services tested used the VPN.",
+        "ruViaVpn": "Smart RU: the Russian service used the VPN instead of a direct connection.",
+        "ruUnknown": "Smart RU: could not verify direct access to the Russian service.",
+        "listedOnly": "Only selected apps use the VPN. Could not verify their route.",
+        "label": "VPN route"
       },
       "legacy": {
+        "label": "Network settings from the old version",
+        "left": "Changes from the old version remain. Repair can remove them.",
+        "clean": "No leftovers from the old version found.",
         "retryUnavailable": "Re-importing the keys is not available in this version of the app: they stay in the old version's files.",
         "importPending": "The old version's data has not been fully imported yet: restart the app and try again.",
         "keysPending": "Move the keys from the old version first: otherwise they are lost with the folder.",

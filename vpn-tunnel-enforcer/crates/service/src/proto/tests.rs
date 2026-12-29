@@ -69,6 +69,9 @@ fn every_request_round_trips() {
     round_trip(Request::Status);
     round_trip(Request::KillSwitch(Box::default()));
     round_trip(Request::Cleanup);
+    round_trip(Request::RepairIdleFilters {
+        expected: KillSwitchLevel::Standard,
+    });
     round_trip(Request::ForgetMe);
     let local = Upstream::LocalProxy {
         addr: "127.0.0.1:10808".parse().expect("addr"),

@@ -226,7 +226,7 @@ impl KillSwitch for FakeKillSwitch {
     fn notices(&self) -> broadcast::Receiver<Notice> {
         self.notices.subscribe()
     }
-    async fn cleanup(&self) -> AppResult<RemoveReport> {
+    async fn cleanup(&self, _mode: vpnte_winnet::wfp::FilterCleanup) -> AppResult<RemoveReport> {
         Ok(RemoveReport {
             filters: 3,
             sublayer: true,
@@ -466,10 +466,23 @@ async fn the_kill_switch_is_applied_in_the_service() {
     };
     applied.expect("applied");
     assert_eq!(*s.kill.level.lock(), KillSwitchLevel::Strict);
-    let report = tokio::task::spawn_blocking(move || r.cleanup())
-        .await
-        .expect("join")
-        .expect("cleaned");
+    let repair = r.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        repair.cleanup(vpnte_winnet::wfp::FilterCleanup::RepairIdle {
+            expected: KillSwitchLevel::Off,
+        })
+    })
+    .await
+    .expect("join");
+    assert!(
+        result.is_err(),
+        "never retry a refused automatic repair as a manual release"
+    );
+    let report =
+        tokio::task::spawn_blocking(move || r.cleanup(vpnte_winnet::wfp::FilterCleanup::Manual))
+            .await
+            .expect("join")
+            .expect("cleaned");
     assert_eq!(report.filters, 3);
 }
 

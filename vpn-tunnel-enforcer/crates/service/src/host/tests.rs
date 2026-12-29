@@ -208,9 +208,12 @@ impl KillSwitch for FakeKillSwitch {
     fn notices(&self) -> broadcast::Receiver<Notice> {
         self.notices.subscribe()
     }
-    async fn cleanup(&self) -> AppResult<RemoveReport> {
+    async fn cleanup(&self, mode: vpnte_winnet::wfp::FilterCleanup) -> AppResult<RemoveReport> {
         Ok(RemoveReport {
-            filters: 0,
+            filters: usize::from(matches!(
+                mode,
+                vpnte_winnet::wfp::FilterCleanup::RepairIdle { .. }
+            )),
             sublayer: false,
             provider: false,
         })

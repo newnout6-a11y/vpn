@@ -14,6 +14,7 @@ impl Inner {
     fn in_sync(&self, c: &Census) -> bool {
         !self.dynamic_dirty
             && !c.unconfirmed_session
+            && !c.unconfirmed_persistent
             && same_ids(&c.dynamic, &self.dynamic)
             && self
                 .persistent
@@ -74,7 +75,11 @@ impl Protection {
             last_error: g.last_error.clone(),
             leak_protection_active,
             dynamic_filters: census.as_ref().ok().map(|c| c.dynamic.len() as u32),
-            persistent_filters: census.as_ref().ok().map(|c| c.persistent.len() as u32),
+            persistent_filters: census
+                .as_ref()
+                .ok()
+                .filter(|c| !c.unconfirmed_persistent)
+                .map(|c| c.persistent.len() as u32),
             sublayer_weight: g.sublayer_weight,
             bfe_running: g.bfe_running,
             last_verified: g.last_verified,

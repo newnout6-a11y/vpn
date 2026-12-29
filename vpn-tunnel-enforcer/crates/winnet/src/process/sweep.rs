@@ -54,6 +54,8 @@ pub enum UnknownReason {
     OpenFailed,
     /// Opened, but its image path is unreadable and it has not provably exited.
     PathUnreadable,
+    /// The opened image no longer has the name in the process snapshot.
+    ImageChanged,
 }
 
 /// A candidate (matching name) whose ownership could not be established.
@@ -238,19 +240,46 @@ pub fn pids_named(name: &str) -> Result<Vec<u32>, SweepError> {
     Ok(matches)
 }
 
-fn scan(prefixes: &[PathBuf], names: &[&str], terminate: bool) -> Result<Scan, SweepError> {
-    let dirs = prefixes
+#[derive(Clone, Copy)]
+enum Scope<'a> {
+    Tree(&'a [PathBuf]),
+    Images(&'a [PathBuf]),
+}
+
+fn scan(scope: Scope<'_>, names: &[&str], terminate: bool) -> Result<Scan, SweepError> {
+    let (paths, exact) = match scope {
+        Scope::Tree(dirs) => (dirs, false),
+        Scope::Images(files) => (files, true),
+    };
+    let dirs = paths
         .iter()
-        .map(|p| validate_prefix(p))
+        .map(|p| {
+            if exact {
+                validate_prefix(p.parent().unwrap_or(Path::new("")))
+            } else {
+                validate_prefix(p)
+            }
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let names: Vec<Vec<u16>> = names.iter().map(|n| n.encode_utf16().collect()).collect();
-    let first = scan_once(&dirs, &names, terminate, false)?;
+    let mut found = scan_once(&dirs, &names, terminate, false)?;
     // One fresh full re-scan when a candidate vanished mid-scan; a second time it stays unknown.
-    if first.vanished {
-        scan_once(&dirs, &names, terminate, true)
-    } else {
-        Ok(first)
+    if found.vanished {
+        found = scan_once(&dirs, &names, terminate, true)?;
     }
+    if exact {
+        let images: Vec<Vec<u16>> = paths
+            .iter()
+            .map(|p| p.as_os_str().encode_wide().collect())
+            .collect();
+        found.owned.retain(|candidate| {
+            let path = candidate.path.as_os_str().encode_wide().collect::<Vec<_>>();
+            images
+                .iter()
+                .any(|target| win::eq_ignore_case(target, &path))
+        });
+    }
+    Ok(found)
 }
 
 fn scan_once(
@@ -288,6 +317,14 @@ fn scan_once(
                 handle,
                 can_terminate,
             } => {
+                // Verify the name on the same handle used to terminate: the
+                // snapshot's PID may have been recycled before OpenProcess.
+                if !path.file_name().is_some_and(|n| {
+                    win::eq_ignore_case(&n.encode_wide().collect::<Vec<_>>(), &e.name)
+                }) {
+                    scan.unknown.push(unknown(UnknownReason::ImageChanged));
+                    continue;
+                }
                 scan.owned.push(Candidate {
                     group,
                     pid: e.pid,
@@ -351,7 +388,17 @@ fn probe(pid: u32, dirs: &[Vec<u16>], terminate: bool) -> Probe {
 /// Processes named one of `names` (case-insensitive) whose image lies under one of `prefixes`,
 /// plus the candidates whose ownership is unknown. Our own process is never listed.
 pub fn find_under(prefixes: &[PathBuf], names: &[&str]) -> Result<ProcessScan, SweepError> {
-    let scan = scan(prefixes, names, false)?;
+    find(Scope::Tree(prefixes), names)
+}
+
+/// Like `find_under`, but restrict the result to the exact images launched by
+/// the app. Another copy under a child directory is not our engine.
+pub fn find_images(images: &[PathBuf], names: &[&str]) -> Result<ProcessScan, SweepError> {
+    find(Scope::Images(images), names)
+}
+
+fn find(scope: Scope<'_>, names: &[&str]) -> Result<ProcessScan, SweepError> {
+    let scan = scan(scope, names, false)?;
     Ok(ProcessScan {
         owned: scan
             .owned
@@ -370,9 +417,19 @@ pub fn find_under(prefixes: &[PathBuf], names: &[&str]) -> Result<ProcessScan, S
 /// each group at most 3 s. A failed group does not stop the next one; everything is reported.
 /// Blocking: run it on a blocking thread.
 pub fn sweep_orphans(prefixes: &[PathBuf], names: &[&str]) -> Result<SweepReport, SweepError> {
+    sweep(Scope::Tree(prefixes), names)
+}
+
+/// Sweep only the named, exact executable paths; verify with a fresh read-only
+/// snapshot. No unbounded retries against a process that keeps restarting.
+pub fn sweep_images(images: &[PathBuf], names: &[&str]) -> Result<SweepReport, SweepError> {
+    sweep(Scope::Images(images), names)
+}
+
+fn sweep(scope: Scope<'_>, names: &[&str]) -> Result<SweepReport, SweepError> {
     let Scan {
         mut owned, unknown, ..
-    } = scan(prefixes, names, true)?;
+    } = scan(scope, names, true)?;
     let mut report = SweepReport {
         unknown,
         ..SweepReport::default()
@@ -404,6 +461,21 @@ pub fn sweep_orphans(prefixes: &[PathBuf], names: &[&str]) -> Result<SweepReport
                 report.stopped.push(proc)
             } else {
                 report.survived.push(proc)
+            }
+        }
+    }
+    if !owned.is_empty() {
+        // Keep the initial handles until after the readback: the stopped PIDs
+        // cannot be recycled while we reconcile both observations.
+        let after = find(scope, names)?;
+        for proc in after.owned {
+            if !report.survived.contains(&proc) {
+                report.survived.push(proc);
+            }
+        }
+        for proc in after.unknown {
+            if !report.unknown.iter().any(|other| other.pid == proc.pid) {
+                report.unknown.push(proc);
             }
         }
     }
@@ -559,5 +631,36 @@ mod tests {
         assert!(report.stopped.iter().any(|p| p.pid == pid), "{report:?}");
         assert!(report.is_clean());
         orphan.wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn evidence_sweep_checks_exact_images_and_never_stops_a_nested_copy() {
+        let dir = TempDir::new("sweep-images");
+        let name = format!("vpnte-check-{}.exe", std::process::id());
+        let ours = dir.path().join(&name);
+        let other = dir.path().join("unrelated").join(&name);
+        std::fs::create_dir(other.parent().unwrap()).unwrap();
+        for file in [&ours, &other] {
+            std::fs::copy(system_ping(), file).unwrap();
+        }
+        let job = Job::kill_on_close().unwrap();
+        let mut orphan = spawn_hidden(&mut long_ping(&ours), &job).unwrap();
+        let mut foreign = spawn_hidden(&mut long_ping(&other), &job).unwrap();
+        let names = [name.as_str()];
+        let images = [ours];
+        assert_eq!(find_images(&images, &names).unwrap().owned.len(), 1);
+        let done = sweep_images(&images, &names).unwrap();
+        assert_eq!(done.stopped.len(), 1);
+        assert_eq!(done.stopped[0].pid, orphan.id().unwrap());
+        assert!(done.is_clean(), "{done:?}");
+        orphan.wait().await.unwrap();
+        let again = sweep_images(&images, &names).unwrap();
+        assert!(again.is_clean() && again.stopped.is_empty());
+        let left = find_under(&[dir.path().to_owned()], &names).unwrap();
+        assert_eq!(left.owned.len(), 1);
+        assert_eq!(left.owned[0].pid, foreign.id().unwrap());
+        assert!(foreign.try_wait().unwrap().is_none());
+        job.terminate(0).unwrap();
+        foreign.wait().await.unwrap();
     }
 }

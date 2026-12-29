@@ -14,6 +14,7 @@ fn sample(at: UnixMs) -> SelfTestResult {
         default_v4: Some("198.51.100.7".parse().expect("ip")),
         probes: Vec::new(),
         inspection_complete: true,
+        cross_checked: true,
         services_disagree: None,
         cancelled: false,
         default_direct: false,
@@ -25,6 +26,35 @@ fn measured(at: UnixMs) -> SessionTest {
         session: NativeSession::started(1).expect("first session"),
         active: CancellationToken::new(),
         result: sample(at),
+    }
+}
+
+#[test]
+fn older_clients_keep_unknown_control_results_inconclusive() {
+    use vpnte_probes::leak::{AddrProbe, Reach, Why};
+    let mut wire = crate::proto::StatusWire::from(&TunStatus::default());
+    let mut result = sample(1);
+    result.cross_checked = false;
+    result.probes.push(AddrProbe {
+        alias: "adapter".into(),
+        local: "192.168.1.4".parse().unwrap(),
+        reach: Reach::Inconclusive {
+            curl_exit: Some(28),
+            why: Why::Control,
+        },
+        stderr_tail: None,
+    });
+    wire.self_test = Some(result);
+    for protocol in [4, 5] {
+        let sent = wire.clone().speak(protocol).self_test.unwrap();
+        assert!(!sent.inspection_complete);
+        assert_eq!(
+            sent.probes[0].reach,
+            Reach::Inconclusive {
+                curl_exit: Some(28),
+                why: Why::Curl
+            }
+        );
     }
 }
 

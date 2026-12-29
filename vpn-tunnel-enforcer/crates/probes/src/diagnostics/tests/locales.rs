@@ -3,7 +3,7 @@
 use vpnte_base::Msg;
 
 use crate::diagnostics::checks::{self, ProfileFacts, ProxyState};
-use crate::diagnostics::endpoints::{ENDPOINTS, endpoint_item, parse_write_out};
+use crate::diagnostics::endpoints::ENDPOINTS;
 use crate::diagnostics::routing::derive_routing_verdict;
 use crate::diagnostics::sysinfo::OsInfo;
 use crate::diagnostics::{Category, CheckItem};
@@ -35,16 +35,14 @@ fn report_items() -> Vec<CheckItem> {
         checks::dns_item(&Ok(vec![ip])),
         checks::dns_item(&Ok(Vec::new())),
         checks::dns_item(&Err("x".into())),
-        checks::tun_log_item(&[], true),
-        checks::tun_log_item(&["ERROR failed".into()], true),
-        checks::tun_log_item(&[], false),
         checks::app_log_item(&[], 0),
-        checks::profile_item(None),
-        checks::profile_item(Some(&ProfileFacts::default())),
-        checks::routes_item(&Err("x".into()), |_| String::new(), None, None),
-        checks::routes_item(&Ok(Vec::new()), |_| String::new(), Some(1), Some(true)),
-        checks::routes_item(&Ok(Vec::new()), |_| String::new(), Some(1), None),
-        checks::routes_item(&Ok(Vec::new()), |_| String::new(), None, None),
+        checks::profile_item(Ok(None)),
+        checks::profile_item(Ok(Some(&ProfileFacts::default()))),
+        checks::routes_item(&Err("x".into()), |_| String::new(), false, None),
+        checks::routes_item(&Ok(Vec::new()), |_| String::new(), true, Some(true)),
+        checks::routes_item(&Ok(Vec::new()), |_| String::new(), true, Some(false)),
+        checks::routes_item(&Ok(Vec::new()), |_| String::new(), true, None),
+        checks::routes_item(&Ok(Vec::new()), |_| String::new(), false, None),
     ];
     items.push(checks::app_log_item(
         &[vpnte_core::logging::Problem {
@@ -56,6 +54,7 @@ fn report_items() -> Vec<CheckItem> {
         0,
     ));
     let states = [
+        ProxyState::Unverified,
         ProxyState::DirectVpn(true),
         ProxyState::DirectVpn(false),
         ProxyState::Missing {
@@ -86,22 +85,26 @@ fn report_items() -> Vec<CheckItem> {
     );
     items.extend(checks::adapter_items(&Ok(Vec::new())));
     items.extend(checks::adapter_items(&Err("x".into())));
-    items.extend(checks::client_items(&[], &[], false));
+    items.extend(checks::client_items(Some(&[]), Some(&[]), false));
+    items.extend(checks::client_items(None, None, false));
+    items.push(checks::dns_item(&Ok(vec!["127.0.0.1".parse().unwrap()])));
     items.extend(checks::service_items(&[], &[]));
-    for (id, label, url) in ENDPOINTS {
-        items.push(endpoint_item(
-            id,
-            label,
-            url,
-            Ok(parse_write_out(Some(0), "200|1.2.3.4|0.1|")),
-        ));
-        items.push(endpoint_item(
-            id,
-            label,
-            url,
-            Ok(parse_write_out(Some(7), "000||0|x")),
-        ));
-        items.push(endpoint_item(id, label, url, Err("x".into())));
+    for e in ENDPOINTS {
+        for (exit, status, body) in [
+            (0, 200, "8.8.8.8"),
+            (0, 401, ""),
+            (0, 204, ""),
+            (7, 0, ""),
+            (0, 0, ""),
+        ] {
+            items.push(e.item(&crate::curl::CurlOutcome {
+                launched: true,
+                exit: Some(exit),
+                stdout: format!("{body}\n{status}|10.0.0.1|1.2.3.4|1|0.1"),
+                stderr: String::new(),
+            }));
+        }
+        items.push(e.item(&crate::curl::CurlOutcome::not_launched()));
     }
     items
 }

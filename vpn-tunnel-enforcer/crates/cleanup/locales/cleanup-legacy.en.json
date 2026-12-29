@@ -1,7 +1,10 @@
 {
   "cleanup": {
     "legacy": {
-      "needsAdmin": "Cleaning up after the old version needs the helper service.",
+      "needsAdmin": "Cleaning up after the old version requires administrator privileges.",
+      "busy": "A check for leftovers of the old version is already in progress.",
+      "unknown": "Could not confirm that old items can be safely removed. No settings were changed.",
+      "unconfirmed": "Could not confirm the result of cleaning up the old version.",
       "notice": {
         "firewallResetTitle": "Windows Firewall unblocked",
         "firewallReset": "The old strict mode had set Windows Firewall to block all outgoing traffic. It has been reset to Allow; protection now comes from the app's own filters.",

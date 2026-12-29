@@ -157,7 +157,79 @@ impl Protection {
         }
     }
 
-    /// "Reset network protection" (maintenance, `--cleanup` equivalent): deletes every object
+    /// Automatic maintenance. Unlike an explicit reset this never changes a
+    /// setting, provider or sublayer. Check policy, the actual BFE rows, their
+    /// owner and the result under the very same lock as session transitions.
+    pub fn repair_idle(&self, expected: KillSwitchLevel) -> Result<RemoveReport, ProtectionError> {
+        let mut g = self.inner.lock();
+        if g.conn.in_session() || g.armed {
+            return Err(ProtectionError::SessionActive);
+        }
+        if expected == KillSwitchLevel::Strict
+            || g.settings.level != expected
+            || g.level_in_force() != expected
+        {
+            return Err(ProtectionError::RepairRefused);
+        }
+        let target = g.target();
+        let (desired, _) = g.plan(&target)?;
+        if !desired.dynamic.is_empty() || !desired.persistent.is_empty() {
+            return Err(ProtectionError::RepairRefused);
+        }
+        let before = g.backend.census().map_err(ProtectionError::from)?;
+        if before.unconfirmed_session || before.unconfirmed_persistent {
+            return Err(ProtectionError::RepairRefused);
+        }
+        let filters = before.dynamic.len() + before.persistent.len();
+        if filters == 0 {
+            return Ok(RemoveReport::default());
+        }
+        let owner = g.backend.provider().map_err(ProtectionError::from)?;
+        if owner
+            .as_ref()
+            .is_none_or(|p| p.service_name.as_deref() != g.owner.service_name())
+            || (g.owner.service_name().is_none()
+                && (!before.persistent.is_empty() || !super::same_ids(&before.dynamic, &g.dynamic)))
+        {
+            return Err(ProtectionError::RepairRefused);
+        }
+        // Target only the enumerated IDs. A fresh row installed in the meantime
+        // must make the verification fail, not be swept up by a blanket reset.
+        if !before.dynamic.is_empty() {
+            let lifetime = g.owner.session_lifetime();
+            g.dynamic_dirty = true;
+            g.backend
+                .change_session(lifetime, Some(&before.dynamic), &[])
+                .map_err(|e| g.wfp_failed(e))?;
+        }
+        if !before.persistent.is_empty() {
+            g.persistent = None;
+            g.backend
+                .change_persistent(Some(&before.persistent), &[])
+                .map_err(|e| g.wfp_failed(e))?;
+        }
+        let after = g.backend.census().map_err(|e| g.wfp_failed(e))?;
+        if !after.dynamic.is_empty()
+            || !after.persistent.is_empty()
+            || after.unconfirmed_session
+            || after.unconfirmed_persistent
+        {
+            g.last_error = Some(ProtectionError::CleanupUnverified);
+            return Err(ProtectionError::CleanupUnverified);
+        }
+        g.dynamic.clear();
+        g.dynamic_dirty = false;
+        g.persistent = Some(Vec::new());
+        g.bfe_running = Some(true);
+        g.last_error = None;
+        g.last_verified = Some(vpnte_base::types::now_ms());
+        Ok(RemoveReport {
+            filters,
+            ..RemoveReport::default()
+        })
+    }
+
+    /// "Reset network protection" (explicit `--cleanup` equivalent): deletes every object
     /// of ours; refused while a TUN session exists. An "Always" level in force is switched off
     /// and saved, since its filters are gone; if saving fails the level stays and the watchdog
     /// re-installs it (fail closed).

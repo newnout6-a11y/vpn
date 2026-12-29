@@ -107,6 +107,23 @@ impl StatusWire {
 
     /// The status as a client of `protocol` reads it (structs refuse unknown fields).
     pub fn speak(mut self, protocol: u32) -> Self {
+        // Version 4/5 clients understand neither the new control-failure
+        // enum variant nor the cross-check requirement. Keep the negative
+        // evidence on the wire without making old clients drop the pipe or
+        // show a clean result. Extra SelfTestResult fields are optional.
+        if let Some(test) = &mut self.self_test {
+            use vpnte_probes::leak::{Reach, Why};
+            if !test.cross_checked {
+                test.inspection_complete = false;
+            }
+            for p in &mut test.probes {
+                if let Reach::Inconclusive { why, .. } = &mut p.reach
+                    && *why == Why::Control
+                {
+                    *why = Why::Curl;
+                }
+            }
+        }
         if protocol < RULE_SETS_PROTOCOL {
             self.rule_sets = None;
         }

@@ -15,6 +15,10 @@ pub mod clipboard;
 pub mod files;
 
 #[cfg(test)]
+#[path = "../../tests/common/mod.rs"]
+pub(crate) mod test_user;
+
+#[cfg(test)]
 mod tests;
 
 /// Runs `work` as a backend task and waits for it: dropping the caller's future (the page

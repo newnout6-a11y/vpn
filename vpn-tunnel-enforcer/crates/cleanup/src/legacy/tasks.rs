@@ -113,6 +113,19 @@ fn account_sid(name: &str) -> Option<String> {
     out
 }
 
+pub(super) fn pending() -> Option<bool> {
+    let mut owned = false;
+    for path in BOOT_TASKS {
+        if let Some(task) = autostart::read_task(path).ok()? {
+            if !is_boot_task(&task, resolves_to_system) {
+                return None;
+            }
+            owned = true;
+        }
+    }
+    Some(owned)
+}
+
 /// Step 7 (deleting a SYSTEM task needs elevation).
 pub(crate) fn clean() -> StepRecord {
     let step = StepId::Tasks;

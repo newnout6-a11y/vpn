@@ -58,6 +58,7 @@ fn RuleLists() -> Element {
             }
             (RuleSource::Managed, None) => t!("ui.settings.smartRu.usingManagedUndated"),
             (RuleSource::Bundled, _) => t!("ui.settings.smartRu.usingBundled"),
+            (RuleSource::Unavailable, _) => t!("ui.settings.smartRu.unavailable"),
         }
     };
     let refresh = move |_| {

@@ -337,6 +337,52 @@ fn host_port(addr: &str) -> AppResult<HostPort> {
     })
 }
 
+fn points_here(journal: &Journal, addr: &HostPort) -> bool {
+    let want = sysproxy::encode(&sysproxy::applied(addr));
+    journal
+        .records(Feature::SoftProxy)
+        .iter()
+        .any(|r| r.applied == want)
+}
+
+/// A successful request to a mixed port does not prove Windows still uses
+/// it, or that the same engine owns it. Do not reclaim a changed setting.
+pub(crate) async fn check_proxy_binding(port: Option<u16>, pid: Option<u32>) -> Result<(), Msg> {
+    let unknown = || Msg::new("app.maintenance.route.proxyUnknown");
+    let (Some(port), Some(pid)) = (port.filter(|&p| p != 0), pid.filter(|&p| p != 0)) else {
+        return Err(unknown());
+    };
+    let _writes = WRITES.lock().await;
+    let current = SESSION.lock().clone().ok_or_else(unknown)?;
+    let bound = tokio::task::spawn_blocking(move || check_binding(&current, port, pid))
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(unknown)?;
+    bound
+        .then_some(())
+        .ok_or_else(|| Msg::new("app.maintenance.route.proxyChanged"))
+}
+
+fn check_binding(current: &Applied, port: u16, pid: u32) -> Option<bool> {
+    use vpnte_winnet::process::{Transport, listener_owner};
+
+    if current.addr != HostPort::new("127.0.0.1", port).ok()?
+        || !points_here(&current.journal, &current.addr)
+    {
+        return Some(false);
+    }
+    match current.soft.proxy_owner_blocking() {
+        ProxyOwner::Unreadable => None,
+        ProxyOwner::User => Some(false),
+        ProxyOwner::Ours => {
+            let local = std::net::Ipv4Addr::LOCALHOST.into();
+            let owner = listener_owner(Transport::Tcp, port, &[local]).ok()?;
+            Some(owner.is_some_and(|row| row.pid == pid))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -368,14 +414,9 @@ impl SoftProxy for SoftTweaks {
         // that value points at this `addr` (WinINet takes the mixed inbound for every protocol).
         // Under the write lock: the follower changes the list and the value together.
         let _writes = WRITES.lock().await;
-        let want = sysproxy::encode(&sysproxy::applied(&host_port(addr)?));
+        let addr = host_port(addr)?;
         let owner = self.soft.proxy_owner().await?;
-        let points_here = self
-            .journal
-            .records(Feature::SoftProxy)
-            .iter()
-            .any(|r| r.applied == want);
-        Ok(owner == ProxyOwner::Ours && points_here)
+        Ok(owner == ProxyOwner::Ours && points_here(&self.journal, &addr))
     }
 
     async fn taken(&self) -> bool {
