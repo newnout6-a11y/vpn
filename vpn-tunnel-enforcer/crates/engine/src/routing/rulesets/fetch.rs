@@ -67,14 +67,16 @@ pub(super) async fn fetch_https(url: &str, route: &Route) -> Result<Vec<u8>, Fet
     fetch_body(&client, url, MAX_FILE_BYTES).await
 }
 
-/// GET with a size cap; a non-success status or an empty body is an error.
+/// A whole-file GET: even a successful partial response isn't a candidate generation.
 pub(super) async fn fetch_body(
     client: &reqwest::Client,
     url: reqwest::Url,
     cap: usize,
 ) -> Result<Vec<u8>, FetchError> {
     let mut resp = client.get(url).send().await?;
-    if !resp.status().is_success() {
+    if resp.status() != reqwest::StatusCode::OK
+        || resp.headers().contains_key(reqwest::header::CONTENT_RANGE)
+    {
         return Err(FetchError::Status(resp.status().as_u16()));
     }
     if resp.content_length().is_some_and(|n| n > cap as u64) {

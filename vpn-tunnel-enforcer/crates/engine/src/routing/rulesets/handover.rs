@@ -53,13 +53,13 @@ impl RuleSetFiles {
     /// Every rule-set file of `dir` (blocking); `None` when one is missing or empty, or all
     /// together are over [`MAX_HANDOVER_BYTES`].
     pub fn read(dir: &Path) -> Option<Self> {
+        if !super::integrity::plain_dir(dir) {
+            return None;
+        }
         let mut files = Vec::with_capacity(RULE_SETS.len());
         let mut remaining = MAX_HANDOVER_BYTES;
         for (_, name, _) in RULE_SETS {
-            let file = std::fs::File::open(dir.join(name)).ok()?;
-            if !file.metadata().ok()?.is_file() {
-                return None;
-            }
+            let file = vpnte_core::paths::open_plain_input(&dir.join(name)).ok()?;
             let mut data = Vec::new();
             // The folder may change during the read; do not allocate the entire file
             // before finding that the combined hand-over cannot fit in a pipe frame.
@@ -130,6 +130,9 @@ pub async fn accept(
     // files whose data never reached the disk. Its bytes must still hash to the set.
     if !holds(&dir, &digest).await {
         check_into(files, engine, store, reference, &dir).await?;
+        if !holds(&dir, &digest).await {
+            return Err(RefreshFault::Storage);
+        }
     }
     remember(store, owner, &digest).await;
     Ok(dir)
@@ -139,10 +142,12 @@ pub async fn accept(
 /// hand-over keeps it, not the pinned files): `(digest, folder)` while the folder's bytes still
 /// hash to it.
 pub async fn recall(store: &Path, owner: &str) -> Option<(String, PathBuf)> {
-    let digest = tokio::fs::read_to_string(note(store, owner)).await.ok()?;
-    let digest = digest.trim();
-    let dir = folder(store, digest);
-    holds(&dir, digest).await.then(|| (digest.to_owned(), dir))
+    let path = note(store, owner);
+    let digest = tokio::task::spawn_blocking(move || read_note(&path))
+        .await
+        .ok()??;
+    let dir = folder(store, &digest);
+    holds(&dir, &digest).await.then_some((digest, dir))
 }
 
 /// «Забыть меня»: `owner`'s note goes, so no prune keeps his last accepted set for him any
@@ -220,6 +225,7 @@ async fn remember(store: &Path, owner: &str, digest: &str) {
     let path = note(store, owner);
     let temp = path.with_extension("tmp");
     let saved = async {
+        let _ = tokio::fs::remove_file(&temp).await;
         write_synced(&temp, digest.as_bytes()).await?;
         tokio::fs::rename(&temp, &path).await
     };
@@ -243,12 +249,15 @@ async fn holds(dir: &Path, digest: &str) -> bool {
 /// the running one in `keep`). Speed3-a2: one user's accepted hand-over never takes another
 /// user's last accepted set, which the service has not recalled since it started.
 pub fn prune_store(store: &Path, keep: &[&Path]) {
+    if !super::integrity::plain_dir(store) {
+        return;
+    }
     let noted = noted(store);
     let gens = std::fs::read_dir(store).into_iter().flatten().flatten();
     for entry in gens {
         let path = entry.path();
-        let ours = entry.file_name().to_string_lossy().starts_with(GEN_PREFIX);
-        if ours
+        if generation(&entry.file_name().to_string_lossy())
+            && super::integrity::plain_dir(&path)
             && !keep.contains(&path.as_path())
             && !noted.contains(&path)
             && let Err(err) = std::fs::remove_dir_all(&path)
@@ -256,6 +265,31 @@ pub fn prune_store(store: &Path, keep: &[&Path]) {
             tracing::warn!(%err, "old handed-over rule sets not removed");
         }
     }
+}
+
+fn generation(name: &str) -> bool {
+    let Some(name) = name.strip_prefix(GEN_PREFIX) else {
+        return false;
+    };
+    // Before canaries were versioned the name was exactly gen-<16 hex>.
+    let short = match name.split_once("-c") {
+        Some((short, checks)) if checks.parse::<u32>().is_ok_and(|n| n.to_string() == checks) => {
+            short
+        }
+        Some(_) => return false,
+        None => name,
+    };
+    short.len() == 16 && short.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+fn read_note(path: &Path) -> Option<String> {
+    let mut digest = String::new();
+    vpnte_core::paths::open_plain_input(path)
+        .ok()?
+        .take(65)
+        .read_to_string(&mut digest)
+        .ok()?;
+    (digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit())).then_some(digest)
 }
 
 /// The folders the users' notes in `store` name (blocking).
@@ -268,8 +302,8 @@ fn noted(store: &Path) -> Vec<PathBuf> {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
             name.is_some_and(|n| n.starts_with(&prefix)) && path.extension().is_none()
         })
-        .filter_map(|path| std::fs::read_to_string(path).ok())
-        .map(|digest| folder(store, digest.trim()))
+        .filter_map(|path| read_note(&path))
+        .map(|digest| folder(store, &digest))
         .collect()
 }
 

@@ -517,8 +517,18 @@ fn checked_load_never_quarantines_or_rewrites_an_invalid_document() {
     put(tmp.path(), Capped::FILE, "\u{FEFF}{\"text\":\"one\"}");
     let doc = load().unwrap().unwrap();
     assert_eq!(doc.snapshot().text, "one");
+    let original = doc.snapshot();
+    assert!(doc.matches_disk(&original));
     doc.update(|d| d.text = "two".into()).unwrap();
     assert_eq!(load().unwrap().unwrap().snapshot().text, "two");
+    assert!(!doc.matches_disk(&original));
+    for bad in [r#"{"text":"two","schemaVersion":2}"#, "{", &"z".repeat(129)] {
+        put(tmp.path(), Capped::FILE, bad);
+        assert!(!doc.matches_disk(&doc.snapshot()));
+        assert_eq!(std::fs::read_to_string(doc.path()).unwrap(), bad);
+    }
+    std::fs::remove_file(doc.path()).unwrap();
+    assert!(!doc.matches_disk(&doc.snapshot()));
 }
 
 #[test]

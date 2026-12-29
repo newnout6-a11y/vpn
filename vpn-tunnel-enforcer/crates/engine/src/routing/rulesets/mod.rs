@@ -24,14 +24,17 @@ use vpnte_core::store::{Document, Store};
 
 use super::smart_ru::RULE_SETS;
 use fetch::download;
+use integrity::{files_match, gen_ms, plain_dir};
 use validate::validate;
 
 mod content;
 mod fetch;
 pub mod handover;
+mod integrity;
 mod validate;
 
 pub(crate) use content::decompile;
+pub use integrity::{ManagedState, RuleSetHealth};
 
 #[cfg(test)]
 mod tests;
@@ -70,10 +73,11 @@ pub struct RuleSetsDoc {
 impl Document for RuleSetsDoc {
     const FILE: &'static str = "cache/rulesets.json";
     const VERSION: u32 = 1;
+    const MAX_BYTES: Option<u64> = Some(64 * 1024);
 }
 
-/// One downloaded file (informational: upstream files are unsigned and change daily, so no
-/// hash can be pinned; trust comes from HTTPS + the engine parse + canaries + content bounds).
+/// The size and digest of the downloaded bytes checked by the engine. These
+/// detect corruption on disk; upstream trust still comes from the download and validation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileInfo {
     pub size: u64,
@@ -117,7 +121,7 @@ pub enum RefreshFault {
     Download { file: String },
     /// The engine could not read this file, or a canary did not match.
     Invalid { file: String },
-    /// `sing-box.exe` is missing or could not run.
+    /// `sing-box.exe` could not run, or the validation inputs failed their release pins.
     EngineUnavailable,
     /// The generation could not be written.
     Storage,
@@ -292,30 +296,46 @@ impl RuleSetService {
     }
 
     /// The directory to pass as `RoutingInputs::rule_set_dir`: the current managed generation
-    /// when `managed` is set and all its files are present, else the bundled files. `None`
-    /// when neither has all files: pass `rule_set_dir: None` (Smart RU off for the run, with
+    /// when `managed` is set and all files verify, else the pinned bundled files. `None`
+    /// when neither verifies: pass `rule_set_dir: None` (Smart RU off for the run, with
     /// a warning) instead of a missing local rule set, which sing-box refuses to start with.
     pub fn active(&self, managed: bool) -> Option<(ActiveSource, PathBuf)> {
         self.select(managed, vpnte_winnet::elevation::is_elevated())
+    }
+
+    /// Only a real fallback from a previously promoted set deserves a warning.
+    /// A first launch, bundled mode and an elevated launch normally use the bundle.
+    pub fn for_start(&self, managed: bool) -> (Option<PathBuf>, Option<Notice>) {
+        let elevated = vpnte_winnet::elevation::is_elevated();
+        let selected = self.select(managed, elevated);
+        let fallback = managed
+            && !elevated
+            && matches!(selected, Some((ActiveSource::Bundled, _)))
+            && self.store.read(|d| d.current.is_some());
+        (
+            selected.map(|(_, dir)| dir),
+            fallback.then(|| Notice::new(Level::Warn, "engine.routing.ruleSets.damaged")),
+        )
     }
 
     /// Elevated, sing-box parses the files with administrator rights from user-writable folders:
     /// only the bundled files are used, and only while they match their release pins (the helper
     /// service does the same with its own copies). A managed generation has no pin to check.
     fn select(&self, managed: bool, elevated: bool) -> Option<(ActiveSource, PathBuf)> {
-        let (current, checks) = self.store.read(|d| (d.current.clone(), d.checks));
         if managed
             && !elevated
-            && checks >= CHECKS
-            && let Some(generation) = current
-            && complete(&self.root.join(&generation))
+            && let Some(source) = self.managed_source(&self.store.snapshot())
+            && let ActiveSource::Managed { generation, .. } = &source
         {
-            let dir = self.root.join(&generation);
-            let since = gen_ms(&generation);
-            return Some((ActiveSource::Managed { generation, since }, dir));
+            let dir = self.root.join(generation);
+            return Some((source, dir));
         }
-        (complete(&self.bundled) && (!elevated || crate::pin::rule_sets_pinned(&self.bundled)))
-            .then(|| (ActiveSource::Bundled, self.bundled.clone()))
+        let verified = if elevated {
+            crate::pin::rule_sets_pinned(&self.bundled)
+        } else {
+            crate::pin::inspect_rule_sets(&self.bundled).is_ok()
+        };
+        verified.then(|| (ActiveSource::Bundled, self.bundled.clone()))
     }
 
     /// Deletes generations other than the current one and the newest older one, plus a
@@ -325,13 +345,16 @@ impl RuleSetService {
         let Ok(_guard) = self.running.try_lock() else {
             return 0;
         };
+        if !plain_dir(&self.root) {
+            return 0;
+        }
         let current = self.store.read(|d| d.current.clone());
         let mut gens: Vec<String> = std::fs::read_dir(&self.root)
             .into_iter()
             .flatten()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with(GEN_PREFIX))
+            .filter(|n| gen_ms(n).is_some() && plain_dir(&self.root.join(n)))
             .collect();
         gens.sort_by_key(|n| std::cmp::Reverse(gen_ms(n)));
         let previous = gens.iter().find(|g| Some(*g) != current.as_ref()).cloned();
@@ -347,7 +370,10 @@ impl RuleSetService {
                 }
             }
         }
-        let _ = std::fs::remove_dir_all(self.root.join(STAGING));
+        let staging = self.root.join(STAGING);
+        if plain_dir(&staging) {
+            let _ = std::fs::remove_dir_all(staging);
+        }
         removed
     }
 }
@@ -369,6 +395,13 @@ fn recent(then: UnixMs, now: UnixMs, window: i64) -> bool {
     (0..window).contains(&now.saturating_sub(then))
 }
 
+#[derive(Clone, Copy)]
+enum RefreshIntent {
+    Automatic(u32),
+    Forced,
+    Repair,
+}
+
 /// Refresh: download → validate → promote.
 impl RuleSetService {
     /// Downloads, validates and promotes every file (see the module docs). Without `force`
@@ -381,16 +414,41 @@ impl RuleSetService {
         force: bool,
         cancel: &CancellationToken,
     ) -> RefreshOutcome {
+        let intent = if force {
+            RefreshIntent::Forced
+        } else {
+            RefreshIntent::Automatic(cfg.interval_h)
+        };
+        self.download_with(cfg, intent, cancel).await
+    }
+
+    /// Repair an enabled managed cache, not a manual "Update now". Re-check
+    /// after taking the lock: a concurrent automatic refresh may have fixed it.
+    pub async fn repair(
+        &self,
+        cfg: &RefreshSettings,
+        cancel: &CancellationToken,
+    ) -> RefreshOutcome {
+        if !cfg.managed || !cfg.auto_update || vpnte_winnet::elevation::is_elevated() {
+            return RefreshOutcome::Cancelled;
+        }
+        self.download_with(cfg, RefreshIntent::Repair, cancel).await
+    }
+
+    async fn download_with(
+        &self,
+        cfg: &RefreshSettings,
+        intent: RefreshIntent,
+        cancel: &CancellationToken,
+    ) -> RefreshOutcome {
         let routes = cfg.routes();
         let fetch = async |url: &'static str| download(url, &routes, cancel).await;
-        self.refresh_with(force, cfg.interval_h, cancel, fetch)
-            .await
+        self.refresh_with(intent, cancel, fetch).await
     }
 
     async fn refresh_with<F>(
         &self,
-        force: bool,
-        interval_h: u32,
+        intent: RefreshIntent,
         cancel: &CancellationToken,
         fetch: F,
     ) -> RefreshOutcome
@@ -407,20 +465,19 @@ impl RuleSetService {
             return RefreshOutcome::Cancelled;
         }
         let doc = self.store.snapshot();
-        let interval_ms = i64::from(interval_h) * 3_600_000;
-        let fresh = doc.checks >= CHECKS
-            && doc.last_error.is_none()
-            && doc
+        let may_skip = match intent {
+            RefreshIntent::Forced => false,
+            RefreshIntent::Repair => true,
+            RefreshIntent::Automatic(hours) => doc
                 .last_ok
-                .is_some_and(|t| recent(t, now_ms(), interval_ms))
-            && doc
-                .current
-                .as_ref()
-                .is_some_and(|g| complete(&self.root.join(g)));
-        if fresh && !force {
+                .is_some_and(|t| recent(t, now_ms(), i64::from(hours) * 3_600_000)),
+        };
+        if may_skip && doc.last_error.is_none() && self.managed_source(&doc).is_some() {
             return RefreshOutcome::Fresh;
         }
-        if !force && let Some(fault) = backing_off(&doc, now_ms()) {
+        if matches!(intent, RefreshIntent::Automatic(_))
+            && let Some(fault) = backing_off(&doc, now_ms())
+        {
             tracing::debug!(
                 ?fault,
                 "smart-RU rule sets refused recently; refresh skipped"
@@ -456,15 +513,15 @@ impl RuleSetService {
                 Err(fault) => fault,
             },
             Err(None) => {
-                let _ = tokio::fs::remove_dir_all(staging).await;
+                self.discard_stage(staging).await;
                 return RefreshOutcome::Cancelled;
             }
             Err(Some(fault)) => fault,
         };
-        let _ = tokio::fs::remove_dir_all(staging).await;
+        self.discard_stage(staging).await;
         tracing::warn!(
             ?fault,
-            "smart-RU rule sets not updated; the active files stay in use"
+            "smart-RU rule sets not updated; no new generation published"
         );
         let record = self.store.update(|d| {
             d.last_check = Some(started);
@@ -477,17 +534,41 @@ impl RuleSetService {
         RefreshOutcome::Failed(fault)
     }
 
+    async fn discard_stage(&self, staging: &Path) {
+        if plain_dir(&self.root) && plain_dir(staging) {
+            let _ = tokio::fs::remove_dir_all(staging).await;
+        }
+    }
+
+    /// Hashing the validator and its DLLs is blocking. Keep verified handles
+    /// for the entire validation, not for the lifetime of the client.
+    async fn validation_inputs(&self) -> Option<(crate::pin::Inspection, crate::pin::Inspection)> {
+        let (engine, bundled) = (self.engine.clone(), self.bundled.clone());
+        tokio::task::spawn_blocking(move || {
+            let reference = crate::pin::inspect_rule_sets(&bundled).ok()?;
+            let engine = crate::pin::inspect(vpnte_base::types::Engine::SingBox, &engine).ok()?;
+            Some((reference, engine))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     /// A generation promoted under older checks is checked once under these (fixlists-a7): it
     /// stays when it passes and gives way to the bundled files when it does not. Until then
     /// `select` passes it over; an engine that cannot run leaves it unchecked.
     async fn recheck(&self, cancel: &CancellationToken) {
-        let (Some(generation), checks) = self.store.read(|d| (d.current.clone(), d.checks)) else {
+        let doc = self.store.snapshot();
+        let Some(generation) = doc.current.as_ref() else {
             return;
         };
-        if checks >= CHECKS {
+        if doc.checks >= CHECKS || !self.generation_matches(&doc) {
             return;
         }
-        let dir = self.root.join(&generation);
+        let Some(_pins) = self.validation_inputs().await else {
+            return;
+        };
+        let dir = self.root.join(generation);
         let mut verdict = Some(true);
         for (tag, file, _) in RULE_SETS {
             if cancel.is_cancelled() {
@@ -498,7 +579,7 @@ impl RuleSetService {
                 break;
             }
         }
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() || !self.generation_matches(&doc) {
             return;
         }
         let saved = match verdict {
@@ -533,8 +614,21 @@ impl RuleSetService {
             tracing::warn!(%err, "rule-set staging failed");
             Some(RefreshFault::Storage)
         };
-        let _ = tokio::fs::remove_dir_all(staging).await;
-        tokio::fs::create_dir_all(staging).await.map_err(storage)?;
+        if self.store.require_writable().is_err() {
+            return Err(Some(RefreshFault::Storage));
+        }
+        let _pins = self
+            .validation_inputs()
+            .await
+            .ok_or(Some(RefreshFault::EngineUnavailable))?;
+        tokio::fs::create_dir_all(&self.root)
+            .await
+            .map_err(storage)?;
+        if !plain_dir(&self.root) {
+            return Err(Some(RefreshFault::Storage));
+        }
+        self.discard_stage(staging).await;
+        tokio::fs::create_dir(staging).await.map_err(storage)?;
         let mut files = BTreeMap::new();
         for (tag, file, url) in RULE_SETS {
             if cancel.is_cancelled() {
@@ -550,6 +644,9 @@ impl RuleSetService {
                 }));
             };
             let path = staging.join(file);
+            if !plain_dir(staging) {
+                return Err(Some(RefreshFault::Storage));
+            }
             write_synced(&path, &bytes).await.map_err(storage)?;
             if cancel.is_cancelled() {
                 return Err(None);
@@ -581,12 +678,17 @@ impl RuleSetService {
         files: BTreeMap<String, FileInfo>,
     ) -> Result<String, RefreshFault> {
         let generation = format!("{GEN_PREFIX}{started}");
-        tokio::fs::rename(staging, self.root.join(&generation))
-            .await
-            .map_err(|err| {
-                tracing::warn!(%err, "rule-set generation not created");
-                RefreshFault::Storage
-            })?;
+        if started <= 0 || !plain_dir(&self.root) || !plain_dir(staging) {
+            return Err(RefreshFault::Storage);
+        }
+        let dir = self.root.join(&generation);
+        tokio::fs::rename(staging, &dir).await.map_err(|err| {
+            tracing::warn!(%err, "rule-set generation not created");
+            RefreshFault::Storage
+        })?;
+        if !files_match(&dir, &files) {
+            return Err(RefreshFault::Storage);
+        }
         self.store
             .update(|d| {
                 d.current = Some(generation.clone());
@@ -609,20 +711,7 @@ impl RuleSetService {
 /// the rename, not the data, so after a power loss a promoted folder could hold zeros.
 async fn write_synced(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
-    let mut file = tokio::fs::File::create(path).await?;
+    let mut file = tokio::fs::File::create_new(path).await?;
     file.write_all(data).await?;
     file.sync_all().await
-}
-
-fn gen_ms(name: &str) -> UnixMs {
-    name.strip_prefix(GEN_PREFIX)
-        .and_then(|ms| ms.parse().ok())
-        .unwrap_or(0)
-}
-
-/// Every file of `RULE_SETS` present and non-empty.
-fn complete(dir: &Path) -> bool {
-    RULE_SETS.iter().all(|(_, file, _)| {
-        std::fs::metadata(dir.join(file)).is_ok_and(|m| m.is_file() && m.len() > 0)
-    })
 }
