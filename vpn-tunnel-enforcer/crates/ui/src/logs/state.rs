@@ -72,6 +72,10 @@ pub struct PageState {
     pub period: Period,
     pub sort: SortState,
     pub tech: TechQuery,
+    pub(super) open_event: Option<u64>,
+    pub(super) open_session: Option<String>,
+    pub(super) failures_open: bool,
+    pub(super) open_line: Option<super::viewer::LineKey>,
 }
 
 /// One per app (Dioxus keeps globals per window runtime, so tests do not share it).

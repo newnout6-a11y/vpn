@@ -1134,6 +1134,7 @@ mod dom {
     }
 
     fn page_root() -> Element {
+        crate::test_locales::init_locales();
         let mount = use_context::<Mount>();
         let api = use_hook(|| Rc::new(DemoLogs::new(mount.scene, vpnte_base::types::now_ms())));
         mount.seen.replace(Some(api.clone()));
@@ -1234,20 +1235,47 @@ mod dom {
     }
 
     /// The owner's rule: the tab and the source survive leaving the page (unmount, mount).
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_tab_and_source_survive_leaving_the_page() {
-        let (mut dom, mount) = mount("full", Tab::Technical, LogSource::Xray);
-        settle(&mut dom, 6, 40).await;
+        use dioxus::core::{AttributeValue, Mutation, Mutations};
+        dioxus::html::set_event_converter(Box::new(dioxus::html::SerializedHtmlEventConverter));
+        let (mut dom, mount) = mount("full", Tab::Technical, LogSource::SingBox);
+        let mut edits = Mutations::default();
+        for _ in 0..8 {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            dom.render_immediate(&mut edits);
+        }
+        let line = edits
+            .edits
+            .iter()
+            .find_map(|edit| match edit {
+                Mutation::SetAttribute {
+                    name: "aria-controls",
+                    value: AttributeValue::Text(v),
+                    id,
+                    ..
+                } if v.starts_with("lg-line-") => Some(*id),
+                _ => None,
+            })
+            .expect("a technical log line");
+        crate::test_support::click(&dom, line);
+        settle(&mut dom, 4, 10).await;
+        assert!(dom.in_runtime(|| STATE.peek().open_line.is_some()));
         mount.show.set(false);
         dom.mark_dirty(ScopeId::APP);
         settle(&mut dom, 3, 20).await;
         mount.show.set(true);
         dom.mark_dirty(ScopeId::APP);
-        settle(&mut dom, 6, 40).await;
-        assert_eq!(calls(&mount), ["read_log:Xray", "read_log:Xray"]);
+        let mut restored = crate::test_support::Shown::default();
+        for _ in 0..8 {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            dom.render_immediate(&mut restored);
+        }
+        assert!(restored.has("aria-expanded", "true"));
+        assert_eq!(calls(&mount), ["read_log:SingBox", "read_log:SingBox"]);
         let remembered = dom.in_runtime(|| STATE.peek().clone());
         assert_eq!(remembered.tab, Tab::Technical);
-        assert_eq!(remembered.tech.source, LogSource::Xray);
+        assert_eq!(remembered.tech.source, LogSource::SingBox);
     }
 
     /// A clear whose reply the test sends.

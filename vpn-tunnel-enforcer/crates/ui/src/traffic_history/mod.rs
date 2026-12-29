@@ -5,8 +5,8 @@
 //! Data and actions come from a [`TrafficHistoryApi`] in context
 //! (`Rc<dyn TrafficHistoryApi>`); the app implements it over the domain history,
 //! [`demo::DemoTrafficHistory`] fakes it. Register the page with
-//! `registry.register(Page::TrafficHistory, TrafficHistoryPage)`; it is an active-only page, so
-//! the search resets on every visit, as before.
+//! `registry.register(Page::TrafficHistory, TrafficHistoryPage)`. The search survives
+//! navigation, but only the active page reads the history.
 pub mod demo;
 mod model;
 mod page;
