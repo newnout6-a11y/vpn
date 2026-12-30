@@ -11,7 +11,10 @@ and interactive repair. `vpnte-service` uses only the read-only machine inventor
   before anything is read or written. The desktop caller checks for a still installed or running
   old application before classifying leftovers. A standard client asks the helper for a fresh
   `LegacyInventory` before and after repair; the helper cannot replay journals or remove anything
-  on this request. Only an explicitly elevated process can call `run` / `uninstall` successfully.
+  on this request. For `sing-tun` rules it compares the fixed runtime layout under both the known
+  ProgramData folder and its Windows-provided short spelling, never opening a path from a rule.
+  A lookup error leaves the inventory unverified. Only an explicitly elevated process can call
+  `run` / `uninstall` successfully.
 - No events, no tasks, no shared state: calls return plain data. User-facing text is `Msg` / `Notice`;
   `StepRecord::detail` and the `tracing` lines (`info` per step, `warn` per failed step) are English.
 - Machine-wide data is found through the ProgramData known folder (`%ProgramData%\VPNTE`, not the
@@ -183,10 +186,8 @@ banner channel.
 - Teredo / 6to4 / ISATAP restore (needs `netsh`, forbidden): prior states are only reported.
 - Removal of the old Wintun device (SetupDi `DIF_REMOVE`): report only.
 - The old EOS hosts-file line and its backup / log: left in place (editing `hosts` is riskier).
-- A read-only `scan()` API: diagnostics read the marker's step records instead.
 - Quarantine of corrupt journals: they stay where they are (old `*.corrupt-*` copies are deleted).
-- Hosting in `vpnte-service`: the service is a later, optional phase (NOADMIN §0); today the code
-  runs in the elevated app process only.
+- Replay of old journals by `vpnte-service`: only the read-only `has_leftovers()` is exposed.
 
 ## Not verified on a real machine (needs elevation; the unit tests cover the decisions)
 Every acting path: firewall profile writes and rule removal, legacy WFP deletion, INetCfg write lock /

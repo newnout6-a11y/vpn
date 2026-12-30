@@ -10,10 +10,11 @@ use windows::Win32::NetworkManagement::WindowsFirewall::{
     INetFwPolicy2, INetFwRule, NET_FW_ACTION_ALLOW, NET_FW_ACTION_BLOCK, NET_FW_PROFILE_TYPE2,
     NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC, NetFwPolicy2,
 };
+use windows::Win32::Storage::FileSystem::GetShortPathNameW;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Ole::IEnumVARIANT;
 use windows::Win32::System::Variant::{VARIANT, VT_DISPATCH, VariantClear};
-use windows::core::{BSTR, Interface};
+use windows::core::{BSTR, HSTRING, Interface, PCWSTR};
 
 use super::com::Com;
 use super::journal::{FirewallJournal, Journals, Outbound};
@@ -383,7 +384,8 @@ impl Inventory {
     }
 
     /// Inventory of the old kill switch and the staged runtime. No profile writes.
-    pub fn read(singtun: impl Fn(&str) -> bool, journals: &Journals) -> Option<Self> {
+    pub fn read(runtime: &Path, paths: RulePaths, journals: &Journals) -> Option<Self> {
+        let singtun = singtun_matcher(&[], runtime, paths)?;
         let policy = Policy::open().ok()?;
         let mut names = policy.rule_names().ok()?;
         names.sort_unstable();
@@ -420,17 +422,51 @@ impl Inventory {
     }
 }
 
-/// Compare canonical spellings too, to recognize a launch through an 8.3 path.
-pub(super) fn singtun_matcher(
+/// The old launcher appended fixed components to the spelling of ProgramData
+/// it inherited. Query only that known folder: the staged copy can be long gone.
+fn short_program_data(data: &Path) -> Option<PathBuf> {
+    if !drive_rooted(data) {
+        return None;
+    }
+    let wide = HSTRING::from(data.as_os_str());
+    let mut buf = vec![0u16; 32_768];
+    // SAFETY: `wide` is NUL-terminated and `buf` is writable for the entire call.
+    let n = unsafe { GetShortPathNameW(PCWSTR(wide.as_ptr()), Some(&mut buf)) } as usize;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    // Volumes without short names return the original path, not an error.
+    let path = PathBuf::from(String::from_utf16(&buf[..n]).ok()?);
+    drive_rooted(&path).then_some(path)
+}
+
+pub(super) enum RulePaths {
+    /// Service: only look up the fixed ProgramData folder, never a rule's path.
+    FixedOnly,
+    /// Desktop cleanup also recognizes existing aliases of a staged executable.
+    ResolveExisting,
+}
+
+fn singtun_matcher(
     engines: &[PathBuf],
     runtime: &Path,
-) -> impl Fn(&str) -> bool + use<> {
+    paths: RulePaths,
+) -> Option<impl Fn(&str) -> bool + use<>> {
+    // runtime = <known ProgramData>\VPNTE\runtime. The suffix is literal,
+    // including when there is no longer a VPNTE directory on disk.
+    let data = runtime.parent()?.parent()?;
+    let short = short_program_data(data)?;
+    let mut runtimes = vec![runtime.to_path_buf()];
+    if short != data {
+        runtimes.push(short.join(runtime.strip_prefix(data).ok()?));
+    }
+    let resolve = matches!(paths, RulePaths::ResolveExisting);
     let mut known = engines.to_vec();
-    known.extend(engines.iter().filter_map(|e| long_path(e)));
-    let runtimes: Vec<PathBuf> = std::iter::once(runtime.to_path_buf())
-        .chain(long_path(runtime))
-        .collect();
-    move |name: &str| {
+    if resolve {
+        known.extend(engines.iter().filter_map(|e| long_path(e)));
+        runtimes.extend(long_path(runtime));
+    }
+    Some(move |name: &str| {
         let Some(path) = rule_path(name) else {
             return false;
         };
@@ -438,12 +474,13 @@ pub(super) fn singtun_matcher(
         if !drive_rooted(source) {
             return false;
         }
-        let long = long_path(source).map(|p| p.display().to_string());
-        std::iter::once(path.to_string()).chain(long).any(|p| {
-            let name = format!("sing-tun ({p})");
-            runtimes.iter().any(|r| is_singtun_rule(&name, &known, r))
-        })
-    }
+        let ours = |name: &str| runtimes.iter().any(|r| is_singtun_rule(name, &known, r));
+        let direct = ours(name);
+        if direct || !resolve {
+            return direct;
+        }
+        long_path(source).is_some_and(|p| ours(&format!("sing-tun ({})", p.display())))
+    })
 }
 
 /// sing-box's `sing-tun (<path>)` rules for our engine paths (also run by uninstall).
@@ -453,7 +490,9 @@ pub(super) fn clean_singtun(
     expected: Option<&[String]>,
 ) -> StepRecord {
     let step = StepId::SingTunRules;
-    let ours = singtun_matcher(engines, runtime);
+    let Some(ours) = singtun_matcher(engines, runtime, RulePaths::ResolveExisting) else {
+        return StepRecord::new(step, Outcome::Failed, "ProgramData path unavailable");
+    };
     let removed = Policy::open()
         .map_err(|e| format!("Windows Firewall unavailable: {e}"))
         .and_then(|policy| policy.remove(ours, expected));

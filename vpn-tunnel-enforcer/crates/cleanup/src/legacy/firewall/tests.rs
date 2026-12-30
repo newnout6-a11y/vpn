@@ -225,6 +225,35 @@ fn long_path_spelling() {
     assert_eq!(rule_path(&rule), canonical.to_str());
 }
 
+/// The 1.x launcher joined the runtime suffix to ProgramData, which could
+/// already use the volume's short name. Only the parent still exists.
+#[test]
+fn orphaned_rule_keeps_the_program_data_spelling() {
+    let data = TempDir::new("common-data");
+    let short = short_program_data(data.path()).expect("existing local directory");
+    assert_eq!(long_path(&short), long_path(data.path()));
+    let runtime = data.path().join(r"VPNTE\runtime");
+    assert!(!runtime.exists());
+    let rule = |root: &Path| {
+        format!(
+            r"sing-tun ({}\VPNTE\runtime\x\tun-runtime\vpnte-sing-box.exe)",
+            root.display()
+        )
+    };
+    for paths in [RulePaths::FixedOnly, RulePaths::ResolveExisting] {
+        let ours = singtun_matcher(&[], &runtime, paths).unwrap();
+        assert!(ours(&rule(data.path())));
+        assert!(ours(&rule(&short)), "{}", rule(&short));
+        assert!(!ours(&rule(&short.join("other"))));
+        assert!(!ours(r"sing-tun (C:\Program Files\Happ\core\sing-box.exe)"));
+        assert!(!ours(
+            r"sing-tun (\\example.invalid\share\vpnte-sing-box.exe)"
+        ));
+    }
+    let missing = data.path().join(r"absent\VPNTE\runtime");
+    assert!(singtun_matcher(&[], &missing, RulePaths::FixedOnly).is_none());
+}
+
 /// Acts on this machine: adds a disabled throw-away rule and removes exactly that rule through
 /// the same bounded removal loop the cleanup uses (no rule of the old app is touched).
 #[test]
