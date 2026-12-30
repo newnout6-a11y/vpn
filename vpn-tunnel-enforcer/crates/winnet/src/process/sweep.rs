@@ -56,6 +56,8 @@ pub enum UnknownReason {
     PathUnreadable,
     /// The opened image no longer has the name in the process snapshot.
     ImageChanged,
+    /// The process could not be tied to the client's Windows session.
+    SessionUnverified,
 }
 
 /// A candidate (matching name) whose ownership could not be established.
@@ -262,10 +264,10 @@ fn scan(scope: Scope<'_>, names: &[&str], terminate: bool) -> Result<Scan, Sweep
         })
         .collect::<Result<Vec<_>, _>>()?;
     let names: Vec<Vec<u16>> = names.iter().map(|n| n.encode_utf16().collect()).collect();
-    let mut found = scan_once(&dirs, &names, terminate, false)?;
+    let mut found = scan_once(&dirs, &names, terminate, exact, false)?;
     // One fresh full re-scan when a candidate vanished mid-scan; a second time it stays unknown.
     if found.vanished {
-        found = scan_once(&dirs, &names, terminate, true)?;
+        found = scan_once(&dirs, &names, terminate, exact, true)?;
     }
     if exact {
         let images: Vec<Vec<u16>> = paths
@@ -282,10 +284,18 @@ fn scan(scope: Scope<'_>, names: &[&str], terminate: bool) -> Result<Scan, Sweep
     Ok(found)
 }
 
+/// A service or another user's engine is outside the desktop client's scope.
+/// A missing or changing session is not proof either way.
+fn local_session(ours: Option<u32>, before: Option<u32>, after: Option<u32>) -> Option<bool> {
+    let session = before?;
+    (session == after?).then_some(session == ours?)
+}
+
 fn scan_once(
     dirs: &[Vec<u16>],
     names: &[Vec<u16>],
     terminate: bool,
+    local_images: bool,
     last: bool,
 ) -> Result<Scan, SweepError> {
     let me = std::process::id();
@@ -300,18 +310,47 @@ fn scan_once(
         })
         .collect();
     check_candidates(&matches.iter().map(|(_, e)| e.pid).collect::<Vec<_>>())?;
+    // Only the desktop client's exact-image scan is session-local. Machine-wide
+    // recovery must still account for inaccessible processes in all sessions.
+    let before = (local_images && !matches.is_empty()).then(super::sessions);
+    let probed: Vec<_> = matches
+        .into_iter()
+        .filter(|(_, e)| e.pid != me)
+        .map(|(group, e)| (group, e, probe(e.pid, dirs, terminate)))
+        .collect();
+    // Keep the queried handles open through the second session snapshot.
+    let after = before.as_ref().map(|_| super::sessions());
     let mut scan = Scan {
         owned: Vec::new(),
         unknown: Vec::new(),
         vanished: false,
     };
-    for (group, e) in matches.into_iter().filter(|(_, e)| e.pid != me) {
+    for (group, e, result) in probed {
         let unknown = |reason| UnknownProc {
             pid: e.pid,
             name: String::from_utf16_lossy(&e.name),
             reason,
         };
-        match probe(e.pid, dirs, terminate) {
+        if let (Some(before), Some(after)) = (&before, &after)
+            && matches!(
+                result,
+                Probe::Owned { .. } | Probe::Unknown(UnknownReason::OpenFailed)
+            )
+        {
+            match local_session(
+                before.get(&me).copied(),
+                before.get(&e.pid).copied(),
+                after.get(&e.pid).copied(),
+            ) {
+                Some(false) => continue,
+                None => {
+                    scan.unknown.push(unknown(UnknownReason::SessionUnverified));
+                    continue;
+                }
+                Some(true) => {}
+            }
+        }
+        match result {
             Probe::Owned {
                 path,
                 handle,
@@ -391,8 +430,7 @@ pub fn find_under(prefixes: &[PathBuf], names: &[&str]) -> Result<ProcessScan, S
     find(Scope::Tree(prefixes), names)
 }
 
-/// Like `find_under`, but restrict the result to the exact images launched by
-/// the app. Another copy under a child directory is not our engine.
+/// Like `find_under`, restricted to the app's exact images in this Windows session.
 pub fn find_images(images: &[PathBuf], names: &[&str]) -> Result<ProcessScan, SweepError> {
     find(Scope::Images(images), names)
 }
@@ -420,7 +458,7 @@ pub fn sweep_orphans(prefixes: &[PathBuf], names: &[&str]) -> Result<SweepReport
     sweep(Scope::Tree(prefixes), names)
 }
 
-/// Sweep only the named, exact executable paths; verify with a fresh read-only
+/// Sweep only exact executable paths in this session; verify with a fresh read-only
 /// snapshot. No unbounded retries against a process that keeps restarting.
 pub fn sweep_images(images: &[PathBuf], names: &[&str]) -> Result<SweepReport, SweepError> {
     sweep(Scope::Images(images), names)
@@ -501,6 +539,17 @@ mod tests {
 
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn desktop_engines_exclude_only_confirmed_other_sessions() {
+        assert_eq!(local_session(Some(1), Some(0), Some(0)), Some(false));
+        assert_eq!(local_session(Some(1), Some(2), Some(2)), Some(false));
+        assert_eq!(local_session(Some(1), Some(1), Some(1)), Some(true));
+        assert_eq!(local_session(Some(1), Some(0), Some(1)), None);
+        assert_eq!(local_session(None, Some(0), Some(0)), None);
+        assert_eq!(local_session(Some(1), None, Some(0)), None);
+        assert_eq!(local_session(Some(1), Some(0), None), None);
     }
 
     /// AT-02-009 (ownedRuntimePidCore.test.ts): unsafe directories are rejected before any read.

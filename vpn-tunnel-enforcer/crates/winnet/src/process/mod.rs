@@ -10,12 +10,14 @@
 mod ctrl;
 mod image;
 mod job;
+mod sessions;
 mod sockets;
 mod sweep;
 
 pub use ctrl::{ctrl_break, detach_console};
 pub use image::{ImageError, image_path};
 pub use job::{Job, app_job, spawn_hidden};
+pub use sessions::sessions;
 pub use sockets::{ListenerOwner, SocketRow, TcpState, Transport, listener_owner, socket_table};
 pub use sweep::{
     OwnedProc, ProcessScan, SweepError, SweepReport, UnknownProc, UnknownReason, find_images,
