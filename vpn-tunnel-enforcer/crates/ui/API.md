@@ -985,7 +985,9 @@ App duties: `system_report` = the probes system report mapped to `DiagItem`; `ve
 the protection `status()` read-back (filters, BFE, `INetFwPolicy2` profiles); `repair` =
 an independent task that measures before and after guarded work on our idle filters, confirmed legacy
 leftovers, orphaned engine images and damaged managed Smart RU lists. A failure maps to
-`StepOutcome::failed(msg)`, a refusal to `blocked(msg)`. The comparison uses `(category, id)`, not
+`StepOutcome::failed(msg)`, a refusal to `blocked(msg)`. A standard client only checks legacy
+settings through the service. `StepState::Unverified(msg)` prevents a successful verdict, unlike
+an intentionally disabled Smart RU step. Only `Ok` draws a checkmark. The comparison uses `(category, id)`, not
 labels or position. Missing or duplicate observations are not proof of a fix. A new network, session
 or relevant configuration revision retires old readings from the current badge. Technical detail
 stays available in the expanded report. `export_diagnostics` = Save dialog («Сохранить диагностику», Desktop,

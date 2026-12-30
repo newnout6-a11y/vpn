@@ -24,6 +24,8 @@ tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 vpnte-base.workspace = true
+# Only the read-only machine inventory, never legacy::run or journal replay.
+vpnte-cleanup.workspace = true
 # p-logs: the service log in the app log's format (redaction, rotation, tail).
 vpnte-core.workspace = true
 vpnte-engine.workspace = true

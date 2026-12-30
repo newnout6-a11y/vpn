@@ -20,6 +20,7 @@ use vpnte_ui::maintenance::{
 use vpnte_winnet::process::{OwnedProc, SweepReport};
 
 use crate::api_maintenance::repair::{ENGINE_NAMES, filters_step};
+use crate::api_maintenance::report::{LEGACY_NETWORK, LEGACY_UNCHECKED};
 use crate::api_maintenance::{MaintenanceService, RepairHost, Shared};
 use crate::api_settings::test_support::{FakeTunnel, TempDir, backend};
 
@@ -186,8 +187,8 @@ async fn repair_is_refused_during_a_session() {
     assert_eq!(r.host.legacy_runs.load(Ordering::SeqCst), 0);
 }
 
-/// NOADMIN §0 / AT-03-007: without the service, filters are refused; without a pending
-/// migration no administrator request is made. Our own stale engines are still swept under the
+/// NOADMIN §0 / AT-03-007: without the service, filters are refused; an unknown inventory
+/// is not an administrator request. Our own stale engines are still swept under the
 /// resources dir only, sing-box first. The final view is the one published last.
 #[tokio::test]
 async fn unelevated_repair_refuses_privileged_steps_and_sweeps_engines() {
@@ -203,7 +204,10 @@ async fn unelevated_repair_refuses_privileged_steps_and_sweeps_engines() {
     );
     assert_eq!(
         view.steps[1],
-        (RepairStep::Legacy, StepState::NotApplicable)
+        (
+            RepairStep::Legacy,
+            StepState::Unverified(Msg::new(LEGACY_UNCHECKED))
+        )
     );
     let StepState::Done(engines) = &view.steps[2].1 else {
         panic!("engines step not finished: {:?}", view.steps[2]);
@@ -234,21 +238,62 @@ async fn unelevated_repair_refuses_privileged_steps_and_sweeps_engines() {
 }
 
 #[tokio::test]
-async fn only_an_unfinished_migration_requires_elevation() {
-    let r = rig("repair-interrupted");
+async fn legacy_repair_follows_machine_evidence_not_the_per_user_marker() {
+    fn inventory(sample: &mut HealthSample, verdict: Verdict, key: &'static str) {
+        let mut row = sample.report.items[0].clone();
+        row.id = LEGACY_NETWORK.into();
+        row.category = DiagCategory::App;
+        row.verdict = Some(verdict);
+        row.value = Msg::new(key);
+        sample.report.items.push(row);
+    }
+    let r = rig("repair-inventory");
     let marker = &r.shared.backend.cleanup;
-    marker.update(|m| m.attempts = 1).unwrap();
+    const ADMIN: &str = "ui.maintenance.steps.legacyNeedsAdmin";
+    const CLEAN: &str = "app.maintenance.legacy.clean";
+    *r.host.hook.lock() = Some(|_, _, sample| {
+        inventory(sample, Verdict::Warn, ADMIN);
+        Ok(())
+    });
     assert_eq!(
         r.api.repair().await.unwrap().steps[1].1,
-        StepState::Done(StepOutcome::blocked(Msg::new(
-            "ui.maintenance.steps.legacyNeedsAdmin"
-        )))
+        StepState::Done(StepOutcome::blocked(Msg::new(ADMIN)))
+    );
+    marker.update(|m| m.attempts = 1).unwrap();
+    *r.host.hook.lock() = Some(|_, _, sample| {
+        inventory(sample, Verdict::Ok, CLEAN);
+        Ok(())
+    });
+    assert_eq!(
+        r.api.repair().await.unwrap().steps[1].1,
+        StepState::Done(StepOutcome {
+            message: Some(Msg::new(CLEAN)),
+            ..StepOutcome::done(Vec::new())
+        })
     );
     marker.update(|m| m.completed_at = Some(now_ms())).unwrap();
+    *r.host.hook.lock() = None;
     assert_eq!(
         r.api.repair().await.unwrap().steps[1].1,
-        StepState::NotApplicable
+        StepState::Unverified(Msg::new(LEGACY_UNCHECKED))
     );
+    *r.host.hook.lock() = Some(|n, _, sample| {
+        if n.is_multiple_of(2) {
+            inventory(sample, Verdict::Ok, CLEAN);
+        } else {
+            inventory(
+                sample,
+                Verdict::NotChecked,
+                "app.maintenance.repair.legacyDeferred",
+            );
+        }
+        Ok(())
+    });
+    assert_eq!(
+        r.api.repair().await.unwrap().steps[1].1,
+        StepState::Unverified(Msg::new("app.maintenance.repair.legacyDeferred"))
+    );
+    assert_eq!(marker.read(|m| m.attempts), 1);
     assert_eq!(r.host.legacy_runs.load(Ordering::SeqCst), 0);
 }
 

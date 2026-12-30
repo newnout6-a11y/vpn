@@ -1,18 +1,17 @@
 # vpnte-cleanup — API map for dependent crates
 
 One-shot removal of what the old Electron app left in the system. One module, `legacy`, plus the
-crate's locale layer; the crate has no cargo features. The only
-consumer is `vpnte-app` (start-up, `--cleanup`, maintenance page).
+crate's locale layer; the crate has no cargo features. `vpnte-app` owns start-up, `--cleanup`
+and interactive repair. `vpnte-service` uses only the read-only machine inventory.
 
 - **`run` / `uninstall` are blocking** (COM, BFE, INetCfg, Toolhelp, process waits up to ~3 s per
   image name, the INetCfg write lock up to 5 s): call them from `tokio::task::spawn_blocking`.
-- **Only `run` / `uninstall` need elevation.** They first check `vpnte_winnet::elevation::is_elevated()`;
+- **`has_leftovers` / `run` / `uninstall` need elevation.** They first check `vpnte_winnet::elevation::is_elevated()`;
   unelevated they return `Err(AppError { kind: Permission, msg: "cleanup.legacy.needsAdmin" })`
-  before anything is read or written (the marker is not touched either). Everything else (`LOCALES`,
-  the marker / report / record methods, `StepId::key`) is pure and works unelevated, e.g. for the
-  maintenance page. Privilege model (NOADMIN §0, current phase): there is no helper service, so the
-  app calls `run` / `uninstall` only when its own process is elevated and shows the cleanup as
-  unavailable otherwise.
+  before anything is read or written. The desktop caller checks for a still installed or running
+  old application before classifying leftovers. A standard client asks the helper for a fresh
+  `LegacyInventory` before and after repair; the helper cannot replay journals or remove anything
+  on this request. Only an explicitly elevated process can call `run` / `uninstall` successfully.
 - No events, no tasks, no shared state: calls return plain data. User-facing text is `Msg` / `Notice`;
   `StepRecord::detail` and the `tracing` lines (`info` per step, `warn` per failed step) are English.
 - Machine-wide data is found through the ProgramData known folder (`%ProgramData%\VPNTE`, not the
@@ -50,6 +49,8 @@ pub enum Run {
                                    // counted; try on a later start
     Finished(CleanupReport),       // steps ran; the marker holds their records
 }
+pub fn old_app_running() -> bool;          // desktop only; unreadable candidate also defers cleanup
+pub fn has_leftovers() -> AppResult<bool>; // blocking, read-only; Err is never a clean inventory
 pub fn run(marker: &Store<CleanupMarker>, ctx: &Context, mode: Mode) -> AppResult<Run>;
 pub fn uninstall(ctx: &Context) -> AppResult<CleanupReport>;   // `--cleanup` / uninstaller; no marker
 ```
@@ -148,8 +149,8 @@ match tokio::task::spawn_blocking(move || legacy::run(&m, &ctx, Mode::Startup)).
 }
 
 // Maintenance: an elevated client uses `legacy::run(&marker, &ctx, Mode::Repair)`.
-// The helper does not replay old journals. An ordinary client reports pending attempts,
-// but a missing marker means neither a failed repair nor a verified clean machine.
+// A standard client only checks. The per-user marker is history, not machine evidence.
+// An absent or older service, failed read or uncertain ownership means "not checked".
 
 // `--cleanup` / uninstaller (elevated): our own WFP objects first, then the old leftovers.
 let wfp_ok = vpnte_winnet::wfp::remove_all().is_ok();

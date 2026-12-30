@@ -10,13 +10,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use vpnte_base::types::KillSwitchLevel;
+use vpnte_base::types::{KillSwitchLevel, Verdict};
 use vpnte_base::{AppError, AppResult, ErrorKind, Msg};
 use vpnte_cleanup::legacy::{self, CleanupMarker, CleanupReport, Context, Mode, Run};
 use vpnte_core::ops::{OpKind, OpStatus};
 use vpnte_core::store::Store;
 use vpnte_ui::maintenance::{
-    HealthSample, RepairEvidence, RepairStep, RepairView, StepOutcome, StepState, TunnelPhase,
+    DiagCategory, HealthSample, RepairEvidence, RepairStep, RepairView, StepOutcome, StepState,
+    TunnelPhase,
 };
 use vpnte_winnet::process::SweepReport;
 use vpnte_winnet::wfp::{
@@ -235,16 +236,15 @@ async fn checked_repair(shared: &Arc<Shared>) -> AppResult<RepairEvidence> {
         "maintenance: auto-repair measured"
     );
     *shared.last_report.lock() = None;
+    let mut check_legacy = false;
     for step in RepairStep::ALL {
         let outcome = match current() {
             Err(err) => StepOutcome::blocked(err.user_msg()),
             Ok(()) if step == RepairStep::Legacy && !backend.elevated => {
-                let Some(reason) = super::legacy::cleanup_restriction(shared) else {
-                    tracing::info!(step = step.id(), "maintenance: no pending legacy cleanup");
-                    set_step(shared, step, StepState::NotApplicable);
-                    continue;
-                };
-                StepOutcome::blocked(reason)
+                // No journal replay over IPC. Both measurements already include
+                // the helper's inspection; wait for the second before marking it.
+                check_legacy = true;
+                continue;
             }
             Ok(())
                 if step == RepairStep::SmartRu && !backend.settings.read(|s| s.smart_ru_split) =>
@@ -261,6 +261,9 @@ async fn checked_repair(shared: &Arc<Shared>) -> AppResult<RepairEvidence> {
         };
         log_step(step, &outcome);
         set_step(shared, step, StepState::Done(outcome));
+    }
+    if check_legacy {
+        set_step(shared, RepairStep::Legacy, StepState::Running);
     }
     let after = async {
         current()?;
@@ -281,7 +284,43 @@ async fn checked_repair(shared: &Arc<Shared>) -> AppResult<RepairEvidence> {
     if after.is_err() {
         *shared.last_report.lock() = None;
     }
+    if check_legacy {
+        let state = legacy_readback(&before, after.as_ref().ok());
+        if let StepState::Done(outcome) = &state {
+            log_step(RepairStep::Legacy, outcome);
+        } else {
+            tracing::info!("maintenance: legacy inventory unverified");
+        }
+        set_step(shared, RepairStep::Legacy, state);
+    }
     Ok(RepairEvidence { before, after })
+}
+
+/// A clean result needs two observations of the same check. A warning on
+/// the final read is actionable even when the first read was unavailable.
+fn legacy_readback(before: &HealthSample, after: Option<&HealthSample>) -> StepState {
+    fn row(sample: &HealthSample) -> Option<&vpnte_ui::maintenance::DiagItem> {
+        sample.report.items.iter().find(|item| {
+            item.category == DiagCategory::App && item.id == super::report::LEGACY_NETWORK
+        })
+    }
+    let unknown = || StepState::Unverified(Msg::new(super::report::LEGACY_UNCHECKED));
+    let Some(last) = after.filter(|s| s.report.identifiable()).and_then(row) else {
+        return unknown();
+    };
+    let outcome = match last.verdict {
+        Some(Verdict::Ok) if row(before).and_then(|r| r.verdict) == Some(Verdict::Ok) => {
+            StepOutcome {
+                message: Some(last.value.clone()),
+                ..StepOutcome::done(Vec::new())
+            }
+        }
+        Some(Verdict::Warn) => StepOutcome::blocked(last.value.clone()),
+        Some(Verdict::Fail) => StepOutcome::failed(last.value.clone()),
+        Some(Verdict::NotChecked) => return StepState::Unverified(last.value.clone()),
+        Some(Verdict::Ok) | None => return unknown(),
+    };
+    StepState::Done(outcome)
 }
 
 /// Log each step once here, even when the user leaves the page. A skipped step still

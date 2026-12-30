@@ -333,6 +333,11 @@ pub trait TunnelOps: Send + Sync + 'static {
     fn service_protocol(&self) -> Option<u32> {
         None
     }
+    /// Read-only legacy machine inventory. No helper or an older helper cannot
+    /// attest to absence; neither is permission to replay old journals.
+    async fn service_legacy_inventory(&self) -> Option<bool> {
+        None
+    }
     /// The Smart RU lists the helper service's running Tunnel session uses, as it reports them
     /// (added by fix-tail, psmart-b2; protocol 4: an older service reports nothing). The
     /// default: none.

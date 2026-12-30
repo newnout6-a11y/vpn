@@ -72,6 +72,7 @@ fn every_request_round_trips() {
     round_trip(Request::RepairIdleFilters {
         expected: KillSwitchLevel::Standard,
     });
+    round_trip(Request::LegacyInventory);
     round_trip(Request::ForgetMe);
     let local = Upstream::LocalProxy {
         addr: "127.0.0.1:10808".parse().expect("addr"),
@@ -96,6 +97,10 @@ fn server_frames_round_trip() {
         ServerFrame::Failed {
             id: 2,
             error: WireError::new(ErrorCode::Busy, ErrorKind::Conflict, "service.pipe.busy"),
+        },
+        ServerFrame::Reply {
+            id: 3,
+            reply: Box::new(Reply::LegacyInventory { leftovers: true }),
         },
         ServerFrame::Event {
             event: Box::new(Event::Status(Box::default())),
@@ -221,6 +226,8 @@ fn unknown_requests_and_fields_are_refused() {
     assert!(frame::decode::<ClientFrame>(extra).is_err());
     let stop = br#"{"id":4,"request":{"type":"stop","data":{"preserveLast":true,"path":"C:/x"}}}"#;
     assert!(frame::decode::<ClientFrame>(stop).is_err());
+    let inventory = br#"{"id":6,"request":{"type":"legacyInventory","data":{"path":"C:/x"}}}"#;
+    assert!(frame::decode::<ClientFrame>(inventory).is_err());
     // A raw engine config is not a request.
     let raw = br#"{"id":5,"request":{"type":"start","data":{"inbounds":[],"outbounds":[]}}}"#;
     assert!(frame::decode::<ClientFrame>(raw).is_err());

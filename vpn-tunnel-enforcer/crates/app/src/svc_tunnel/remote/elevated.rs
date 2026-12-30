@@ -141,6 +141,10 @@ async fn tun_session(dir: &Path, port: u16) {
     let protection = Arc::new(Store::<ProtectionDoc>::open(dir));
     let remote = Remote::new(Arc::new(NoInputs), protection, CancellationToken::new());
     assert!(remote.installed(), "the SCM knows the service");
+    // This disposable runner has no 1.x install. The unelevated child must
+    // receive an actual inventory result from the installed service, not a
+    // default inferred from the lack of a per-user marker.
+    assert_eq!(remote.legacy_inventory().await, Some(false));
     let receipt = remote
         .start(request(port), CancellationToken::new())
         .await

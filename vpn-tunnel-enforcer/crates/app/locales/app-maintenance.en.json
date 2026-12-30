@@ -59,9 +59,10 @@
         "label": "VPN route"
       },
       "legacy": {
-        "label": "Network settings from the old version",
+        "label": "System changes from the old version",
         "left": "Changes from the old version remain. Repair can remove them.",
-        "clean": "No leftovers from the old version found.",
+        "clean": "No system changes from the old version found.",
+        "unchecked": "Could not check for leftovers from the old version.",
         "retryUnavailable": "Re-importing the keys is not available in this version of the app: they stay in the old version's files.",
         "importPending": "The old version's data has not been fully imported yet: restart the app and try again.",
         "keysPending": "Move the keys from the old version first: otherwise they are lost with the folder.",

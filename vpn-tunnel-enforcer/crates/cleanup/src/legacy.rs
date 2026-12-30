@@ -33,6 +33,7 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{FOLDERID_ProgramData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 
 pub use marker::{CleanupMarker, MAX_ATTEMPTS};
+pub use procs::old_app_running;
 pub use report::{CleanupReport, Outcome, StepId, StepRecord};
 
 use inspection::Evidence;
@@ -84,17 +85,15 @@ fn lock() -> AppResult<std::sync::MutexGuard<'static, ()>> {
         .map_err(|_| AppError::conflict(Msg::new("cleanup.legacy.busy")))
 }
 
-/// Same read-only inventory as the repair. No marker updates, no changes to
-/// Windows policy. The absence of a marker says nothing about this machine.
+/// Read-only machine inventory. The desktop caller checks for an installed or
+/// running old client separately: the service must not follow user-supplied
+/// executable paths to look for `app.asar`. No marker or policy changes.
 pub fn has_leftovers() -> AppResult<bool> {
     if !vpnte_winnet::elevation::is_elevated() {
         return Err(needs_admin());
     }
     let _lease = lock()?;
-    if procs::old_app_running() {
-        return Err(AppError::conflict(Msg::new("cleanup.legacy.busy")));
-    }
-    Evidence::read(&vpnte_root()?)
+    Evidence::inspect(&vpnte_root()?)
         .map(|plan| !plan.empty())
         .ok_or_else(|| AppError::conflict(Msg::new("cleanup.legacy.unknown")))
 }

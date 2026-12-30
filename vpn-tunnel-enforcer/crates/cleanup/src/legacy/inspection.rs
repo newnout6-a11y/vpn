@@ -26,12 +26,47 @@ impl Evidence {
     /// Unknown ownership or a failed read is never a reason to replay a
     /// different (heuristic) repair. Nothing in the marker authorizes changes.
     pub fn read(root: &Path) -> Option<Self> {
-        let journals = Journals::read(root, &trust::check);
-        let mut evidence = Self::from_files(root, &journals, &trust::check)?;
+        // Resolve aliases for the elevated desktop repair only after the
+        // parent directory has passed the same checks as the journals.
+        let matches =
+            std::cell::LazyCell::new(|| firewall::singtun_matcher(&[], &root.join("runtime")));
+        Self::read_with(root, |name| matches(name))
+    }
+
+    /// A service inspection must not open paths from firewall display names
+    /// as SYSTEM. Compare those names as text against the fixed 1.x layout.
+    /// Any surviving staged directory is itself inventoried by `files`.
+    pub fn inspect(root: &Path) -> Option<Self> {
         let runtime = root.join("runtime");
-        evidence.inventory = firewall::Inventory::read(&runtime, &journals)?;
+        Self::read_with(root, |name| firewall::is_singtun_rule(name, &[], &runtime))
+    }
+
+    fn read_with(root: &Path, singtun: impl Fn(&str) -> bool) -> Option<Self> {
+        // Journals::read checks ownership and ACLs of the root first, even
+        // when manifests is absent. Never walk a newly created untrusted root.
+        let journals = Journals::read(root, &trust::check);
+        let present = match std::fs::symlink_metadata(root) {
+            Ok(_) => {
+                trust::check(root, true).ok()?;
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => return None,
+        };
+        let mut evidence = if present {
+            Self::from_files(root, &journals, &trust::check)?
+        } else if Self::default().matches(&journals) {
+            Self::default()
+        } else {
+            return None;
+        };
+        evidence.inventory = firewall::Inventory::read(singtun, &journals)?;
         evidence.tasks = tasks::pending()?;
         evidence.wfp = wfp::pending()?;
+        if !present {
+            return Some(evidence);
+        }
+        let runtime = root.join("runtime");
         match std::fs::symlink_metadata(&runtime) {
             Ok(m) if files::plain_directory(&m) => {
                 let scan =
@@ -93,6 +128,15 @@ mod tests {
     use super::*;
     use crate::legacy::{journal, trust::Untrusted};
     use crate::test_support::TempDir;
+
+    #[test]
+    fn inspection_rejects_an_untrusted_root_even_without_manifests() {
+        let dir = TempDir::new("inventory-untrusted");
+        let staged = dir.write(r"runtime\id\tun-runtime\config.json", b"keep");
+        assert!(trust::check(dir.path(), true).is_err());
+        assert_eq!(Evidence::inspect(dir.path()), None);
+        assert_eq!(std::fs::read(staged).unwrap(), b"keep");
+    }
 
     #[test]
     fn evidence_legacy_inventory_does_not_delete_replay_or_infer_from_foreign_files() {

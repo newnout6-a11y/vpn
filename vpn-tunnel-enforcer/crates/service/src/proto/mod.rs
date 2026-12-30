@@ -100,6 +100,8 @@ pub enum Request {
     /// After Hello: automatic maintenance only, never turn off protection.
     /// Older services can refuse it; the client must not retry with `Cleanup`.
     RepairIdleFilters { expected: KillSwitchLevel },
+    /// After Hello only. Inspect fixed machine locations; no paths, no writes.
+    LegacyInventory,
     /// The caller's Windows user no longer uses the service (per-user uninstall); the last one
     /// leaving removes the service.
     ForgetMe,
@@ -353,6 +355,8 @@ pub enum Reply {
         sublayer: bool,
         provider: bool,
     },
+    /// Only a completed read returns a bit. Unknown ownership is a failed request.
+    LegacyInventory { leftovers: bool },
     /// To `Update`: the service's version and update state.
     Update(ServiceUpdateWire),
     /// To `ServiceLog`: the caller's lines of the service log.

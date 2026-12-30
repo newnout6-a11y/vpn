@@ -274,6 +274,19 @@ impl Host {
                     provider: report.provider,
                 })
             }
+            Request::LegacyInventory => {
+                // No user paths, process IDs, journals or policy values cross
+                // the pipe. The inventory holds its own non-blocking lease.
+                let read = tokio::task::spawn_blocking(vpnte_cleanup::legacy::has_leftovers);
+                match read.await {
+                    Ok(Ok(leftovers)) => Ok(Reply::LegacyInventory { leftovers }),
+                    _ => Err(WireError::new(
+                        ErrorCode::Failed,
+                        ErrorKind::Conflict,
+                        "cleanup.legacy.unknown",
+                    )),
+                }
+            }
             Request::ForgetMe => self.forget(client).await,
             Request::Update(ask) => self.update(&client.user, ask).await,
             Request::ServiceLog => self.service_log(client).await,

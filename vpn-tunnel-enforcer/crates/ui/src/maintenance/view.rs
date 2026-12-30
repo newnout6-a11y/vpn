@@ -8,7 +8,7 @@ use super::model::{
     StepState, SystemReport,
 };
 use super::rules::{self, Outcome};
-use crate::helper::{Feature, HelperLine, use_capability};
+use crate::helper::{Feature, HelperLine, Service, use_capability};
 use crate::lang::tr;
 use crate::t;
 use crate::widgets::{Badge, Button, ButtonKind, Icon, IconGlyph, Panel, ProgressBar, Tone};
@@ -181,19 +181,19 @@ pub(crate) fn StatePanel(ctl: Controller) -> Element {
 pub(crate) fn StepsPanel(ctl: Controller) -> Element {
     let repair = ctl.state.read().repair.clone();
     let cap = use_capability();
+    let check_only = cap.as_ref().is_some_and(|c| !c.elevated);
     let mut steps = repair.steps.clone();
-    steps.retain(|(step, state)| match (step, state) {
-        (RepairStep::Legacy, StepState::NotApplicable) => false,
-        (RepairStep::Legacy, StepState::Idle | StepState::Pending) => {
-            cap.as_ref().is_none_or(|c| c.elevated)
-        }
-        _ => true,
-    });
+    if check_only && cap.as_ref().is_some_and(|c| c.service == Service::Missing) {
+        steps.retain(|row| !matches!(row, (RepairStep::Legacy, StepState::Idle)));
+    }
     let waiting = repair.running && steps.iter().all(|(_, s)| *s == StepState::Pending);
     let checking = repair.running
-        && steps
-            .iter()
-            .all(|(_, s)| matches!(s, StepState::Done(_) | StepState::Disabled(_)));
+        && steps.iter().all(|(step, s)| {
+            matches!(
+                s,
+                StepState::Done(_) | StepState::Disabled(_) | StepState::Unverified(_)
+            ) || (check_only && *step == RepairStep::Legacy && *s == StepState::Running)
+        });
     let last = !repair.running && (repair.evidence.is_some() || repair.stopped.is_some());
     let title = if last {
         t!("ui.maintenance.repair.last")
@@ -219,7 +219,13 @@ pub(crate) fn StepsPanel(ctl: Controller) -> Element {
                         li { key: "{step.id()}", class: "mt-step", "data-step": step.id(),
                             StepMark { state: state.clone() }
                             div { class: "mt-step-text",
-                                p { class: "mt-step-label", {t!(step.label_key())} }
+                                p { class: "mt-step-label",
+                                    if check_only && step == RepairStep::Legacy {
+                                        {t!("ui.maintenance.steps.legacyCheck")}
+                                    } else {
+                                        {t!(step.label_key())}
+                                    }
+                                }
                                 StepDetail { up_front: rules::step_up_front(step, cap.as_ref()), state }
                             }
                         }
@@ -268,10 +274,10 @@ fn StepMark(state: StepState) -> Element {
         StepState::Done(o) => rsx! {
             Mark { verdict: Some(rules::step_status(&o)) }
         },
-        StepState::Idle
-        | StepState::Pending
-        | StepState::NotApplicable
-        | StepState::Disabled(_) => rsx! {
+        StepState::Unverified(_) => rsx! {
+            Mark { verdict: Some(Verdict::NotChecked) }
+        },
+        StepState::Idle | StepState::Pending | StepState::Disabled(_) => rsx! {
             Mark { verdict: None }
         },
     }
@@ -282,7 +288,7 @@ fn StepMark(state: StepState) -> Element {
 #[component]
 fn StepDetail(up_front: Option<&'static str>, state: StepState) -> Element {
     let (text, tone) = match &state {
-        StepState::NotApplicable => return rsx! {},
+        StepState::Unverified(reason) => (tr(reason), "unknown"),
         StepState::Disabled(reason) => (tr(reason), "info"),
         StepState::Idle => match up_front {
             Some(key) => (t!(key), "info"),

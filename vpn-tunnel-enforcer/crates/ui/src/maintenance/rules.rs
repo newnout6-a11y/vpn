@@ -263,38 +263,25 @@ pub fn step_detail(o: &StepOutcome) -> Msg {
     }
 }
 
-/// Verdict of a step row; a step without an outcome after a run is not confirmed.
-fn row_status(state: &StepState) -> Verdict {
-    match state {
-        StepState::Done(o) => step_status(o),
-        _ => Verdict::NotChecked,
-    }
-}
-
 /// Step receipts are only one input. They never authorize a success message alone.
 pub(super) fn steps_verdict(steps: &[(RepairStep, StepState)]) -> Verdict {
-    let statuses: Vec<Verdict> = steps
+    let verdict = steps
         .iter()
-        .filter(|(step, state)| {
-            !matches!(
-                (step, state),
-                (RepairStep::Legacy, StepState::NotApplicable)
-                    | (RepairStep::SmartRu, StepState::Disabled(_))
-            )
+        .filter_map(|(step, state)| match (step, state) {
+            (RepairStep::SmartRu, StepState::Disabled(_)) => None,
+            (_, StepState::Done(o)) => Some(step_status(o)),
+            (_, StepState::Unverified(_)) => Some(Verdict::NotChecked),
+            _ => Some(Verdict::Warn),
         })
-        .map(|(_, s)| row_status(s))
-        .collect();
-    if statuses.contains(&Verdict::Fail) {
-        Verdict::Fail
-    } else if steps.len() != RepairStep::ALL.len()
+        .fold(Verdict::Ok, combine);
+    if steps.len() != RepairStep::ALL.len()
         || !RepairStep::ALL
             .iter()
             .all(|id| steps.iter().any(|(step, _)| step == id))
-        || statuses.iter().any(|v| *v != Verdict::Ok)
     {
-        Verdict::Warn
+        combine(verdict, Verdict::Warn)
     } else {
-        Verdict::Ok
+        verdict
     }
 }
 

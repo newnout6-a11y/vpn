@@ -103,6 +103,8 @@ fn missing_duplicate_stale_or_unverified_evidence_cannot_turn_green() {
     assert_eq!((delta.resolved, delta.new), (1, 1));
     assert_eq!(repair_outcome(&view).verdict, Verdict::Fail);
     let mut view = receipt(before, clean);
+    view.steps[1].1 = StepState::Unverified(Msg::new("unverified"));
+    assert_eq!(repair_outcome(&view).verdict, Verdict::NotChecked);
     view.steps[0].1 = StepState::Done(StepOutcome::failed(Msg::new("x")));
     assert_eq!(repair_outcome(&view).verdict, Verdict::Fail);
 }

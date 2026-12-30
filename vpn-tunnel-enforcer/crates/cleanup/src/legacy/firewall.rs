@@ -383,11 +383,10 @@ impl Inventory {
     }
 
     /// Inventory of the old kill switch and the staged runtime. No profile writes.
-    pub fn read(runtime: &Path, journals: &Journals) -> Option<Self> {
+    pub fn read(singtun: impl Fn(&str) -> bool, journals: &Journals) -> Option<Self> {
         let policy = Policy::open().ok()?;
         let mut names = policy.rule_names().ok()?;
         names.sort_unstable();
-        let singtun = singtun_matcher(&[], runtime);
         let mut inventory = Self::default();
         for name in names {
             if is_owned_rule(&name) {
@@ -422,7 +421,10 @@ impl Inventory {
 }
 
 /// Compare canonical spellings too, to recognize a launch through an 8.3 path.
-fn singtun_matcher(engines: &[PathBuf], runtime: &Path) -> impl Fn(&str) -> bool + use<> {
+pub(super) fn singtun_matcher(
+    engines: &[PathBuf],
+    runtime: &Path,
+) -> impl Fn(&str) -> bool + use<> {
     let mut known = engines.to_vec();
     known.extend(engines.iter().filter_map(|e| long_path(e)));
     let runtimes: Vec<PathBuf> = std::iter::once(runtime.to_path_buf())

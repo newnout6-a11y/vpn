@@ -106,7 +106,9 @@ async fn with_the_service_no_extra_privileges_are_requested() {
             !seen.shows(&text(&dom, "ui.maintenance.steps.legacyNeedsAdmin")),
             "{scene:?}"
         );
-        assert!(!seen.has("data-step", "legacy"));
+        assert!(seen.has("data-step", "legacy"));
+        assert!(seen.shows(&text(&dom, "ui.maintenance.steps.legacyCheck")));
+        assert!(!seen.shows(&text(&dom, "ui.maintenance.steps.legacy")));
         assert!(!seen.shows(&text(&dom, "ui.maintenance.protection.state.proxyOnly")));
     }
 }
@@ -116,6 +118,8 @@ async fn with_the_service_no_extra_privileges_are_requested() {
 async fn an_elevated_app_marks_nothing() {
     let (dom, seen) = page(HelperScene::Elevated).await;
     assert!(seen.has("data-step", "legacy"));
+    assert!(seen.shows(&text(&dom, "ui.maintenance.steps.legacy")));
+    assert!(!seen.shows(&text(&dom, "ui.maintenance.steps.legacyCheck")));
     assert!(!seen.has("data-helper", "kill-switch"));
     for key in [
         "ui.helper.viaService",

@@ -192,17 +192,14 @@ fn receipts_alone_only_judge_the_steps() {
         steps_verdict(&steps([disabled, ok(), ok(), ok()])),
         Verdict::Warn
     );
+    let unverified = StepState::Unverified(Msg::new("app.maintenance.legacy.unchecked"));
     assert_eq!(
-        steps_verdict(&steps([ok(), StepState::NotApplicable, ok(), ok()])),
-        Verdict::Ok
-    );
-    assert_eq!(
-        steps_verdict(&steps([ok(), ok(), StepState::NotApplicable, ok()])),
-        Verdict::Warn
+        steps_verdict(&steps([ok(), unverified.clone(), ok(), ok()])),
+        Verdict::NotChecked
     );
     let refused = StepState::Done(StepOutcome::blocked(Msg::new("conflict")));
     assert_eq!(
-        steps_verdict(&steps([ok(), refused, ok(), ok()])),
+        steps_verdict(&steps([refused, unverified, ok(), ok()])),
         Verdict::Warn
     );
 

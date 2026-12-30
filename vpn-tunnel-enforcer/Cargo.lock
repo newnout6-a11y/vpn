@@ -5851,6 +5851,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vpnte-base",
+ "vpnte-cleanup",
  "vpnte-core",
  "vpnte-engine",
  "vpnte-probes",

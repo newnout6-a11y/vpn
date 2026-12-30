@@ -625,6 +625,19 @@ impl Remote {
         });
     }
 
+    /// The authenticated helper reads the machine-wide inventory itself. Older
+    /// helpers reject this request. Never retry it as a cleanup command.
+    pub(super) async fn legacy_inventory(&self) -> Option<bool> {
+        if !self.installed() {
+            return None;
+        }
+        let read = self.call(Request::LegacyInventory);
+        match tokio::time::timeout(Duration::from_secs(10), read).await {
+            Ok(Ok(Reply::LegacyInventory { leftovers })) => Some(leftovers),
+            _ => None,
+        }
+    }
+
     /// One request and its answer; the events it caused are published before it returns.
     async fn call(&self, request: Request) -> Result<Reply, CallError> {
         let link = self.link().await?;

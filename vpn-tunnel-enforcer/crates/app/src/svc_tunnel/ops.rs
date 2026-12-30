@@ -494,6 +494,10 @@ impl TunnelOps for TunnelService {
         remote.installed().then(|| remote.protocol()).flatten()
     }
 
+    async fn service_legacy_inventory(&self) -> Option<bool> {
+        self.runtime.remote().legacy_inventory().await
+    }
+
     fn service_rule_sets(&self) -> Option<vpnte_service::proto::RuleSetsWire> {
         let remote = self.runtime.remote();
         let status = self.runtime.status();

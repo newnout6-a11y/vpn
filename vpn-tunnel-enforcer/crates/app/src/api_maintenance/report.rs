@@ -114,7 +114,7 @@ pub(crate) async fn run(shared: &Shared, cancel: CancellationToken) -> AppResult
         routing,
         extra: std::iter::once(lists)
             .chain(orphans)
-            .chain(legacy)
+            .chain([legacy])
             .collect(),
         own_pids: status.pid.into_iter().collect(),
     };
@@ -134,35 +134,51 @@ pub(crate) async fn run(shared: &Shared, cancel: CancellationToken) -> AppResult
     Ok(to_view(report))
 }
 
-/// Leftovers are a machine-wide fact, not derived from a per-user success marker.
-/// In an ordinary unelevated installation a historical failure can be shown
-/// as unverified, never as an invitation to escalate or reset Windows policy.
-async fn legacy_inventory(shared: &Shared) -> Option<CheckItem> {
+pub(super) const LEGACY_NETWORK: &str = "app-legacy-network";
+pub(super) const LEGACY_UNCHECKED: &str = "app.maintenance.legacy.unchecked";
+
+/// A missing or completed per-user migration marker says nothing about
+/// machine-wide settings. Ask for a fresh read on both sides of the repair.
+async fn legacy_inventory(shared: &Shared) -> CheckItem {
     let row = |verdict, value| {
         CheckItem::new(
-            "app-legacy-network",
+            LEGACY_NETWORK,
             Category::App,
             "app.maintenance.legacy.label",
             Some(verdict),
             value,
         )
     };
-    if !shared.backend.elevated {
-        return super::legacy::cleanup_restriction(shared)
-            .map(|reason| row(Verdict::NotChecked, reason));
-    }
-    let result = crate::support::blocking(|| {
+    let elevated = shared.backend.elevated;
+    let result = crate::support::blocking(move || {
         if crate::setup::system::machine_wide_installed() {
             return Err(super::refused("app.maintenance.repair.legacyInstalled"));
         }
-        vpnte_cleanup::legacy::has_leftovers()
+        if vpnte_cleanup::legacy::old_app_running() {
+            return Err(super::refused("app.maintenance.repair.legacyDeferred"));
+        }
+        elevated
+            .then(vpnte_cleanup::legacy::has_leftovers)
+            .transpose()
     })
     .await;
-    Some(match result {
-        Ok(true) => row(Verdict::Warn, Msg::new("app.maintenance.legacy.left")),
-        Ok(false) => row(Verdict::Ok, Msg::new("app.maintenance.legacy.clean")),
-        Err(err) => row(Verdict::NotChecked, err.user_msg()),
-    })
+    let evidence = match result {
+        Ok(Some(found)) => Some(found),
+        Ok(None) => match shared.backend.tunnel() {
+            Ok(tunnel) => tunnel.service_legacy_inventory().await,
+            Err(_) => None,
+        },
+        Err(err) => return row(Verdict::NotChecked, err.user_msg()),
+    };
+    match evidence {
+        Some(true) if !elevated => row(
+            Verdict::Warn,
+            Msg::new("ui.maintenance.steps.legacyNeedsAdmin"),
+        ),
+        Some(true) => row(Verdict::Warn, Msg::new("app.maintenance.legacy.left")),
+        Some(false) => row(Verdict::Ok, Msg::new("app.maintenance.legacy.clean")),
+        None => row(Verdict::NotChecked, Msg::new(LEGACY_UNCHECKED)),
+    }
 }
 
 /// Take the inventory before the report itself starts the version probes.
