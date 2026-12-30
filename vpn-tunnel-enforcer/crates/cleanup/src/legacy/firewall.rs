@@ -5,15 +5,16 @@
 use std::path::{Path, PathBuf};
 
 use vpnte_winnet::wfp::FwProfile;
-use windows::Win32::Foundation::E_ACCESSDENIED;
+use windows::Win32::Foundation::{E_ACCESSDENIED, E_UNEXPECTED};
 use windows::Win32::NetworkManagement::WindowsFirewall::{
     INetFwPolicy2, INetFwRule, NET_FW_ACTION_ALLOW, NET_FW_ACTION_BLOCK, NET_FW_PROFILE_TYPE2,
     NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC, NetFwPolicy2,
 };
+use windows::Win32::Storage::FileSystem::GetShortPathNameW;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Ole::IEnumVARIANT;
 use windows::Win32::System::Variant::{VARIANT, VT_DISPATCH, VariantClear};
-use windows::core::{BSTR, Interface};
+use windows::core::{BSTR, HSTRING, Interface, PCWSTR};
 
 use super::com::Com;
 use super::journal::{FirewallJournal, Journals, Outbound};
@@ -172,9 +173,10 @@ impl Policy {
                     _ => None,
                 };
                 VariantClear(&mut slot[0])?;
-                if let Some(rule) = dispatch.and_then(|d| d.cast::<INetFwRule>().ok()) {
-                    names.push(rule.Name()?.to_string());
-                }
+                let rule = dispatch
+                    .ok_or_else(|| windows::core::Error::from_hresult(E_UNEXPECTED))?
+                    .cast::<INetFwRule>()?;
+                names.push(rule.Name()?.to_string());
             }
             Ok(names)
         }
@@ -182,13 +184,25 @@ impl Policy {
 
     /// Deletes every rule `owned` matches and re-enumerates until none is left: `Remove`
     /// takes a name and several rules may share it.
-    fn remove(&self, owned: impl Fn(&str) -> bool) -> Result<usize, String> {
+    fn remove(
+        &self,
+        owned: impl Fn(&str) -> bool,
+        expected: Option<&[String]>,
+    ) -> Result<usize, String> {
         let mut removed = 0;
+        let mut previous = expected.map(<[String]>::to_vec);
         for _ in 0..MAX_ROUNDS {
             let names = self
                 .rule_names()
                 .map_err(|e| format!("rules unreadable: {e}"))?;
-            let names: Vec<String> = names.into_iter().filter(|n| owned(n)).collect();
+            let mut names: Vec<String> = names.into_iter().filter(|n| owned(n)).collect();
+            if let Some(known) = &mut previous {
+                names.sort_unstable();
+                if (removed == 0 && *known != names) || !subset(&names, known) {
+                    return Err("firewall rules changed during inspection".into());
+                }
+                known.clone_from(&names);
+            }
             if names.is_empty() {
                 return Ok(removed);
             }
@@ -216,10 +230,11 @@ impl Policy {
             self.policy
                 .get_DefaultOutboundAction(profile_type(profile))?
         };
-        Ok(match action {
-            NET_FW_ACTION_BLOCK => Action::Block,
-            _ => Action::Allow,
-        })
+        match action {
+            NET_FW_ACTION_BLOCK => Ok(Action::Block),
+            NET_FW_ACTION_ALLOW => Ok(Action::Allow),
+            _ => Err(windows::core::Error::from_hresult(E_UNEXPECTED)),
+        }
     }
 
     /// Writes and reads back.
@@ -242,6 +257,12 @@ impl Policy {
     }
 }
 
+/// Sorted multisets: two rules with the same display name are still two rules.
+fn subset(actual: &[String], allowed: &[String]) -> bool {
+    let mut rest = allowed.iter();
+    actual.iter().all(|name| rest.any(|item| item == name))
+}
+
 fn profile_type(profile: FwProfile) -> NET_FW_PROFILE_TYPE2 {
     match profile {
         FwProfile::Domain => NET_FW_PROFILE2_DOMAIN,
@@ -252,7 +273,11 @@ fn profile_type(profile: FwProfile) -> NET_FW_PROFILE_TYPE2 {
 
 /// Step 3: profile defaults first, then the old kill switch's rules. Sets the report's
 /// Windows Firewall notice flags.
-pub(crate) fn clean_kill_switch(journals: &Journals, report: &mut CleanupReport) -> StepRecord {
+pub(super) fn clean_kill_switch(
+    journals: &Journals,
+    report: &mut CleanupReport,
+    expected: Option<&Inventory>,
+) -> StepRecord {
     let step = StepId::Firewall;
     let failed = |detail: String| StepRecord::new(step, Outcome::Failed, detail);
     if journals.profiles_pending() {
@@ -264,17 +289,30 @@ pub(crate) fn clean_kill_switch(journals: &Journals, report: &mut CleanupReport)
         Ok(p) => p,
         Err(e) => return failed(format!("Windows Firewall unavailable: {e}")),
     };
-    let owned = match policy.rule_names() {
-        Ok(names) => names.iter().any(|n| is_owned_rule(n)),
+    let mut rules = match policy.rule_names() {
+        Ok(names) => names
+            .into_iter()
+            .filter(|n| is_owned_rule(n))
+            .collect::<Vec<_>>(),
         Err(e) => return failed(format!("rules unreadable: {e}")),
     };
-    let plan = plan(journals.strict_evidence(), journals.firewall.valid(), owned);
+    rules.sort_unstable();
+    let plan = plan(
+        journals.strict_evidence(),
+        journals.firewall.valid(),
+        !rules.is_empty(),
+    );
     let mut current = Vec::new();
     for profile in PROFILES {
         match policy.outbound(profile) {
             Ok(action) => current.push((profile, action)),
             Err(e) => return failed(format!("{profile:?} profile unreadable: {e}")),
         }
+    }
+    if let Some(inventory) = expected
+        && !inventory.permits(&rules, &current, &plan)
+    {
+        return failed("unconfirmed firewall defaults or rules; kept".into());
     }
     let mut done = Vec::new();
     let mut errors = Vec::new();
@@ -303,7 +341,7 @@ pub(crate) fn clean_kill_switch(journals: &Journals, report: &mut CleanupReport)
     }
     report.firewall_reset |= plan == ProfilePlan::ResetBlocks && changed_profiles;
     report.firewall_allow_all |= plan == ProfilePlan::AllowAll && changed_profiles;
-    match policy.remove(is_owned_rule) {
+    match policy.remove(is_owned_rule, expected.map(|i| i.rules.as_slice())) {
         Ok(removed) => {
             let detail = format!("{profiles}; {removed} {RULE_PREFIX}* rules removed");
             StepRecord::new(step, Outcome::Done, detail).changed(changed_profiles || removed > 0)
@@ -321,17 +359,114 @@ fn plan_name(plan: &ProfilePlan) -> &'static str {
     }
 }
 
-/// sing-box's `sing-tun (<path>)` rules for our engine paths (also run by uninstall). Paths
-/// that still exist are compared in their long, canonical spelling too, so a rule named after
-/// an 8.3 or differently cased launch path is found.
-pub(crate) fn clean_singtun(engines: &[PathBuf], runtime: &Path) -> StepRecord {
-    let step = StepId::SingTunRules;
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Inventory {
+    rules: Vec<String>,
+    profiles: Vec<(FwProfile, Action)>,
+    pub singtun: Vec<String>,
+}
+
+impl Inventory {
+    /// Interactive repairs must not replay the first-install fallback that
+    /// sets every outbound default to Allow. A historical journal by itself
+    /// is not evidence that the user's current defaults belong to us.
+    fn permits(
+        &self,
+        rules: &[String],
+        current: &[(FwProfile, Action)],
+        plan: &ProfilePlan,
+    ) -> bool {
+        self.rules == rules
+            && self.profiles == current
+            && *plan != ProfilePlan::AllowAll
+            && (writes(plan, current).is_empty()
+                || (!rules.is_empty() && matches!(plan, ProfilePlan::Restore(_))))
+    }
+
+    /// Inventory of the old kill switch and the staged runtime. No profile writes.
+    pub fn read(runtime: &Path, paths: RulePaths, journals: &Journals) -> Option<Self> {
+        let singtun = singtun_matcher(&[], runtime, paths)?;
+        let policy = Policy::open().ok()?;
+        let mut names = policy.rule_names().ok()?;
+        names.sort_unstable();
+        let mut inventory = Self::default();
+        for name in names {
+            if is_owned_rule(&name) {
+                inventory.rules.push(name);
+            } else if singtun(&name) {
+                inventory.singtun.push(name);
+            }
+        }
+        if !inventory.rules.is_empty() && journals.firewall.valid().is_none() {
+            return None;
+        }
+        if !inventory.rules.is_empty()
+            || journals.firewall.valid().is_some()
+            || journals.policy.valid().is_some()
+        {
+            for profile in PROFILES {
+                inventory
+                    .profiles
+                    .push((profile, policy.outbound(profile).ok()?));
+            }
+            let plan = plan(
+                journals.strict_evidence(),
+                journals.firewall.valid(),
+                !inventory.rules.is_empty(),
+            );
+            if !inventory.permits(&inventory.rules, &inventory.profiles, &plan) {
+                return None;
+            }
+        }
+        Some(inventory)
+    }
+}
+
+/// The old launcher appended fixed components to the spelling of ProgramData
+/// it inherited. Query only that known folder: the staged copy can be long gone.
+fn short_program_data(data: &Path) -> Option<PathBuf> {
+    if !drive_rooted(data) {
+        return None;
+    }
+    let wide = HSTRING::from(data.as_os_str());
+    let mut buf = vec![0u16; 32_768];
+    // SAFETY: `wide` is NUL-terminated and `buf` is writable for the entire call.
+    let n = unsafe { GetShortPathNameW(PCWSTR(wide.as_ptr()), Some(&mut buf)) } as usize;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    // Volumes without short names return the original path, not an error.
+    let path = PathBuf::from(String::from_utf16(&buf[..n]).ok()?);
+    drive_rooted(&path).then_some(path)
+}
+
+pub(super) enum RulePaths {
+    /// Service: only look up the fixed ProgramData folder, never a rule's path.
+    FixedOnly,
+    /// Desktop cleanup also recognizes existing aliases of a staged executable.
+    ResolveExisting,
+}
+
+fn singtun_matcher(
+    engines: &[PathBuf],
+    runtime: &Path,
+    paths: RulePaths,
+) -> Option<impl Fn(&str) -> bool + use<>> {
+    // runtime = <known ProgramData>\VPNTE\runtime. The suffix is literal,
+    // including when there is no longer a VPNTE directory on disk.
+    let data = runtime.parent()?.parent()?;
+    let short = short_program_data(data)?;
+    let mut runtimes = vec![runtime.to_path_buf()];
+    if short != data {
+        runtimes.push(short.join(runtime.strip_prefix(data).ok()?));
+    }
+    let resolve = matches!(paths, RulePaths::ResolveExisting);
     let mut known = engines.to_vec();
-    known.extend(engines.iter().filter_map(|e| long_path(e)));
-    let runtimes: Vec<PathBuf> = std::iter::once(runtime.to_path_buf())
-        .chain(long_path(runtime))
-        .collect();
-    let ours = |name: &str| {
+    if resolve {
+        known.extend(engines.iter().filter_map(|e| long_path(e)));
+        runtimes.extend(long_path(runtime));
+    }
+    Some(move |name: &str| {
         let Some(path) = rule_path(name) else {
             return false;
         };
@@ -339,15 +474,28 @@ pub(crate) fn clean_singtun(engines: &[PathBuf], runtime: &Path) -> StepRecord {
         if !drive_rooted(source) {
             return false;
         }
-        let long = long_path(source).map(|p| p.display().to_string());
-        std::iter::once(path.to_string()).chain(long).any(|p| {
-            let name = format!("sing-tun ({p})");
-            runtimes.iter().any(|r| is_singtun_rule(&name, &known, r))
-        })
+        let ours = |name: &str| runtimes.iter().any(|r| is_singtun_rule(name, &known, r));
+        let direct = ours(name);
+        if direct || !resolve {
+            return direct;
+        }
+        long_path(source).is_some_and(|p| ours(&format!("sing-tun ({})", p.display())))
+    })
+}
+
+/// sing-box's `sing-tun (<path>)` rules for our engine paths (also run by uninstall).
+pub(super) fn clean_singtun(
+    engines: &[PathBuf],
+    runtime: &Path,
+    expected: Option<&[String]>,
+) -> StepRecord {
+    let step = StepId::SingTunRules;
+    let Some(ours) = singtun_matcher(engines, runtime, RulePaths::ResolveExisting) else {
+        return StepRecord::new(step, Outcome::Failed, "ProgramData path unavailable");
     };
     let removed = Policy::open()
         .map_err(|e| format!("Windows Firewall unavailable: {e}"))
-        .and_then(|policy| policy.remove(ours));
+        .and_then(|policy| policy.remove(ours, expected));
     match removed {
         Ok(0) => StepRecord::new(step, Outcome::Done, "no sing-tun rules of our engines"),
         Ok(n) => StepRecord::new(step, Outcome::Done, format!("{n} sing-tun rules removed"))

@@ -8,22 +8,74 @@ use vpnte_base::{AppResult, Msg};
 use vpnte_ui::maintenance::{FirewallBlock, FwProfile, KillSwitchState, ProtectionView};
 use vpnte_winnet::wfp::{self, FwProfileBlock, KillSwitchState as WfpState, ProtectionStatus};
 
-use super::Shared;
+use super::{Shared, observation::Observation};
 use crate::support::blocking;
 
 /// Reads the protection back, publishes it in the snapshot and returns it.
 pub(crate) async fn verify(shared: &Shared) -> AppResult<ProtectionView> {
+    let revision = shared.state.borrow().revision;
+    let view = read(shared).await?;
+    if !shared.state.send_if_modified(|s| {
+        if s.revision != revision || s.repair.running {
+            return false;
+        }
+        s.protection = Some(view.clone());
+        true
+    }) {
+        return Err(super::refused("app.maintenance.inputsChanged"));
+    }
+    Ok(view)
+}
+
+/// A repair measures twice. Its initial read must not be presented as the
+/// final state while steps are running or when the re-check fails.
+pub(super) async fn read(shared: &Shared) -> AppResult<ProtectionView> {
     let tunnel = shared.backend.tunnel()?.clone();
-    let status = tunnel.kill_switch().await;
-    let machine = blocking(|| Ok(read_machine())).await?;
-    let view = match &status.wfp {
+    let observed = Observation::begin(
+        tunnel.as_ref(),
+        shared.epoch.current(),
+        &shared.backend.shutdown,
+    )?;
+    let expected = crate::api_helper::capability_now(&shared.backend)
+        .kill_switch
+        .works();
+    let started = vpnte_base::types::now_ms();
+    let (status, machine) = observed
+        .during(async { tokio::join!(tunnel.kill_switch(), blocking(|| Ok(read_machine()))) })
+        .await?;
+    let machine = machine?;
+    let level = status.settings.level.effective(tunnel.always_available());
+    let mut view = match &status.wfp {
         Some(wfp) => from_status(wfp, &machine),
-        // A stored "Always" works as "If the VPN drops" until the helper service (ks-a).
-        None => unelevated(
-            status.settings.level.effective(tunnel.always_available()),
-            &machine,
-        ),
+        None if expected
+            || crate::api_helper::capability_now(&shared.backend)
+                .kill_switch
+                .works() =>
+        {
+            ProtectionView {
+                kill_switch: KillSwitchState::Failed(Msg::new(
+                    "app.maintenance.protection.unreadable",
+                )),
+                ..unelevated(level, &machine)
+            }
+        }
+        None => unelevated(level, &machine),
     };
+    if view.level != level {
+        view.kill_switch = KillSwitchState::Failed(Msg::new("app.maintenance.protection.mismatch"));
+        view.last_verified = None;
+    }
+    let finished = vpnte_base::types::now_ms();
+    view.last_verified = view
+        .last_verified
+        .filter(|time| (started..=finished).contains(time));
+    view.idle = !observed.status.running
+        && observed.status.pid.is_none()
+        && observed.status.session.is_none()
+        && tunnel.session().borrow().is_none()
+        && tunnel.kill_switch_view().borrow().pause.is_none()
+        && tunnel.snapshot().borrow().state == vpnte_tunnel::fsm::TunnelState::Disconnected;
+    observed.current()?;
     tracing::info!(
         level = ?view.level,
         dynamic = view.dynamic_filters,
@@ -32,9 +84,6 @@ pub(crate) async fn verify(shared: &Shared) -> AppResult<ProtectionView> {
         hosted = status.wfp.is_some(),
         "maintenance: protection read back"
     );
-    shared
-        .state
-        .send_modify(|s| s.protection = Some(view.clone()));
     Ok(view)
 }
 
@@ -54,16 +103,39 @@ fn read_machine() -> Machine {
     }
 }
 
-/// The view of a fresh WFP read-back. A count that could not be read turns the state line into
-/// a failure: the counts shown as 0 are then explained, never taken for a verified state.
+/// A historical verification timestamp is not evidence about unreadable filters today.
 pub(crate) fn from_status(s: &ProtectionStatus, machine: &Machine) -> ProtectionView {
     let unread = s.dynamic_filters.is_none() || s.persistent_filters.is_none();
+    let bfe_running = match (s.bfe_running, machine.bfe_running) {
+        (Some(a), Some(b)) if a != b => None,
+        (owner, machine) => owner.or(machine),
+    };
+    // Do not let a stale state label override a fresh census, even if the
+    // service implements an older protocol or replied during a transition.
+    let active = match s.level {
+        KillSwitchLevel::Strict => s.persistent_filters.is_some_and(|n| n > 0),
+        KillSwitchLevel::Standard => s.dynamic_filters.is_some_and(|n| n > 0),
+        KillSwitchLevel::Off => false,
+    };
+    let consistent = match s.kill_switch {
+        WfpState::Off => s.level == KillSwitchLevel::Off,
+        WfpState::Armed => s.level == KillSwitchLevel::Standard,
+        WfpState::Engaged => active && s.conn == wfp::Conn::Up,
+        WfpState::Blocking => active && s.conn != wfp::Conn::Up,
+        WfpState::Failed => false,
+    };
+    let readable = !unread && bfe_running == Some(true);
     let kill_switch = match s.kill_switch {
         WfpState::Failed => KillSwitchState::Failed(s.last_error.as_ref().map_or_else(
             || Msg::new("app.maintenance.protection.failed"),
             |e| e.msg(),
         )),
-        _ if unread => KillSwitchState::Failed(Msg::new("app.maintenance.protection.unreadable")),
+        _ if !readable => {
+            KillSwitchState::Failed(Msg::new("app.maintenance.protection.unreadable"))
+        }
+        _ if !consistent => {
+            KillSwitchState::Failed(Msg::new("app.maintenance.protection.inconsistent"))
+        }
         WfpState::Off => KillSwitchState::Off,
         WfpState::Armed => KillSwitchState::Armed,
         WfpState::Engaged => KillSwitchState::Engaged,
@@ -72,38 +144,41 @@ pub(crate) fn from_status(s: &ProtectionStatus, machine: &Machine) -> Protection
     ProtectionView {
         level: s.level,
         kill_switch,
-        leak_protection_active: s.leak_protection_active,
-        dynamic_filters: s.dynamic_filters.unwrap_or(0),
-        persistent_filters: s.persistent_filters.unwrap_or(0),
-        bfe_running: s.bfe_running.or(machine.bfe_running).unwrap_or(false),
-        firewall_blocks: blocks(
-            s.windows_firewall_outbound_block
-                .as_ref()
-                .or(machine.firewall_blocks.as_ref()),
-        ),
-        last_verified: s.last_verified,
+        leak_protection_active: readable
+            && consistent
+            && s.leak_protection_active
+            && s.dynamic_filters.is_some_and(|n| n > 0),
+        idle: false,
+        dynamic_filters: s.dynamic_filters,
+        persistent_filters: s.persistent_filters,
+        bfe_running,
+        firewall_blocks: match (&s.windows_firewall_outbound_block, &machine.firewall_blocks) {
+            (Some(a), Some(b)) if a.len() != b.len() || !a.iter().all(|row| b.contains(row)) => {
+                None
+            }
+            (owner, local) => blocks(owner.as_ref().or(local.as_ref())),
+        },
+        last_verified: s.last_verified.filter(|_| readable && consistent),
     }
 }
 
-/// No WFP here (no helper service, an unelevated app): there are no filters of ours, the level
-/// acts through the system proxy and the state line says so calmly (p-noadmin-ui; the page's
-/// helper line offers the service). The counts stay at 0 unshown, the rest is read for real.
+/// No WFP reader here: this client can only protect through the system proxy.
 pub(crate) fn unelevated(level: KillSwitchLevel, machine: &Machine) -> ProtectionView {
     ProtectionView {
         level,
         kill_switch: KillSwitchState::ProxyOnly,
         leak_protection_active: false,
-        dynamic_filters: 0,
-        persistent_filters: 0,
-        // Unknown counts as stopped: an unread service is never reported as running.
-        bfe_running: machine.bfe_running.unwrap_or(false),
+        idle: false,
+        dynamic_filters: None,
+        persistent_filters: None,
+        bfe_running: machine.bfe_running,
         firewall_blocks: blocks(machine.firewall_blocks.as_ref()),
         // Nothing of ours was verified: no "verified at" line.
         last_verified: None,
     }
 }
 
-fn blocks(list: Option<&Vec<FwProfileBlock>>) -> Vec<FirewallBlock> {
+fn blocks(list: Option<&Vec<FwProfileBlock>>) -> Option<Vec<FirewallBlock>> {
     list.map(|list| {
         list.iter()
             .map(|b| FirewallBlock {
@@ -116,5 +191,4 @@ fn blocks(list: Option<&Vec<FwProfileBlock>>) -> Vec<FirewallBlock> {
             })
             .collect()
     })
-    .unwrap_or_default()
 }

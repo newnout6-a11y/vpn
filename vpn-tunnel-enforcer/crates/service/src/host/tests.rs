@@ -208,9 +208,12 @@ impl KillSwitch for FakeKillSwitch {
     fn notices(&self) -> broadcast::Receiver<Notice> {
         self.notices.subscribe()
     }
-    async fn cleanup(&self) -> AppResult<RemoveReport> {
+    async fn cleanup(&self, mode: vpnte_winnet::wfp::FilterCleanup) -> AppResult<RemoveReport> {
         Ok(RemoveReport {
-            filters: 0,
+            filters: usize::from(matches!(
+                mode,
+                vpnte_winnet::wfp::FilterCleanup::RepairIdle { .. }
+            )),
             sublayer: false,
             provider: false,
         })
@@ -462,11 +465,13 @@ async fn a_second_client_gets_busy_until_the_first_leaves() {
 #[tokio::test]
 async fn hello_comes_first_and_versions_must_be_close() {
     let h = harness();
-    let mut c = connect(&h).await;
-    assert_eq!(
-        code(c.call(Request::Status).await.expect_err("no hello")),
-        ErrorCode::HelloFirst
-    );
+    for request in [Request::Status, Request::LegacyInventory] {
+        let mut c = connect(&h).await;
+        assert_eq!(
+            code(c.call(request).await.expect_err("no hello")),
+            ErrorCode::HelloFirst
+        );
+    }
     let mut c = connect(&h).await;
     let far = Request::Hello(Hello {
         protocol: crate::proto::PROTOCOL + 2,

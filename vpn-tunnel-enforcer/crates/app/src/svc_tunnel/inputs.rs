@@ -16,6 +16,7 @@ pub(super) struct StoreInputs {
     pub settings: Arc<Store<Settings>>,
     pub rules: Arc<Store<RulesDoc>>,
     pub rule_sets: Arc<RuleSetService>,
+    pub notifier: Arc<crate::svc_core::notify::Notifier>,
     /// "Always" can be kept safe (the guard's flag): otherwise `strict` runs as `standard`.
     pub always: Arc<AtomicBool>,
 }
@@ -26,6 +27,7 @@ impl InputsSource for StoreInputs {
         let s = self.settings.snapshot();
         let doc = self.rules.snapshot();
         let rule_sets = self.rule_sets.clone();
+        let notifier = self.notifier.clone();
         let managed = s.smart_ru_rule_set_mode == RuleSetMode::Managed;
         let smart_ru = s.smart_ru_split;
         let only_listed = s.app_scope == AppScope::OnlyListed;
@@ -34,7 +36,13 @@ impl InputsSource for StoreInputs {
         let (rule_set_dir, split, doc, own) = tokio::task::spawn_blocking(move || {
             rule_sets.prune();
             let dir = smart_ru
-                .then(|| rule_sets.active(managed).map(|(_, dir)| dir))
+                .then(|| {
+                    let (dir, notice) = rule_sets.for_start(managed);
+                    if let Some(notice) = notice {
+                        notifier.notify(notice, None);
+                    }
+                    dir
+                })
                 .flatten();
             let split = doc.resolve_split(probe_fs);
             (dir, split, doc, only_listed.then(own_exe))

@@ -26,7 +26,7 @@ vpnte-probes.workspace = true
 | `speedtest` | multi-stream download / upload / latency, progress, egress check, history |
 | `live_stages` | the live check's measurement stages and its stored row vocabulary |
 | `live` | live check runner: FIFO jobs (single / batch ≤ 12), engine probe, findings, diff, history |
-| `curl` | the one `curl.exe` launcher (System32 path, hidden, app job, proxies off) of `leak` and `diagnostics` |
+| `curl` | the one `curl.exe` launcher (System32 path, hidden, app job, no inherited proxies) of `leak` and `diagnostics` |
 | `LOCALES` | the crate's locale fragments, `&[(ru_json, en_json)]` |
 
 **Elevation: nothing here needs it.** ICMP echo (`vpnte_winnet::icmp`: `IcmpSendEcho2Ex` /
@@ -314,8 +314,9 @@ pub struct LeakWatch;    // spawn(..) (see Wiring), subscribe() -> broadcast<Lea
 pub enum CheckStatus { Ok, Warn, Fail, Info, NotChecked }                       // verdict() -> Option<Verdict>
 pub struct CheckItem { pub id: &'static str, pub label: Msg, pub status: CheckStatus, pub value: Msg, pub details: Vec<Msg> }
 pub struct CheckReport { pub ran_at: UnixMs, pub summary: CheckStatus, pub headline: Msg, pub items: Vec<CheckItem> }
-pub enum Mode { DirectVpn, LocalProxy { upstream: Option<HostPort> } }
-pub struct CheckInput { pub mode: Mode, pub tunnel_up: bool, pub evidence: IpEvidence, pub self_test: Option<SelfTestResult>,
+pub enum Mode { DirectVpn, LocalProxy { upstream: Option<Route> }, Unavailable }
+pub enum Capture { Idle, Tun, ListedOnly, Proxy(Option<u16>), Unknown }
+pub struct CheckInput { pub mode: Mode, pub capture: Capture, pub evidence: IpEvidence, pub self_test: Option<SelfTestResult>,
                         pub self_test_applies: bool, pub engine_log: Option<Vec<String>>, pub direct: Option<DirectAudit> }
     // self_test_applies (L13-1): a TUN session with the kill switch on; elsewhere no self-test is `Info`
     // «Только в режиме «Туннель» с kill switch» and leaves the summary to the items that ran
@@ -337,8 +338,9 @@ pub fn curl_path() -> Option<PathBuf>;                              // GetSystem
 pub async fn run_curl(args: Vec<String>, timeout: Duration) -> CurlOutcome;   // dropping the future kills curl
 ```
 curl, not our sockets, because the kill switch permits our own exe: curl measures what any app sees.
-Hidden child in the app's kill-on-close job, proxy variables removed (callers also pass `--noproxy *`).
-Used by the leak self-test (adapter-bound probes) and the diagnostics endpoint items.
+Hidden child in the app's kill-on-close job, proxy variables removed. Adapter probes bypass proxies;
+an explicit HTTP proxy probe checks the loopback port, CONNECT and the origin response. An unknown
+or listed-only route must not fall back to testing the unprotected default path.
 
 ## diagnostics (`vpnte_probes::diagnostics`, submodules `report`, `routing`, `snapshot` public)
 
@@ -353,9 +355,9 @@ impl From<&leak::CheckItem> for CheckItem;   // leak card row → ReportInputs::
 // report: the system report (native reads + curl endpoint checks + engine versions through
 // vpnte_engine's pinned one-shot runs: `singbox_process::engine_version`, `xray_process::engine_version`)
 pub struct ReportInputs { pub app_version: String, pub dirs: DataDirs, pub settings: Settings, pub tunnel: TunnelFacts,
-    pub proxy: Option<LocalProxy>, pub engine_log: Vec<String>, pub profile: Option<ProfileFacts>,
+    pub engines: [PathBuf; 2], pub proxy: Mode, pub profile: Result<Option<ProfileFacts>, Msg>,
     pub routing: Vec<CheckItem> /* leak-check items, become "routing-<id>" */, pub extra: Vec<CheckItem>, pub own_pids: Vec<u32> }
-pub struct TunnelFacts { pub running: bool, pub upstream: Option<String>, pub luid: Option<u64> }
+pub struct TunnelFacts { pub capture: Capture, pub upstream: Option<String>, pub luid: Option<u64> }
 pub struct ProfileFacts { pub name: String, pub protocol: String, pub stealth: String, pub tls: bool, pub ech: bool,
     pub hy2: Option<Hy2Facts>, pub warnings: Vec<Msg> }        // fill from vpnte_profiles caps
 pub async fn system_report(inputs: ReportInputs, cancel: CancellationToken) -> AppResult<SystemReport>;
@@ -365,8 +367,9 @@ pub fn proxy_listeners(rows: &[ListenerRow], skip_pids: &[u32]) -> Vec<ListenerI
 pub enum RoutingVerdict { Ok, Partial, Leak, TunnelOff, Inconclusive }
 pub struct RoutingInputs { pub tunnel_active: bool, pub direct: Option<Loopback>, pub tun_source: Option<IpAddr>,
                            pub smart_ru: bool, pub disable_geo_lookup: bool,
-                           pub other_vpn: bool /* another VPN's tunnel carries the default route: a Russian
-                              host leaving by a third address is Ok with `smartOtherVpn`, never Partial (O-6) */ }
+                           pub other_vpn: bool /* a third exit remains Partial, even with another VPN */ }
+// Independent echoes must agree on each reference exit. The Russian request uses the captured
+// route, never the direct reference socket. Unknown Smart RU routing cannot certify the split.
 pub async fn routing_test(inputs: RoutingInputs, cancel: CancellationToken) -> AppResult<RoutingResult>;
 pub async fn direct_egress_ip(direct: &Loopback) -> Option<IpAddr>;   // the real ISP IP (IpMonitor::set_real_ip)
 // snapshot: JSON system snapshots under <data root>\snapshots (60 kept, public IPs pseudonymised)

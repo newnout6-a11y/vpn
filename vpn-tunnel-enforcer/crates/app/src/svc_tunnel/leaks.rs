@@ -482,6 +482,7 @@ mod tests {
                 stderr_tail: None,
             }],
             inspection_complete: true,
+            cross_checked: true,
             services_disagree: None,
             cancelled: false,
             default_direct: false,

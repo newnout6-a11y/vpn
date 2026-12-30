@@ -87,7 +87,7 @@ pub(super) fn EventsTab(events: Load<Arc<[EventRow]>>) -> Element {
 fn Timeline(rows: Arc<[EventRow]>, query: EventQuery) -> Element {
     let tz = use_tz();
     let _lang = LANG.read();
-    let expanded = use_signal(|| None::<u64>);
+    let expanded = use_remembered(|s| s.open_event, |s, v| s.open_event = v);
     let (shown, more) = shown_events(&rows, &query, &tr);
     if shown.is_empty() {
         return rsx! {

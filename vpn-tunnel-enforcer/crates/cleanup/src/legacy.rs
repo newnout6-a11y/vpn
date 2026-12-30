@@ -13,6 +13,7 @@ mod adapters;
 mod com;
 mod files;
 mod firewall;
+mod inspection;
 mod journal;
 mod marker;
 mod netcfg;
@@ -32,8 +33,10 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{FOLDERID_ProgramData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 
 pub use marker::{CleanupMarker, MAX_ATTEMPTS};
+pub use procs::old_app_running;
 pub use report::{CleanupReport, Outcome, StepId, StepRecord};
 
+use inspection::Evidence;
 use journal::Journals;
 
 /// Inputs of a run.
@@ -55,8 +58,8 @@ pub struct Context {
 pub enum Mode {
     /// The elevated start-up: honours the marker (completed, or 3 failed attempts).
     Startup,
-    /// The maintenance action "run legacy cleanup again": ignores the marker.
-    Again,
+    /// Interactive maintenance: only replay proven leftovers, then re-read.
+    Repair,
 }
 
 /// What [`run`] did.
@@ -75,6 +78,26 @@ fn needs_admin() -> AppError {
     AppError::msg(ErrorKind::Permission, Msg::new("cleanup.legacy.needsAdmin"))
 }
 
+fn lock() -> AppResult<std::sync::MutexGuard<'static, ()>> {
+    static RUNNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    RUNNING
+        .try_lock()
+        .map_err(|_| AppError::conflict(Msg::new("cleanup.legacy.busy")))
+}
+
+/// Read-only machine inventory. The desktop caller checks for an installed or
+/// running old client separately: the service must not follow user-supplied
+/// executable paths to look for `app.asar`. No marker or policy changes.
+pub fn has_leftovers() -> AppResult<bool> {
+    if !vpnte_winnet::elevation::is_elevated() {
+        return Err(needs_admin());
+    }
+    let _lease = lock()?;
+    Evidence::inspect(&vpnte_root()?)
+        .map(|plan| !plan.empty())
+        .ok_or_else(|| AppError::conflict(Msg::new("cleanup.legacy.unknown")))
+}
+
 /// The one-shot cleanup at start-up (after the settings import and, for `Strict`, after
 /// `Protection::startup()`), or again from the maintenance page. The attempt is recorded in
 /// the marker before anything is changed, so a crash mid-run still counts.
@@ -82,6 +105,7 @@ pub fn run(marker: &Store<CleanupMarker>, ctx: &Context, mode: Mode) -> AppResul
     if !vpnte_winnet::elevation::is_elevated() {
         return Err(needs_admin());
     }
+    let _lease = lock()?;
     if mode == Mode::Startup && !marker.read(CleanupMarker::is_due) {
         return Ok(Run::NotDue);
     }
@@ -90,12 +114,46 @@ pub fn run(marker: &Store<CleanupMarker>, ctx: &Context, mode: Mode) -> AppResul
         return Ok(Run::Deferred);
     }
     let root = vpnte_root()?;
+    let plan = if mode == Mode::Repair {
+        let plan = Evidence::read(&root)
+            .ok_or_else(|| AppError::conflict(Msg::new("cleanup.legacy.unknown")))?;
+        if plan.empty() {
+            return Ok(Run::NotDue);
+        }
+        if ctx.level == KillSwitchLevel::Strict && !ctx.strict_ready {
+            return Err(AppError::conflict(Msg::new("cleanup.legacy.unknown")));
+        }
+        Some(plan)
+    } else {
+        None
+    };
     marker.update(|m| m.begin(now_ms()))?;
-    let report = startup_steps(&root, ctx);
-    if let Err(e) = marker.update(|m| m.finish(&report, now_ms())) {
-        tracing::warn!(error = %e, "legacy cleanup marker not saved");
+    let report = cleanup_steps(&root, ctx, plan.as_ref());
+    let verified = mode == Mode::Startup || repair_verified(&report, Evidence::read(&root));
+    marker.update(|m| m.finish(&report, now_ms(), verified))?;
+    if mode == Mode::Repair
+        && (!marker.matches_disk(&marker.snapshot())
+            || (!verified
+                && report
+                    .steps
+                    .iter()
+                    .all(|step| step.outcome == Outcome::Done)))
+    {
+        return Err(AppError::msg(
+            ErrorKind::Internal,
+            Msg::new("cleanup.legacy.unconfirmed"),
+        ));
     }
     Ok(Run::Finished(report))
+}
+
+fn repair_verified(report: &CleanupReport, after: Option<Evidence>) -> bool {
+    !report.steps.is_empty()
+        && report
+            .steps
+            .iter()
+            .all(|step| step.outcome == Outcome::Done)
+        && after.is_some_and(|evidence| evidence.empty())
 }
 
 /// `--cleanup` / uninstall (spec §6.7): old engine orphans (so their staged folders can go),
@@ -112,11 +170,11 @@ pub fn uninstall(ctx: &Context) -> AppResult<CleanupReport> {
     report.push(procs::stop_orphans(&runtime));
     let journals = Journals::read(&root, &trust::check);
     report.push(journals.record());
-    let firewall = firewall::clean_kill_switch(&journals, &mut report);
+    let firewall = firewall::clean_kill_switch(&journals, &mut report, None);
     report.push(firewall);
     report.push(wfp::clean());
     let engines = [ctx.resources.join(firewall::ENGINE_EXE)];
-    report.push(firewall::clean_singtun(&engines, &runtime));
+    report.push(firewall::clean_singtun(&engines, &runtime, None));
     report.push(tasks::clean());
     let finished = finished_journals(&journals, &report, false, false);
     report.push(files::clean(&root, &finished, &trust::check));
@@ -137,32 +195,92 @@ fn vpnte_root() -> AppResult<PathBuf> {
 }
 
 /// Spec §6.6 steps 1-10 in order; each step is independent and only adds its record.
-fn startup_steps(root: &Path, ctx: &Context) -> CleanupReport {
+fn cleanup_steps(root: &Path, ctx: &Context, plan: Option<&Evidence>) -> CleanupReport {
     let runtime = root.join("runtime");
     let mut report = CleanupReport::default();
-    report.push(procs::stop_orphans(&runtime));
     let journals = Journals::read(root, &trust::check);
+    if let Some(plan) = plan
+        && (!plan.matches(&journals)
+            || procs::old_app_running()
+            || Evidence::read(root).as_ref() != Some(plan))
+    {
+        report.push(StepRecord::new(
+            StepId::Journals,
+            Outcome::Failed,
+            "legacy inventory changed during inspection",
+        ));
+        return report;
+    }
+    if plan.is_none_or(|p| p.processes) {
+        report.push(procs::stop_orphans(&runtime));
+    }
     report.push(journals.record());
     if ctx.level == KillSwitchLevel::Strict && !ctx.strict_ready {
         let detail = "strict protection is not in place yet: the old blocks are kept";
         report.push(StepRecord::new(StepId::Firewall, Outcome::Failed, detail));
         report.push(StepRecord::new(StepId::LegacyWfp, Outcome::Failed, detail));
     } else {
-        let firewall = firewall::clean_kill_switch(&journals, &mut report);
-        report.push(firewall);
-        report.push(wfp::clean());
+        if plan.is_none_or(|p| p.firewall) {
+            let firewall =
+                firewall::clean_kill_switch(&journals, &mut report, plan.map(|p| &p.inventory));
+            report.push(firewall);
+        }
+        if plan.is_none_or(|p| p.wfp) {
+            report.push(wfp::clean());
+        } else if plan.is_some_and(|p| p.firewall) {
+            report.push(if wfp::pending() == Some(false) {
+                StepRecord::new(StepId::LegacyWfp, Outcome::Done, "no legacy sublayer")
+            } else {
+                StepRecord::new(
+                    StepId::LegacyWfp,
+                    Outcome::Failed,
+                    "sublayer changed during inspection",
+                )
+            });
+        }
     }
     // The running install's own rule stays (sing-box re-adds it on every TUN start anyway);
     // uninstall removes it.
-    report.push(firewall::clean_singtun(&[], &runtime));
-    let adapters = adapters::restore(&journals);
-    report.push(adapters.record);
-    report.push(policy::restore(&journals, &policy::Hklm));
-    let tun = adapters::tun_leftover(&journals);
-    report.push(tun.record);
-    report.push(tasks::clean());
-    let finished = finished_journals(&journals, &report, adapters.journal_done, tun.journal_done);
-    report.push(files::clean(root, &finished, &trust::check));
+    if plan.is_none_or(|p| !p.inventory.singtun.is_empty()) {
+        report.push(firewall::clean_singtun(
+            &[],
+            &runtime,
+            plan.map(|p| p.inventory.singtun.as_slice()),
+        ));
+    }
+    // In particular a leftover file or a boot task must not trigger the
+    // first-install DNS heuristic on unrelated physical interfaces.
+    let mut adapters_done = false;
+    if plan.is_none_or(|p| p.adapters && journals.adapters.valid().is_some()) {
+        let adapters = adapters::restore(&journals);
+        adapters_done = adapters.journal_done;
+        report.push(adapters.record);
+        report.push(policy::restore(&journals, &policy::Hklm));
+    }
+    let mut tun_done = false;
+    if plan.is_none_or(|p| p.tun) {
+        let tun = adapters::tun_leftover(&journals);
+        tun_done = tun.journal_done;
+        report.push(tun.record);
+    }
+    if plan.is_none_or(|p| p.tasks) {
+        report.push(tasks::clean());
+    }
+    if plan.is_none_or(|p| p.files) {
+        if let Some(plan) = plan
+            && (!plan.matches(&Journals::read(root, &trust::check))
+                || report.steps.iter().any(|r| r.outcome != Outcome::Done))
+        {
+            report.push(StepRecord::new(
+                StepId::Files,
+                Outcome::Failed,
+                "incomplete replay; old files kept",
+            ));
+            return report;
+        }
+        let finished = finished_journals(&journals, &report, adapters_done, tun_done);
+        report.push(files::clean(root, &finished, &trust::check));
+    }
     report
 }
 

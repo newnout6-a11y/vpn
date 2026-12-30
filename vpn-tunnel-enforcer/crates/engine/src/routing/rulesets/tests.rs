@@ -21,6 +21,31 @@ fn bundled(file: &str) -> Vec<u8> {
     std::fs::read(resources().join(file)).unwrap()
 }
 
+fn metadata(dir: &Path) -> BTreeMap<String, FileInfo> {
+    RULE_SETS
+        .iter()
+        .map(|(_, file, _)| {
+            let bytes = std::fs::read(dir.join(file)).unwrap();
+            (
+                file.to_string(),
+                FileInfo {
+                    size: bytes.len() as u64,
+                    sha256: hex::encode(Sha256::digest(&bytes)),
+                    route: RouteKind::Direct,
+                },
+            )
+        })
+        .collect()
+}
+
+fn copy_release(dir: &Path) -> BTreeMap<String, FileInfo> {
+    std::fs::create_dir_all(dir).unwrap();
+    for (_, file, _) in RULE_SETS {
+        std::fs::write(dir.join(file), bundled(file)).unwrap();
+    }
+    metadata(dir)
+}
+
 /// §2.2 route attempts per `bootstrapRouteMode` (the verifier's correction: `localProxy`
 /// never tries direct, `useProxy = false` forces direct), user proxy first, duplicates out;
 /// managed updates every 24 h by default (re-check item 12a).
@@ -156,6 +181,13 @@ fn source_selection() {
     std::fs::write(dir.join("geosite-ru-blocked.srs"), b"x").unwrap();
     std::fs::write(dir.join("geoip-ru-blocked.srs"), b"x").unwrap();
     assert_eq!(
+        active(true).0,
+        ActiveSource::Bundled,
+        "four non-empty files do not prove integrity"
+    );
+    let files = copy_release(&dir);
+    s.store.update(|d| d.files = files).unwrap();
+    assert_eq!(
         active(false).0,
         ActiveSource::Bundled,
         "bundled mode ignores a complete cache"
@@ -175,6 +207,79 @@ fn source_selection() {
     assert_eq!(empty.select(false, false), None);
     let (source, path) = empty.select(true, false).unwrap();
     assert!(matches!(source, ActiveSource::Managed { .. }) && path == dir);
+}
+
+#[test]
+fn evidence_smart_ru_rechecks_bytes_and_persisted_manifest_at_selection() {
+    let t = TempDir::new("rulesets-damage");
+    let s = service(&t);
+    let generation = "gen-172043";
+    let dir = s.root.join(generation);
+    let files = copy_release(&dir);
+    s.store
+        .update(|d| {
+            d.current = Some(generation.into());
+            d.checks = CHECKS;
+            d.files = files.clone();
+            d.last_ok = Some(now_ms());
+        })
+        .unwrap();
+    let active = || s.select(true, false).unwrap().0;
+    assert!(matches!(active(), ActiveSource::Managed { .. }));
+    for (_, file, _) in RULE_SETS {
+        let path = dir.join(file);
+        let mut bytes = bundled(file);
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(active(), ActiveSource::Bundled, "one bit changed: {file}");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(active(), ActiveSource::Bundled, "deleted: {file}");
+        std::fs::write(&path, bundled(file)).unwrap();
+        assert!(matches!(active(), ActiveSource::Managed { .. }));
+    }
+    let persisted = std::fs::read(s.store.path()).unwrap();
+    std::fs::write(s.store.path(), b"{}").unwrap();
+    assert_eq!(
+        active(),
+        ActiveSource::Bundled,
+        "a memory snapshot alone is not proof"
+    );
+    std::fs::write(s.store.path(), persisted).unwrap();
+    assert!(matches!(active(), ActiveSource::Managed { .. }));
+    for bad in [
+        "gen-12/../gen-172043",
+        "../rulesets/gen-172043",
+        "gen-0",
+        "gen-01",
+        "gen-+3",
+    ] {
+        if !bad.contains('/') {
+            copy_release(&s.root.join(bad));
+        }
+        s.store
+            .update(|d| d.current = Some(bad.to_owned()))
+            .unwrap();
+        assert_eq!(active(), ActiveSource::Bundled, "{bad}");
+    }
+    s.store
+        .update(|d| {
+            d.current = Some(generation.into());
+            d.files.pop_first();
+        })
+        .unwrap();
+    assert_eq!(active(), ActiveSource::Bundled);
+    s.store
+        .update(|d| {
+            d.files = files;
+            d.checks = CHECKS + 1;
+        })
+        .unwrap();
+    assert_eq!(
+        active(),
+        ActiveSource::Bundled,
+        "unknown validation version"
+    );
 }
 
 /// PR review 4533368399: elevated, sing-box parses the files with administrator rights from
@@ -197,6 +302,7 @@ fn an_elevated_run_uses_only_pinned_bundled_rule_sets() {
     store
         .update(|d| {
             d.current = Some(generation);
+            d.files = metadata(&managed);
             d.checks = CHECKS;
         })
         .unwrap();
@@ -207,6 +313,7 @@ fn an_elevated_run_uses_only_pinned_bundled_rule_sets() {
     ));
     assert_eq!(s.select(true, true), None);
     assert_eq!(s.select(false, true), None);
+    assert_eq!(s.select(false, false), None);
 }
 
 /// §7.6 canaries on the bundled files, and B-SR-1 vectors: an empty file, an HTML error page,
@@ -305,7 +412,9 @@ async fn refresh_promotes_or_keeps() {
     let t = TempDir::new("rulesets");
     let s = service(&t);
     let cancel = CancellationToken::new();
-    let first = s.refresh_with(false, 24, &cancel, fake(None, None)).await;
+    let first = s
+        .refresh_with(RefreshIntent::Automatic(24), &cancel, fake(None, None))
+        .await;
     let RefreshOutcome::Updated { generation } = first else {
         panic!("{first:?}")
     };
@@ -329,18 +438,20 @@ async fn refresh_promotes_or_keeps() {
         RouteKind::Direct
     );
     assert_eq!(
-        s.refresh_with(false, 24, &cancel, fake(None, None)).await,
+        s.refresh_with(RefreshIntent::Automatic(24), &cancel, fake(None, None))
+            .await,
         RefreshOutcome::Fresh
     );
     tokio::time::sleep(Duration::from_millis(5)).await;
-    let forced = s.refresh_with(true, 24, &cancel, fake(None, None)).await;
+    let forced = s
+        .refresh_with(RefreshIntent::Forced, &cancel, fake(None, None))
+        .await;
     assert!(matches!(&forced, RefreshOutcome::Updated { generation: g } if *g != generation));
     let current = s.store.read(|d| d.current.clone());
     let html = Some(b"<html>rate limited</html>".to_vec());
     let failed = s
         .refresh_with(
-            true,
-            24,
+            RefreshIntent::Forced,
             &cancel,
             fake(Some("geosite-category-gov-ru.srs"), html),
         )
@@ -359,7 +470,11 @@ async fn refresh_promotes_or_keeps() {
     assert!(s.store.read(|d| d.last_error.is_some()));
     assert!(!t.path().join("rulesets").join(STAGING).exists());
     let missing = s
-        .refresh_with(true, 24, &cancel, fake(Some("geoip-ru.srs"), None))
+        .refresh_with(
+            RefreshIntent::Forced,
+            &cancel,
+            fake(Some("geoip-ru.srs"), None),
+        )
         .await;
     assert_eq!(
         missing,
@@ -373,12 +488,15 @@ async fn refresh_promotes_or_keeps() {
         (Level::Warn, "engine.routing.ruleSets.notUpdated")
     );
     assert!(RefreshOutcome::Fresh.notice().is_none());
-    let ok = s.refresh_with(true, 24, &cancel, fake(None, None)).await;
+    let ok = s
+        .refresh_with(RefreshIntent::Forced, &cancel, fake(None, None))
+        .await;
     assert!(matches!(ok, RefreshOutcome::Updated { .. }));
     assert!(s.store.read(|d| d.last_error.is_none()));
     cancel.cancel();
     assert_eq!(
-        s.refresh_with(true, 24, &cancel, fake(None, None)).await,
+        s.refresh_with(RefreshIntent::Forced, &cancel, fake(None, None))
+            .await,
         RefreshOutcome::Cancelled
     );
 }
@@ -393,6 +511,57 @@ fn counted(
     async move |url: &'static str| {
         n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         inner(url).await
+    }
+}
+
+#[tokio::test]
+async fn gov_refusal_from_the_previous_release_does_not_delay_the_first_refresh() {
+    let Some(exe) = singbox_exe() else { return };
+    let t = TempDir::new("rulesets-upgrade");
+    let s = service(&t);
+    let gov = "geosite-category-gov-ru.srs";
+    let cancel = CancellationToken::new();
+    let old = serde_json::json!({
+        "current": null, "lastCheck": now_ms(), "lastOk": null, "files": {}, "checks": 0,
+        "lastError": {"kind":"invalid", "file":gov}
+    });
+    s.store
+        .update(|d| *d = serde_json::from_value(old).unwrap())
+        .unwrap();
+    let first = s
+        .refresh_with(RefreshIntent::Automatic(24), &cancel, fake(None, None))
+        .await;
+    assert!(matches!(first, RefreshOutcome::Updated { .. }), "{first:?}");
+    let active = s.store.snapshot();
+    assert_eq!(active.last_error, None);
+    assert_eq!(active.files.len(), RULE_SETS.len());
+    let release = decompile(&exe, &resources().join(gov)).await.unwrap();
+    let mut json: serde_json::Value = serde_json::from_str(&release).unwrap();
+    let names = json["rules"][0]["domain_suffix"].as_array_mut().unwrap();
+    names.extend((0..9).map(|i| serde_json::Value::from(format!("unknown{i}.example"))));
+    let bad = compiled(&exe, &t, &json.to_string()).await;
+    let refused = s
+        .refresh_with(RefreshIntent::Forced, &cancel, fake(Some(gov), Some(bad)))
+        .await;
+    assert_eq!(
+        refused,
+        RefreshOutcome::Failed(RefreshFault::Invalid { file: gov.into() })
+    );
+    assert!(refused.notice().is_some());
+    // A previous success inside the normal 24-hour interval must not hide the newer fault.
+    assert_eq!(
+        s.refresh_with(RefreshIntent::Automatic(24), &cancel, fake(None, None))
+            .await,
+        refused
+    );
+    let after = s.store.snapshot();
+    assert_eq!(after.current, active.current);
+    assert_eq!(after.files, active.files);
+    assert_eq!(after.last_ok, active.last_ok);
+    let (source, dir) = s.select(true, false).unwrap();
+    assert!(matches!(source, ActiveSource::Managed { .. }));
+    for (_, file, _) in RULE_SETS {
+        assert_eq!(std::fs::read(dir.join(file)).unwrap(), bundled(file));
     }
 }
 
@@ -413,14 +582,22 @@ async fn a_refused_file_is_not_fetched_again_within_the_hour() {
     let html = || Some(b"<html>rate limited</html>".to_vec());
     let refused = RefreshOutcome::Failed(RefreshFault::Invalid { file: gov.into() });
     let first = s
-        .refresh_with(false, 24, &cancel, counted(&n, Some(gov), html()))
+        .refresh_with(
+            RefreshIntent::Automatic(24),
+            &cancel,
+            counted(&n, Some(gov), html()),
+        )
         .await;
     assert_eq!(first, refused);
     let downloads = n.load(SeqCst);
     assert!(downloads > 0);
     for _ in 0..3 {
         let again = s
-            .refresh_with(false, 24, &cancel, counted(&n, Some(gov), html()))
+            .refresh_with(
+                RefreshIntent::Automatic(24),
+                &cancel,
+                counted(&n, Some(gov), html()),
+            )
             .await;
         assert_eq!(again, refused, "the recorded fault, not Fresh");
     }
@@ -429,30 +606,49 @@ async fn a_refused_file_is_not_fetched_again_within_the_hour() {
         .update(|d| d.last_check = d.last_check.map(|t| t - INVALID_BACKOFF_MS - 1))
         .unwrap();
     let later = s
-        .refresh_with(false, 24, &cancel, counted(&n, None, None))
+        .refresh_with(
+            RefreshIntent::Automatic(24),
+            &cancel,
+            counted(&n, None, None),
+        )
         .await;
     assert!(matches!(later, RefreshOutcome::Updated { .. }), "{later:?}");
     let forced = s
-        .refresh_with(true, 24, &cancel, counted(&n, Some(gov), html()))
+        .refresh_with(
+            RefreshIntent::Forced,
+            &cancel,
+            counted(&n, Some(gov), html()),
+        )
         .await;
     assert_eq!(forced, refused);
     let before = n.load(SeqCst);
     let forced = s
-        .refresh_with(true, 24, &cancel, counted(&n, Some(gov), html()))
+        .refresh_with(
+            RefreshIntent::Forced,
+            &cancel,
+            counted(&n, Some(gov), html()),
+        )
         .await;
     assert_eq!(forced, refused);
     assert!(n.load(SeqCst) > before, "a forced refresh downloads");
     let missing = s
-        .refresh_with(true, 24, &cancel, counted(&n, Some("geoip-ru.srs"), None))
+        .refresh_with(
+            RefreshIntent::Forced,
+            &cancel,
+            counted(&n, Some("geoip-ru.srs"), None),
+        )
         .await;
     assert!(matches!(
         missing,
         RefreshOutcome::Failed(RefreshFault::Download { .. })
     ));
     let before = n.load(SeqCst);
-    s.store.update(|d| d.last_ok = None).unwrap();
     let retry = s
-        .refresh_with(false, 24, &cancel, counted(&n, None, None))
+        .refresh_with(
+            RefreshIntent::Automatic(24),
+            &cancel,
+            counted(&n, None, None),
+        )
         .await;
     assert!(matches!(retry, RefreshOutcome::Updated { .. }), "{retry:?}");
     assert!(
@@ -486,7 +682,9 @@ async fn a_set_that_passes_its_canaries_but_not_its_bounds_is_refused() {
     let t = TempDir::new("rulesets-hostile");
     let s = service(&t);
     let cancel = CancellationToken::new();
-    let first = s.refresh_with(false, 24, &cancel, fake(None, None)).await;
+    let first = s
+        .refresh_with(RefreshIntent::Automatic(24), &cancel, fake(None, None))
+        .await;
     assert!(matches!(first, RefreshOutcome::Updated { .. }), "{first:?}");
     let current = s.store.read(|d| d.current.clone());
     let release = decompile(&exe, &resources().join("geoip-ru.srs"))
@@ -520,7 +718,11 @@ async fn a_set_that_passes_its_canaries_but_not_its_bounds_is_refused() {
         assert_eq!(hit, want, "{probe}: the canaries alone would pass it");
     }
     let refused = s
-        .refresh_with(true, 24, &cancel, fake(Some("geoip-ru.srs"), Some(hostile)))
+        .refresh_with(
+            RefreshIntent::Forced,
+            &cancel,
+            fake(Some("geoip-ru.srs"), Some(hostile)),
+        )
         .await;
     assert_eq!(
         refused,
@@ -545,6 +747,7 @@ fn prune_generations() {
         std::fs::create_dir_all(root.join(format!("{GEN_PREFIX}{ms}"))).unwrap();
     }
     std::fs::create_dir_all(root.join(STAGING)).unwrap();
+    std::fs::create_dir_all(root.join("gen-other")).unwrap();
     s.store
         .update(|d| d.current = Some(format!("{GEN_PREFIX}400")))
         .unwrap();
@@ -554,7 +757,7 @@ fn prune_generations() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     left.sort();
-    assert_eq!(left, ["gen-300", "gen-400"]);
+    assert_eq!(left, ["gen-300", "gen-400", "gen-other"]);
 }
 
 /// A one-shot HTTP/1.1 server on loopback answering every request with `response`.
@@ -581,6 +784,10 @@ async fn fetch_limits() {
         serve(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nSRS".to_vec())
             .await;
     assert_eq!(fetch_body(&client, ok, 16).await.unwrap(), b"SRS");
+    for status in ["206 Partial Content", "200 OK"] {
+        let range = serve(format!("HTTP/1.1 {status}\r\nContent-Length: 3\r\nContent-Range: bytes 0-2/999\r\nConnection: close\r\n\r\nSRS").into_bytes()).await;
+        assert!(fetch_body(&client, range, 16).await.is_err(), "{status}");
+    }
     let missing =
         serve(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec())
             .await;
@@ -633,7 +840,10 @@ async fn a_generation_from_older_checks_is_checked_once() {
         std::fs::write(dir.join(file), bundled(file)).unwrap();
     }
     s.store
-        .update(|d| d.current = Some(generation.clone()))
+        .update(|d| {
+            d.current = Some(generation.clone());
+            d.files = metadata(&dir);
+        })
         .unwrap();
     assert_eq!(s.select(true, false).unwrap().0, ActiveSource::Bundled);
     s.recheck(&CancellationToken::new()).await;
@@ -655,7 +865,12 @@ async fn a_generation_from_older_checks_is_checked_once() {
         compiled(&exe, &t, &json.to_string()).await,
     )
     .unwrap();
-    s.store.update(|d| d.checks = 0).unwrap();
+    s.store
+        .update(|d| {
+            d.checks = 0;
+            d.files = metadata(&dir);
+        })
+        .unwrap();
     s.recheck(&CancellationToken::new()).await;
     assert_eq!(s.store.read(|d| d.current.clone()), None);
     assert_eq!(s.select(true, false).unwrap().0, ActiveSource::Bundled);
@@ -669,10 +884,9 @@ async fn cancelled_at_the_commit_boundary_keeps_the_last_generation() {
     let s = service(&t);
     let cancel = CancellationToken::new();
     let staging = s.root.join(STAGING);
-    std::fs::create_dir_all(&staging).unwrap();
-    std::fs::write(staging.join("fixture"), b"old").unwrap();
+    let files = copy_release(&staging);
     let first = s
-        .finish_stage(&staging, 41, Ok(BTreeMap::new()), &cancel)
+        .finish_stage(&staging, 41, Ok(files.clone()), &cancel)
         .await;
     assert_eq!(
         first,
@@ -682,22 +896,41 @@ async fn cancelled_at_the_commit_boundary_keeps_the_last_generation() {
     );
     let old = s.store.snapshot();
     cancel.cancel();
-    for staged in [Ok(BTreeMap::new()), Err(Some(RefreshFault::Storage))] {
-        std::fs::create_dir_all(&staging).unwrap();
-        std::fs::write(staging.join("fixture"), b"new").unwrap();
+    for staged in [Ok(files.clone()), Err(Some(RefreshFault::Storage))] {
+        copy_release(&staging);
         assert_eq!(
             s.finish_stage(&staging, 42, staged, &cancel).await,
             RefreshOutcome::Cancelled
         );
         assert_eq!(s.store.snapshot(), old);
         assert!(!staging.exists() && !s.root.join("gen-42").exists());
-        assert_eq!(
-            std::fs::read(s.root.join("gen-41/fixture")).unwrap(),
-            b"old"
-        );
+        assert_eq!(metadata(&s.root.join("gen-41")), files);
     }
     let reopened = service(&t);
     assert_eq!(reopened.store.snapshot(), old, "also unchanged on disk");
+}
+
+#[tokio::test]
+async fn evidence_smart_ru_must_check_files_after_validation_before_switching() {
+    let t = TempDir::new("rulesets-promote");
+    let s = service(&t);
+    let staging = s.root.join(STAGING);
+    let cancel = CancellationToken::new();
+    let files = copy_release(&staging);
+    assert!(matches!(
+        s.finish_stage(&staging, 31, Ok(files), &cancel).await,
+        RefreshOutcome::Updated { .. }
+    ));
+    let files = copy_release(&staging);
+    std::fs::write(staging.join(RULE_SETS[0].1), b"changed").unwrap();
+    assert_eq!(
+        s.finish_stage(&staging, 32, Ok(files), &cancel).await,
+        RefreshOutcome::Failed(RefreshFault::Storage)
+    );
+    assert_eq!(
+        service(&t).select(true, false).unwrap().1,
+        s.root.join("gen-31")
+    );
 }
 
 /// A cancelled request doesn't take an immediately available lock and report Fresh
@@ -711,7 +944,7 @@ async fn pre_cancel_wins_before_reading_or_fetching() {
     let before = s.store.snapshot();
     let never = async |_: &'static str| panic!("no download should start");
     assert_eq!(
-        s.refresh_with(true, 24, &cancel, never).await,
+        s.refresh_with(RefreshIntent::Forced, &cancel, never).await,
         RefreshOutcome::Cancelled
     );
     assert_eq!(before, s.store.snapshot());
@@ -727,6 +960,7 @@ fn refresh_windows_expire_at_the_boundary_and_ignore_future_timestamps() {
     }
     let d = RuleSetsDoc {
         last_check: Some(200),
+        last_check_version: CHECKS,
         last_error: Some(RefreshFault::Invalid {
             file: "fixture".into(),
         }),
@@ -734,4 +968,11 @@ fn refresh_windows_expire_at_the_boundary_and_ignore_future_timestamps() {
     };
     assert!(backing_off(&d, 201).is_some());
     assert!(backing_off(&d, 199).is_none());
+    assert!(backing_off(&d, 200 + INVALID_BACKOFF_MS).is_none());
+    let older = RuleSetsDoc {
+        last_check_version: CHECKS - 1,
+        checks: CHECKS,
+        ..d
+    };
+    assert!(backing_off(&older, 201).is_none());
 }

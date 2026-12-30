@@ -210,6 +210,7 @@ mod tests {
             settings: backend.settings.clone(),
             rules: backend.rules.clone(),
             rule_sets: backend.rule_sets.clone(),
+            notifier: backend.notifier.clone(),
             always: Arc::default(),
         };
         assert_eq!(source.snapshot().await.expect("inputs").only_listed, None);

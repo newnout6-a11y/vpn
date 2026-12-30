@@ -399,7 +399,11 @@ async fn fetch_one(client: &reqwest::Client, url: &str, family: Family) -> Resul
         let header = header_str(response.headers());
         return Err(Fault::RateLimited(retry_after(header, SystemTime::now())));
     }
-    if !status.is_success() {
+    if status != reqwest::StatusCode::OK
+        || response
+            .headers()
+            .contains_key(reqwest::header::CONTENT_RANGE)
+    {
         return Err(Fault::Status(status.as_u16()));
     }
     let body = probe_body::read(response, ECHO_LIMIT)

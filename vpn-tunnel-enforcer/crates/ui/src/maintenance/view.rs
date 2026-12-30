@@ -4,14 +4,14 @@ use vpnte_base::types::{UnixMs, Verdict};
 
 use super::ctl::{Controller, render};
 use super::model::{
-    AdapterProbe, DiagCategory, DiagItem, LeakTestView, LeakVerdict, ProbeReach, StepState,
-    SystemReport,
+    AdapterProbe, DiagCategory, DiagItem, LeakVerdict, ProbeReach, ProtectionTest, RepairStep,
+    StepState, SystemReport,
 };
 use super::rules::{self, Outcome};
-use crate::helper::{Feature, HelperLine, use_capability};
+use crate::helper::{Feature, HelperLine, Service, use_capability};
 use crate::lang::tr;
 use crate::t;
-use crate::widgets::{Badge, Button, ButtonKind, Panel, ProgressBar, Tone};
+use crate::widgets::{Badge, Button, ButtonKind, Icon, IconGlyph, Panel, ProgressBar, Tone};
 
 /// Local wall-clock time of a timestamp («14:03:27», with the date when not today).
 pub(crate) fn fmt_time(ms: UnixMs) -> String {
@@ -38,7 +38,7 @@ pub(crate) fn verdict_label(v: Verdict) -> String {
     }
 }
 
-/// A square status mark; `None` = informational, `running` = a step in progress.
+/// A check only for a confirmed result. Pending, unknown and informational rows stay distinct.
 #[component]
 pub(crate) fn Mark(verdict: Option<Verdict>, #[props(default)] running: bool) -> Element {
     let name = match (running, verdict) {
@@ -47,7 +47,11 @@ pub(crate) fn Mark(verdict: Option<Verdict>, #[props(default)] running: bool) ->
         (_, None) => "info",
     };
     rsx! {
-        span { class: "mt-mark", "data-state": name, aria_hidden: "true" }
+        span { class: "mt-mark", "data-state": name, aria_hidden: "true",
+            if !running && verdict == Some(Verdict::Ok) {
+                Icon { glyph: IconGlyph::Check }
+            }
+        }
     }
 }
 
@@ -64,6 +68,9 @@ pub(crate) fn OutcomeLine(outcome: Option<Outcome>) -> Element {
             class: "mt-outcome",
             role: "status",
             "data-verdict": Tone::from(outcome.verdict).name(),
+            if outcome.verdict == Verdict::Ok {
+                Icon { glyph: IconGlyph::Check }
+            }
             {render(&outcome)}
         }
     }
@@ -73,14 +80,42 @@ pub(crate) fn OutcomeLine(outcome: Option<Outcome>) -> Element {
 #[component]
 pub(crate) fn StatePanel(ctl: Controller) -> Element {
     let state = ctl.state.read();
-    let report = ctl.report.read();
-    let summary = rules::health_summary(state.protection.as_ref(), report.as_ref());
+    let results = ctl.results.read();
+    let stale = results.stale(&state);
+    let report = results.report.as_ref().filter(|_| !stale);
+    let test = results.test.as_ref().filter(|_| !stale);
+    let mut summary = rules::health_summary(state.protection.as_ref(), report);
+    if let Some(report) = report
+        && let Some(evidence) = &state.repair.evidence
+        && let Ok(after) = &evidence.after
+        && &after.report == report
+    {
+        summary = rules::combine(summary, rules::repair_outcome(&state.repair).verdict);
+    }
+    if let Some(test) = test {
+        let verdict = rules::protection_outcome(test).verdict;
+        summary = if report.is_some() {
+            rules::combine(summary, verdict)
+        } else {
+            verdict
+        };
+    }
+    if !stale {
+        for error in results.errors() {
+            summary = rules::combine(summary, error.verdict);
+        }
+    }
+    let title = if test.is_some() && report.is_none() && results.health_error.is_none() {
+        t!("ui.maintenance.protectionTest.title")
+    } else {
+        t!("ui.maintenance.state.title")
+    };
     let busy = ctl.busy();
     let export = state.export.clone();
     let exporting = ctl.export.running() || export.running;
     rsx! {
         Panel {
-            title: t!("ui.maintenance.state.title"),
+            title,
             id: "mt-state",
             actions: rsx! {
                 Badge { tone: Tone::from(summary), "{verdict_label(summary)}" }
@@ -127,7 +162,16 @@ pub(crate) fn StatePanel(ctl: Controller) -> Element {
                     }
                 }
             }
-            OutcomeLine { outcome: ctl.outcome.read().clone() }
+            if stale && (results.has_checks() || results.outcome.is_none()) {
+                p { class: "mt-outcome", role: "status", "data-verdict": "unknown",
+                    {t!("ui.maintenance.results.stale")}
+                }
+            } else {
+                OutcomeLine { outcome: results.outcome.clone() }
+                for error in results.errors().filter(|e| Some(*e) != results.outcome.as_ref()) {
+                    OutcomeLine { outcome: Some(error.clone()) }
+                }
+            }
         }
     }
 }
@@ -135,17 +179,84 @@ pub(crate) fn StatePanel(ctl: Controller) -> Element {
 /// «Что делает авто-починка»: a status readout, not controls (no row looks pressable).
 #[component]
 pub(crate) fn StepsPanel(ctl: Controller) -> Element {
-    let steps = ctl.state.read().repair.steps.clone();
+    let repair = ctl.state.read().repair.clone();
     let cap = use_capability();
+    let check_only = cap.as_ref().is_some_and(|c| !c.elevated);
+    let mut steps = repair.steps.clone();
+    if check_only && cap.as_ref().is_some_and(|c| c.service == Service::Missing) {
+        steps.retain(|row| !matches!(row, (RepairStep::Legacy, StepState::Idle)));
+    }
+    let waiting = repair.running && steps.iter().all(|(_, s)| *s == StepState::Pending);
+    let checking = repair.running
+        && steps.iter().all(|(step, s)| {
+            matches!(
+                s,
+                StepState::Done(_) | StepState::Disabled(_) | StepState::Unverified(_)
+            ) || (check_only && *step == RepairStep::Legacy && *s == StepState::Running)
+        });
+    let last = !repair.running && (repair.evidence.is_some() || repair.stopped.is_some());
+    let title = if last {
+        t!("ui.maintenance.repair.last")
+    } else {
+        t!("ui.maintenance.steps.title")
+    };
+    let results = ctl.results.read();
+    let summary = last.then(|| rules::repair_outcome(&repair));
+    let show_summary = last && (results.stale(&ctl.state.read()) || summary != results.outcome);
     rsx! {
-        Panel { title: t!("ui.maintenance.steps.title"), id: "mt-steps",
-            ul { class: "mt-steps",
-                for (step , state) in steps {
-                    li { key: "{step.id()}", class: "mt-step", "data-step": step.id(),
-                        StepMark { state: state.clone() }
-                        div { class: "mt-step-text",
-                            p { class: "mt-step-label", {t!(step.label_key())} }
-                            StepDetail { up_front: rules::step_up_front(step, cap.as_ref()), state }
+        Panel { title, id: "mt-steps",
+            if show_summary {
+                OutcomeLine { outcome: summary }
+            }
+            if waiting {
+                p { class: "mt-meta", role: "status", {t!("ui.maintenance.repair.measuring")} }
+            } else if checking {
+                p { class: "mt-meta", role: "status", {t!("ui.maintenance.repair.verifying")} }
+            }
+            if repair.stopped.is_none() {
+                ul { class: "mt-steps",
+                    for (step , state) in steps {
+                        li { key: "{step.id()}", class: "mt-step", "data-step": step.id(),
+                            StepMark { state: state.clone() }
+                            div { class: "mt-step-text",
+                                p { class: "mt-step-label",
+                                    if check_only && step == RepairStep::Legacy {
+                                        {t!("ui.maintenance.steps.legacyCheck")}
+                                    } else {
+                                        {t!(step.label_key())}
+                                    }
+                                }
+                                StepDetail { up_front: rules::step_up_front(step, cap.as_ref()), state }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(evidence) = &repair.evidence {
+                if let Some(delta) = rules::comparison(&repair) {
+                    details { class: "mt-report", "data-block": "comparison",
+                        summary { class: "mt-report-toggle",
+                            {t!("ui.maintenance.repair.comparison", time = fmt_time(evidence.before.report.ran_at))}
+                        }
+                        p { class: "mt-meta", {tr(&delta.summary())} }
+                        ul { class: "mt-lines",
+                            for (i, change) in delta.changes.iter().enumerate() {
+                                li { key: "{i}", class: "mt-line",
+                                    Mark { verdict: Some(change.after.unwrap_or(Verdict::NotChecked)) }
+                                    span {
+                                        {tr(&change.label)}
+                                        ": "
+                                        {verdict_label(change.before.unwrap_or(Verdict::NotChecked))}
+                                        " → "
+                                        {verdict_label(change.after.unwrap_or(Verdict::NotChecked))}
+                                    }
+                                }
+                            }
+                        }
+                        if let Ok(after) = &evidence.after {
+                            if results.report.as_ref() != Some(&after.report) {
+                                ReportBlock { report: after.report.clone() }
+                            }
                         }
                     }
                 }
@@ -163,7 +274,10 @@ fn StepMark(state: StepState) -> Element {
         StepState::Done(o) => rsx! {
             Mark { verdict: Some(rules::step_status(&o)) }
         },
-        StepState::Idle | StepState::Pending => rsx! {
+        StepState::Unverified(_) => rsx! {
+            Mark { verdict: Some(Verdict::NotChecked) }
+        },
+        StepState::Idle | StepState::Pending | StepState::Disabled(_) => rsx! {
             Mark { verdict: None }
         },
     }
@@ -174,6 +288,8 @@ fn StepMark(state: StepState) -> Element {
 #[component]
 fn StepDetail(up_front: Option<&'static str>, state: StepState) -> Element {
     let (text, tone) = match &state {
+        StepState::Unverified(reason) => (tr(reason), "unknown"),
+        StepState::Disabled(reason) => (tr(reason), "info"),
         StepState::Idle => match up_front {
             Some(key) => (t!(key), "info"),
             None => return rsx! {},
@@ -195,13 +311,33 @@ fn StepDetail(up_front: Option<&'static str>, state: StepState) -> Element {
 #[component]
 pub(crate) fn ResultsPanel(ctl: Controller) -> Element {
     let state = ctl.state.read();
-    let report = ctl.report.read().clone();
+    let results = ctl.results.read();
+    let stale = results.stale(&state);
+    let report = results.report.clone();
     let protection = state.protection.clone();
-    if protection.is_none() && report.is_none() {
+    if protection.is_none() && report.is_none() && !(stale && results.has_checks()) {
         return rsx! {};
     }
     rsx! {
         Panel { title: t!("ui.maintenance.results.title"), id: "mt-results",
+            if !stale {
+                if let Some(report) = report {
+                    ReportBlock { report }
+                }
+            } else if results.has_checks() {
+                details { class: "mt-report", "data-block": "previous",
+                    summary { class: "mt-report-toggle", {t!("ui.maintenance.results.previous")} }
+                    if let Some(report) = report {
+                        ReportBlock { report }
+                    }
+                    if let Some(test) = results.test.clone() {
+                        TestResult { test }
+                    }
+                    for error in results.errors() {
+                        OutcomeLine { outcome: Some(error.clone()) }
+                    }
+                }
+            }
             if let Some(p) = protection {
                 div { class: "mt-block", "data-block": "protection",
                     div { class: "mt-block-head",
@@ -210,24 +346,35 @@ pub(crate) fn ResultsPanel(ctl: Controller) -> Element {
                             "{verdict_label(rules::protection_verdict(&p))}"
                         }
                     }
-                    ul { class: "mt-lines",
-                        for (i , line) in rules::protection_lines(&p).into_iter().enumerate() {
-                            li { key: "{i}", class: "mt-line",
-                                Mark { verdict: Some(line.verdict) }
-                                span { {tr(&line.text)} }
+                    ProtectionLines { lines: rules::protection_lines(&p).into_iter().filter(|l| l.verdict != Verdict::Ok).collect() }
+                    details { class: "mt-report",
+                        summary { class: "mt-report-toggle", {t!("ui.maintenance.results.details")} }
+                        ProtectionLines { lines: rules::protection_lines(&p) }
+                        if let Some(at) = p.last_verified {
+                            p { class: "mt-meta swiss-mono",
+                                {t!("ui.maintenance.protection.verified", time = fmt_time(at))}
                             }
-                        }
-                    }
-                    if let Some(at) = p.last_verified {
-                        p { class: "mt-meta swiss-mono",
-                            {t!("ui.maintenance.protection.verified", time = fmt_time(at))}
                         }
                     }
                     HelperLine { feature: Feature::KillSwitch }
                 }
             }
-            if let Some(report) = report {
-                ReportBlock { report }
+        }
+    }
+}
+
+#[component]
+fn ProtectionLines(lines: Vec<rules::ProtectionLine>) -> Element {
+    if lines.is_empty() {
+        return rsx! {};
+    }
+    rsx! {
+        ul { class: "mt-lines",
+            for (i , line) in lines.iter().enumerate() {
+                li { key: "{i}", class: "mt-line",
+                    Mark { verdict: Some(line.verdict) }
+                    span { {tr(&line.text)} }
+                }
             }
         }
     }
@@ -248,12 +395,15 @@ fn ReportBlock(report: SystemReport) -> Element {
                     {t!("ui.maintenance.results.ranAt", time = fmt_time(report.ran_at))}
                 }
             }
-            if important.is_empty() {
+            if !report.identifiable() {
+                p { class: "mt-quiet", {t!("ui.maintenance.health.incomplete")} }
+            }
+            if important.is_empty() && report.identifiable() {
                 p { class: "mt-quiet", {t!("ui.maintenance.results.nothingCritical")} }
-            } else {
+            } else if !important.is_empty() {
                 ul { class: "mt-items",
-                    for item in important {
-                        ItemRow { key: "{item.id}", item }
+                    for (i, item) in important.into_iter().enumerate() {
+                        ItemRow { key: "{i}-{item.id}", item, full: false }
                     }
                 }
             }
@@ -283,8 +433,8 @@ fn CategoryGroup(category: DiagCategory, report: SystemReport) -> Element {
         section { class: "mt-group", "data-category": category.label_key(),
             h3 { class: "mt-group-title", {t!(category.label_key())} }
             ul { class: "mt-items",
-                for item in items {
-                    ItemRow { key: "{item.id}", item }
+                for (i, item) in items.into_iter().enumerate() {
+                    ItemRow { key: "{i}-{item.id}", item, full: true }
                 }
             }
         }
@@ -293,7 +443,7 @@ fn CategoryGroup(category: DiagCategory, report: SystemReport) -> Element {
 
 /// One report item: mark, label, value; notes and technical rows under it.
 #[component]
-fn ItemRow(item: DiagItem) -> Element {
+fn ItemRow(item: DiagItem, full: bool) -> Element {
     let tone = item.verdict.map_or("info", |v| Tone::from(v).name());
     rsx! {
         li { class: "mt-item", "data-id": "{item.id}", "data-state": tone,
@@ -302,11 +452,13 @@ fn ItemRow(item: DiagItem) -> Element {
                 span { class: "mt-item-label", {tr(&item.label)} }
                 span { class: "mt-item-value swiss-mono", {tr(&item.value)} }
             }
-            for (i , note) in item.notes.iter().enumerate() {
-                p { key: "n{i}", class: "mt-item-note", {tr(note)} }
-            }
-            if !item.details.is_empty() {
-                pre { class: "mt-item-details swiss-mono", {item.details.join("\n")} }
+            if full {
+                for (i , note) in item.notes.iter().enumerate() {
+                    p { key: "n{i}", class: "mt-item-note", {tr(note)} }
+                }
+                if !item.details.is_empty() {
+                    pre { class: "mt-item-details swiss-mono", {item.details.join("\n")} }
+                }
             }
         }
     }
@@ -315,35 +467,58 @@ fn ItemRow(item: DiagItem) -> Element {
 /// «Результат проверки утечек» (DiagnosticsCard's panel, re-homed): the verdict with its
 /// evidence, never a stored summary; an inconclusive run never takes the success colour.
 #[component]
-pub(crate) fn LeakPanel(test: LeakTestView) -> Element {
-    let verdict = test.verified_verdict();
-    let tone = match verdict {
-        LeakVerdict::Leak => Tone::Fail,
-        LeakVerdict::PossibleLeak => Tone::Warn,
-        LeakVerdict::Ok => Tone::Ok,
-        LeakVerdict::Inconclusive => Tone::Unknown,
+pub(crate) fn TestPanel(ctl: Controller) -> Element {
+    let results = ctl.results.read();
+    let Some(test) = results
+        .test
+        .as_ref()
+        .filter(|_| !results.stale(&ctl.state.read()))
+    else {
+        return rsx! {};
     };
+    rsx! {
+        Panel { title: t!("ui.maintenance.leak.title"), id: "mt-leak",
+            TestResult { test: test.clone() }
+        }
+    }
+}
+
+#[component]
+pub(super) fn TestResult(test: ProtectionTest) -> Element {
+    let tone = Tone::from(rules::protection_outcome(&test).verdict);
+    let route = test.route;
+    let test = test.leak;
+    let verdict = test.verified_verdict();
     let label = t!("ui.maintenance.leak.title");
     let tun_ip = test.tun_ip.clone().unwrap_or_else(|| "—".into());
     rsx! {
-        Panel { title: label.clone(), id: "mt-leak",
-            div {
-                class: "mt-leak",
-                role: "status",
-                aria_label: "{label}",
-                "data-verdict": verdict.name(),
-                "data-tone": tone.name(),
+        div {
+            class: "mt-leak",
+            role: "status",
+            aria_label: "{label}",
+            "data-verdict": verdict.name(),
+            "data-tone": tone.name(),
+            if verdict == test.verdict {
                 p { class: "mt-leak-headline", {tr(&test.headline)} }
-                if let Some(d) = &test.disagreement {
+            } else {
+                p { class: "mt-leak-headline", {t!("ui.maintenance.protectionTest.inconclusive")} }
+            }
+            p { class: "mt-leak-note", {tr(&route.message)} }
+            p { class: "mt-meta swiss-mono",
+                {t!("ui.maintenance.leak.checkedAt", time = fmt_time(test.at))}
+            }
+            details { class: "mt-report",
+                summary { class: "mt-report-toggle", {t!("ui.maintenance.results.details")} }
+                if let Some(d) = &route.detail {
                     p { class: "mt-leak-note", {tr(d)} }
                 }
-                p { class: "mt-meta swiss-mono",
-                    {t!("ui.maintenance.leak.checkedAt", time = fmt_time(test.at))}
+                if let Some(d) = &test.disagreement {
+                    p { class: "mt-leak-note", {tr(d)} }
                 }
                 p { class: "mt-meta swiss-mono", {t!("ui.maintenance.leak.tunIp", ip = tun_ip)} }
                 ul { class: "mt-lines",
                     for (i , probe) in test.adapters.iter().enumerate() {
-                        ProbeRow { key: "{i}", probe: probe.clone() }
+                        ProbeRow { key: "{i}", probe: probe.clone(), confirmed: verdict == LeakVerdict::Leak }
                     }
                 }
             }
@@ -352,14 +527,18 @@ pub(crate) fn LeakPanel(test: LeakTestView) -> Element {
 }
 
 #[component]
-fn ProbeRow(probe: AdapterProbe) -> Element {
+fn ProbeRow(probe: AdapterProbe, confirmed: bool) -> Element {
     let local = probe
         .local
         .clone()
         .unwrap_or_else(|| t!("ui.maintenance.leak.noIp"));
     let (verdict, text) = match &probe.reach {
         ProbeReach::Reached { public_ip } => (
-            Verdict::Fail,
+            if confirmed {
+                Verdict::Fail
+            } else {
+                Verdict::Warn
+            },
             t!("ui.maintenance.leak.reached", ip = public_ip.clone()),
         ),
         ProbeReach::NotReached { curl_exit } => (

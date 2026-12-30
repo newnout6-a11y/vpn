@@ -1,15 +1,88 @@
 //! A diagnostic can only describe the network and the run on which it began.
 //! Observe existing watches; this never holds the lifecycle lane while probing.
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use vpnte_base::{AppError, AppResult};
+use vpnte_core::settings::Settings;
 use vpnte_tunnel::api::{CaptureKind, TunStatus};
 use vpnte_tunnel::fsm::TunnelSnapshot;
 use vpnte_tunnel::lifecycle::SessionView;
 
 use super::refused;
-use crate::services::TunnelOps;
+use crate::services::{Backend, TunnelOps};
 use crate::support::changed_opt;
+
+/// Exclude presentation and notification preferences. Navigation can
+/// persist an expanded group while diagnostics are still running.
+pub(super) fn check_settings(mut s: Settings) -> Settings {
+    s.ui = Default::default();
+    s.locale = None;
+    s.advanced_mode = false;
+    s.active_theme_id.clear();
+    s.notifications = Default::default();
+    s.desktop_notifications = false;
+    s.minimize_to_tray = false;
+    s.autostart = false;
+    s
+}
+
+/// Read by revision: changing a route and changing it back can also
+/// invalidate a measurement. In-memory ping updates are not profile edits.
+pub(super) struct Inputs<'a> {
+    backend: &'a Backend,
+    settings: watch::Receiver<u64>,
+    generation: u64,
+    config: Settings,
+    profiles: Option<broadcast::Receiver<vpnte_servers::store::ServersEvent>>,
+}
+
+impl<'a> Inputs<'a> {
+    pub fn begin(backend: &'a Backend) -> Self {
+        let settings = backend.settings.subscribe();
+        let generation = *settings.borrow();
+        let config = check_settings(backend.settings.snapshot());
+        let profiles = (config.connection_mode == vpnte_core::settings::ConnectionMode::DirectVpn)
+            .then(|| backend.servers.subscribe());
+        Self {
+            backend,
+            settings,
+            generation,
+            config,
+            profiles,
+        }
+    }
+
+    pub fn current(&mut self) -> AppResult<()> {
+        use vpnte_servers::store::ServersEvent;
+        let stale = || refused("app.maintenance.inputsChanged");
+        if self.settings.has_changed().unwrap_or(true) {
+            let next = *self.settings.borrow_and_update();
+            // More than one write may have changed the route and changed
+            // it back. A matching snapshot alone cannot rule that out.
+            if next != self.generation.wrapping_add(1)
+                || check_settings(self.backend.settings.snapshot()) != self.config
+                || self.settings.has_changed().unwrap_or(true)
+            {
+                return Err(stale());
+            }
+            self.generation = next;
+        }
+        if let Some(events) = &mut self.profiles {
+            loop {
+                match events.try_recv() {
+                    Err(broadcast::error::TryRecvError::Empty) => break,
+                    Ok(
+                        ServersEvent::Ping(_)
+                        | ServersEvent::RefreshStarted(_)
+                        | ServersEvent::RefreshFinished(_),
+                    ) => {}
+                    _ => return Err(stale()),
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 /// The dashboard and tray share the same run observer as Maintenance. Their
 /// adapter watch has its own debounce and supplies the matching cancellation token.
@@ -127,7 +200,7 @@ impl<'a> Observation<'a> {
 // Runtime warnings or progress ticks are not a session change. Local native
 // generation includes in-place switches. A remote run has no native generation:
 // compare its actual endpoints and check the lifecycle and pipe watches above.
-fn same_run(before: &TunStatus, now: &TunStatus) -> bool {
+pub(super) fn same_run(before: &TunStatus, now: &TunStatus) -> bool {
     before.running == now.running
         && before.native_session == now.native_session
         && before.started_at == now.started_at

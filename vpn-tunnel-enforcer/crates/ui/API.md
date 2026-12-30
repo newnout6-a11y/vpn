@@ -147,10 +147,11 @@ fn App() -> Element {
 ```
 An unregistered page shows a neutral placeholder; a page whose render fails shows «Не удалось
 показать страницу.» with «Повторить» while the shell stays usable. `Page::Maintenance` is reachable
-only while `advanced` is true; switching it off leaves Maintenance for the Dashboard and unmounts it
-(the next visit starts fresh). `TrafficHistory` and `Logs` are mounted only while current; every other
-page stays mounted (hidden) after its first visit. The title-strip clock runs only while the window
-is visible.
+only while `advanced` is true; switching it off leaves Maintenance for the Dashboard and unmounts it.
+`TrafficHistory` and `Logs` are mounted only while current; every other page stays mounted (hidden)
+after its first visit. Completed maintenance results, traffic search and log selections survive
+remounts in window memory, not in preferences. A technical line is restored only if its source,
+offset and content still match. The title-strip clock runs only while the window is visible.
 
 ## Frame: `assets`, `lang`, `theme`, `launch`, `hooks`
 
@@ -948,9 +949,13 @@ pub trait MaintenanceApi: 'static {     // root component MaintenancePage
     async fn retry_secrets_import(&self) -> AppResult<SecretsImport>;
     async fn set_aside_corrupt(&self, id: String) -> AppResult<()>;   // <name>.corrupt-<unix>.json, start empty
 }
-pub struct MaintenanceState { tunnel: TunnelPhase, protection: Option<ProtectionView>, repair: RepairView,
+pub struct MaintenanceState { tunnel: TunnelPhase, revision: u64, protection: Option<ProtectionView>, repair: RepairView,
     capture: CaptureView, fault: Option<FaultView>, export: ExportView, legacy: LegacyView,
     network: NetworkView /* { running, last: Option<NetCheckView> } */ }
+pub struct RepairView { running: bool, stopped: Option<Msg>, steps: Vec<(RepairStep, StepState)>,
+    evidence: Option<Arc<RepairEvidence>> }
+pub struct RepairEvidence { before: HealthSample, after: Result<HealthSample, Msg> }
+pub struct HealthSample { report: SystemReport, protection: ProtectionView }
 pub struct NetCheckView { at, via_session: bool, verdict: Verdict /* the result's colour */,
     steps: Vec<NetStepView>, modes: Vec<vpnte_view::netmode::NetMode>, headline: Msg, advice: Vec<Msg> }
 pub struct NetStepView { kind: NetStepKind /* Dns Tcp Tls Bytes Udp Servers DnsCapture */, verdict: Verdict, detail: Msg }
@@ -978,9 +983,14 @@ false` disables «restart» up front, the first warning says why),
 
 App duties: `system_report` = the probes system report mapped to `DiagItem`; `verify_protection` =
 the protection `status()` read-back (filters, BFE, `INetFwPolicy2` profiles); `repair` =
-`lifecycle.maintenance(…)`: reset of our filters (persistent ones only if the level is not strict),
-legacy cleanup again, engine orphan sweep — a failure maps to `StepOutcome::failed(msg)`, a refusal to
-`blocked(msg)`; `export_diagnostics` = Save dialog («Сохранить диагностику», Desktop,
+an independent task that measures before and after guarded work on our idle filters, confirmed legacy
+leftovers, orphaned engine images and damaged managed Smart RU lists. A failure maps to
+`StepOutcome::failed(msg)`, a refusal to `blocked(msg)`. A standard client only checks legacy
+settings through the service. `StepState::Unverified(msg)` prevents a successful verdict, unlike
+an intentionally disabled Smart RU step. Only `Ok` draws a checkmark. The comparison uses `(category, id)`, not
+labels or position. Missing or duplicate observations are not proof of a fix. A new network, session
+or relevant configuration revision retires old readings from the current badge. Technical detail
+stays available in the expanded report. `export_diagnostics` = Save dialog («Сохранить диагностику», Desktop,
 `vpn-tunnel-enforcer-diagnostics-<ISO with ':' and '.' as '-'>.zip`) + the forensics export with progress
 in `state.export`, plus (p-noadmin-ui, `vpnte-app` `api_maintenance::extras`) the event journal
 `events.1.jsonl` / `events.jsonl` and, while the helper service is installed, this user's

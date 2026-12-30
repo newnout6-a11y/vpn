@@ -8,7 +8,7 @@ use crate::ip_monitor::IpEvidence;
 use crate::leak::self_test::{self, SelfTestResult, SelfTestVerdict};
 
 /// `proxy`: the configured upstream only (never a free-form target, B-LC-5). `reachable` is
-/// the TCP probe result (`None` = not probed); `foreign` names another VPN's tunnel.
+/// the HTTPS probe result (`None` = inconclusive); `foreign` names another VPN's tunnel.
 pub fn proxy_item(
     mode: &Mode,
     tunnel_up: bool,
@@ -24,16 +24,19 @@ pub fn proxy_item(
                 "directVpnOff"
             }))
         }
+        Mode::Unavailable => CheckItem::new("proxy", CheckStatus::NotChecked, key("unknown")),
         Mode::LocalProxy {
             upstream: Some(addr),
         } => {
-            let value = Msg::new("probes.leak.check.value.text").arg("text", addr);
+            let value = Msg::new("probes.leak.check.value.text").arg("text", addr.label());
             match reachable {
                 Some(true) => CheckItem::new("proxy", CheckStatus::Ok, value).detail(key("open")),
                 Some(false) => {
                     CheckItem::new("proxy", CheckStatus::Fail, value).detail(key("closed"))
                 }
-                None => CheckItem::new("proxy", CheckStatus::NotChecked, value),
+                None => {
+                    CheckItem::new("proxy", CheckStatus::NotChecked, value).detail(key("unknown"))
+                }
             }
         }
         Mode::LocalProxy { upstream: None } => match foreign {

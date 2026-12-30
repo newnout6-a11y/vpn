@@ -1,4 +1,4 @@
-//! Runtime items: Windows services the tunnel needs, the engine's and the app's own logs.
+//! Runtime items: Windows services the tunnel needs, the app's own log. The session log is read once by the leak check.
 use vpnte_base::Msg;
 use vpnte_base::types::Verdict;
 
@@ -38,7 +38,13 @@ pub fn service_items(core: &[ServiceRow], other: &[ServiceRow]) -> [CheckItem; 2
         .iter()
         .filter(|s| !s.present || s.running == Some(false))
         .count();
-    let unknown = core.iter().any(|s| s.present && s.running.is_none());
+    let unknown = core.iter().any(|s| s.present && s.running.is_none())
+        || CORE_SERVICES.iter().any(|name| {
+            core.iter()
+                .filter(|s| s.name.eq_ignore_ascii_case(name))
+                .count()
+                != 1
+        });
     let core_verdict = match (down, unknown) {
         (0, false) => Verdict::Ok,
         (0, true) => Verdict::NotChecked,
@@ -49,6 +55,17 @@ pub fn service_items(core: &[ServiceRow], other: &[ServiceRow]) -> [CheckItem; 2
         .iter()
         .filter(|s| !s.present || s.start == ServiceStart::Disabled)
         .count();
+    let other_verdict = if bad > 0 {
+        Verdict::Warn
+    } else if other.is_empty()
+        || other
+            .iter()
+            .any(|s| s.start == ServiceStart::Unknown || s.running.is_none())
+    {
+        Verdict::NotChecked
+    } else {
+        Verdict::Ok
+    };
     [
         CheckItem::new(
             "services-core",
@@ -64,55 +81,13 @@ pub fn service_items(core: &[ServiceRow], other: &[ServiceRow]) -> [CheckItem; 2
             "services",
             Category::Windows,
             "probes.diag.services.label",
-            Some(if bad == 0 { Verdict::Ok } else { Verdict::Warn }),
+            Some(other_verdict),
             Msg::new("probes.diag.services.value")
                 .arg("bad", bad)
                 .arg("total", other.len()),
         )
         .details(other.iter().map(service_row).collect(), 20),
     ]
-}
-
-/// Engine log lines that report a problem: the leak check's definition of a real error, so both
-/// checks call the same lines routine (owner logs O-3).
-pub fn engine_errors<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
-    lines
-        .into_iter()
-        .filter(|l| crate::leak::check::is_real_error(l))
-        .collect()
-}
-
-fn last_redacted(lines: &[&str], n: usize, cut: usize) -> Vec<String> {
-    let start = lines.len().saturating_sub(n);
-    lines[start..]
-        .iter()
-        .map(|l| vpnte_core::redact::for_log(&l.chars().take(cut).collect::<String>()).into_owned())
-        .collect()
-}
-
-/// `tun-log`: errors of the current engine session. A warning only while the TUN runs; with the
-/// TUN stopped the lines are history and say nothing about the current route.
-pub fn tun_log_item(lines: &[String], tun_running: bool) -> CheckItem {
-    let errors = engine_errors(lines.iter().map(String::as_str));
-    let (verdict, value) = match (tun_running, errors.len()) {
-        (true, 0) => (Some(Verdict::Ok), Msg::new("probes.diag.tunLog.clean")),
-        (true, n) => (
-            Some(Verdict::Warn),
-            Msg::new("probes.diag.tunLog.errors").arg("count", n),
-        ),
-        (false, n) => (
-            None,
-            Msg::new("probes.diag.tunLog.historical").arg("count", n),
-        ),
-    };
-    CheckItem::new(
-        "tun-log",
-        Category::Logs,
-        "probes.diag.tunLog.label",
-        verdict,
-        value,
-    )
-    .details(last_redacted(&errors, 8, 400), 8)
 }
 
 /// Window in which an app warning counts as current.

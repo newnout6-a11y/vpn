@@ -6,7 +6,7 @@
       "sweep": {
         "stopped": "Leftover engine processes stopped: {{count}}",
         "survived": "Could not stop leftover engine processes: {{count}}",
-        "unknown": "Could not check engine processes: {{count}}"
+        "unknown": "Processes whose ownership could not be confirmed: {{count}}. Left untouched."
       }
     },
     "icmp": {

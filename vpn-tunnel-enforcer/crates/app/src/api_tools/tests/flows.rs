@@ -420,8 +420,7 @@ fn dead_port() -> u16 {
 }
 
 /// NOADMIN §2: a Soft session whose mixed inbound is unknown cannot show the VPN exit, so the
-/// self-test is inconclusive, never a leak (only loopback is dialled: the direct echo meets a
-/// dead `mixed-direct-in`).
+/// self-test is inconclusive, never a leak. Never dial a reference through a stale session.
 #[tokio::test]
 async fn a_soft_session_without_its_inbound_is_inconclusive() {
     let (_dir, tunnel, shared) = shared("tools-soft-routing");
@@ -447,8 +446,29 @@ async fn a_soft_session_without_its_inbound_is_inconclusive() {
         .await
         .expect("report");
     assert_eq!(report.verdict, RoutingVerdict::Inconclusive);
-    assert_eq!(report.message.key, "probes.routing.inconclusive");
+    assert_eq!(report.message.key, "app.maintenance.route.proxyUnknown");
     assert_eq!(report.vpn_ip, None);
+    assert_eq!(report.direct_ip, None);
+}
+
+/// An excluded process is a bad witness even if the saved setting has changed.
+#[tokio::test]
+async fn an_excluded_observer_does_not_call_the_expected_direct_exit_a_leak() {
+    let (_dir, tunnel, shared) = shared("tools-only-listed");
+    tunnel.status.send_replace(TunStatus {
+        listed_only: Some(true),
+        ..running(CaptureKind::Tun)
+    });
+    let result = Availability(shared)
+        .routing_test(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(result.verdict, RoutingVerdict::Inconclusive);
+    assert_eq!(result.message.key, "app.maintenance.route.listedOnly");
+    assert_eq!(
+        (result.direct_ip, result.vpn_ip, result.ru_ip),
+        (None, None, None)
+    );
 }
 
 /// p-uiperf: percent frames (20 in a second) reach the page paced: pushes at least 500 ms

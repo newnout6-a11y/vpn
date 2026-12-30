@@ -31,7 +31,7 @@ fn is_electron_install(exe: &Path) -> bool {
 
 /// An old Electron instance other than us is running (or the process list is unreadable, or
 /// a candidate's image cannot be read: then the cleanup waits for a later start).
-pub(crate) fn old_app_running() -> bool {
+pub fn old_app_running() -> bool {
     let Ok(pids) = process::pids_named(OLD_APP_EXE) else {
         return true;
     };

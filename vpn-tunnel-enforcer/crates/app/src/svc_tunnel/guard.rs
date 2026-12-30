@@ -384,12 +384,28 @@ impl Guard {
         Ok(p.remove_exception(id, &|s| self.persist(s))?)
     }
 
+    /// Policy can change while Maintenance waits for the lane. Check both
+    /// saved levels again, then let the actual WFP owner make the final decision.
+    pub fn repair_filters(&self, expected: KillSwitchLevel) -> AppResult<RemoveReport> {
+        let _change = self.changes.lock();
+        if expected == KillSwitchLevel::Strict
+            || self.doc.read(|d| d.settings.level) != expected
+            || self.settings.read(|s| s.kill_switch) != expected
+        {
+            return Err(wfp::ProtectionError::RepairRefused.into());
+        }
+        if let Some(remote) = self.service() {
+            return remote.cleanup(wfp::FilterCleanup::RepairIdle { expected });
+        }
+        Ok(self.wfp()?.repair_idle(expected)?)
+    }
+
     /// Removes every filter of ours (outside a session: `Conflict` during one). An "Always" in
     /// force goes off with its filters; the saved level follows what now holds.
     pub fn release(&self) -> AppResult<RemoveReport> {
         let _change = self.changes.lock();
         if let Some(remote) = self.service() {
-            let report = remote.cleanup()?;
+            let report = remote.cleanup(wfp::FilterCleanup::Manual)?;
             let level = remote.protection_status()?.level;
             if self.doc.read(|d| d.settings.level) != level {
                 let mut next = self.doc.read(|d| d.settings.clone());

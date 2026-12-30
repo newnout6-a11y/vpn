@@ -92,15 +92,25 @@ fn protection_read_back_is_mapped_honestly() {
         &machine(Some(true)),
     );
     assert_eq!(view.kill_switch, KillSwitchState::Engaged);
-    assert_eq!((view.dynamic_filters, view.persistent_filters), (7, 0));
-    assert!(view.bfe_running, "BFE falls back to the service read");
+    assert_eq!(
+        (view.dynamic_filters, view.persistent_filters),
+        (Some(7), Some(0))
+    );
+    assert_eq!(
+        view.bfe_running,
+        Some(true),
+        "BFE falls back to the service read"
+    );
     assert!(view.leak_protection_active);
     assert_eq!(view.last_verified, Some(42));
-    assert_eq!(view.firewall_blocks.len(), 1);
-    assert_eq!(view.firewall_blocks[0].profile, FwProfile::Public);
-    assert!(view.firewall_blocks[0].active);
+    let blocks = view.firewall_blocks.unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].profile, FwProfile::Public);
+    assert!(blocks[0].active);
 
     let unread = from_status(&status(WfpState::Off, None, Some(0)), &machine(Some(true)));
+    assert_eq!(unread.dynamic_filters, None);
+    assert_eq!(unread.last_verified, None);
     assert_eq!(
         unread.kill_switch,
         KillSwitchState::Failed(Msg::new("app.maintenance.protection.unreadable"))
@@ -113,10 +123,26 @@ fn protection_read_back_is_mapped_honestly() {
         view.kill_switch,
         KillSwitchState::Failed(ProtectionError::AccessDenied.msg())
     );
-    assert!(
-        !view.bfe_running,
-        "an unread BFE state is never shown as running"
+    assert_eq!(
+        view.bfe_running, None,
+        "an unread BFE state is not a stopped service"
     );
+    failed.bfe_running = Some(true);
+    assert_eq!(
+        from_status(&failed, &machine(Some(false))).bfe_running,
+        None
+    );
+    let mut stale = status(WfpState::Engaged, Some(0), Some(0));
+    let view = from_status(&stale, &machine(Some(true)));
+    assert!(matches!(view.kill_switch, KillSwitchState::Failed(_)));
+    assert!(!view.leak_protection_active && view.last_verified.is_none());
+    stale.dynamic_filters = Some(3);
+    stale.bfe_running = Some(false);
+    stale.windows_firewall_outbound_block = Some(Vec::new());
+    let view = from_status(&stale, &machine(Some(true)));
+    assert!(matches!(view.kill_switch, KillSwitchState::Failed(_)));
+    assert_eq!((view.bfe_running, view.firewall_blocks), (None, None));
+    assert!(!view.leak_protection_active && view.last_verified.is_none());
 }
 
 /// NOADMIN §0, p-noadmin-ui: without the service and unelevated there are no filters of ours;
@@ -128,9 +154,12 @@ fn unelevated_protection_says_it_acts_through_the_proxy() {
     assert_eq!(view.kill_switch, KillSwitchState::ProxyOnly);
     assert_eq!(view.last_verified, None);
     assert!(!view.leak_protection_active);
-    assert!(view.bfe_running);
-    assert_eq!(view.firewall_blocks.len(), 1);
-    assert!(!unelevated(KillSwitchLevel::Off, &machine(None)).bfe_running);
+    assert_eq!(view.bfe_running, Some(true));
+    assert_eq!(view.firewall_blocks.unwrap().len(), 1);
+    assert_eq!(
+        unelevated(KillSwitchLevel::Off, &machine(None)).bfe_running,
+        None
+    );
 }
 
 /// AT-03-007 (each step reported on its own). Repair step 1: nothing to remove, removed
@@ -142,22 +171,47 @@ fn filter_step_outcomes() {
         sublayer: false,
         provider: false,
     };
-    assert_eq!(filters_outcome(Ok(none)), StepOutcome::done(Vec::new()));
-    let some = filters_outcome(Ok(RemoveReport {
-        filters: 6,
-        sublayer: true,
-        provider: true,
-    }));
+    assert_eq!(
+        filters_outcome(0, Ok(none), Some(0)),
+        StepOutcome::done(Vec::new())
+    );
+    let removed = RemoveReport { filters: 6, ..none };
+    for (count, receipt, after) in [
+        (6, none, Some(0)),
+        (7, removed, Some(0)),
+        (6, removed, None),
+        (6, removed, Some(1)),
+        (
+            6,
+            RemoveReport {
+                provider: true,
+                ..removed
+            },
+            Some(0),
+        ),
+        (
+            6,
+            RemoveReport {
+                sublayer: true,
+                ..removed
+            },
+            Some(0),
+        ),
+    ] {
+        let outcome = filters_outcome(count, Ok(receipt), after);
+        assert!(!outcome.success && !outcome.blocked);
+    }
+    let some = filters_outcome(6, Ok(removed), Some(0));
     assert!(some.success && !some.blocked);
     assert_eq!(
         some.message,
         Some(Msg::new("app.maintenance.repair.filtersRemoved").arg("count", 6))
     );
-    let denied = filters_outcome(Err(crate::svc_core::needs_admin()));
+    let denied = filters_outcome(6, Err(crate::svc_core::needs_admin()), None);
     assert!(denied.blocked && !denied.success);
     assert_eq!(denied.message, Some(Msg::new("app.base.needsAdmin")));
-    assert!(filters_outcome(Err(AppError::new(ErrorKind::Conflict))).blocked);
-    let broken = filters_outcome(Err(AppError::new(ErrorKind::Internal)));
+    assert!(filters_outcome(6, Err(AppError::new(ErrorKind::Conflict)), None).blocked);
+    let broken = filters_outcome(6, Err(AppError::new(ErrorKind::Internal)), None);
     assert!(!broken.success && !broken.blocked);
 }
 
@@ -174,6 +228,12 @@ fn record(step: StepId, outcome: Outcome, changed: bool) -> StepRecord {
 /// refusals, a failed step fails the row with the cleanup's own summary.
 #[test]
 fn legacy_step_outcomes() {
+    assert!(!legacy_outcome(Ok(Run::Finished(CleanupReport::default()))).success);
+    let skipped = CleanupReport {
+        steps: vec![record(StepId::Tasks, Outcome::Skipped, false)],
+        ..CleanupReport::default()
+    };
+    assert!(legacy_outcome(Ok(Run::Finished(skipped))).blocked);
     assert!(legacy_outcome(Ok(Run::Deferred)).blocked);
     let denied = legacy_outcome(Err(AppError::msg(
         ErrorKind::Permission,
@@ -316,6 +376,7 @@ fn leak_evidence_becomes_the_panel() {
             },
         ],
         inspection_complete: true,
+        cross_checked: true,
         services_disagree: Some(Disagreement {
             other_service_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 4)),
             default_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)),
@@ -447,40 +508,50 @@ fn system_report_rows_are_kept() {
                 Msg::new("y"),
             )
             .note(Msg::new("z")),
+            CheckItem::new(
+                "new-route",
+                Category::Routing,
+                "probes.diag.x",
+                Some(Verdict::Fail),
+                Msg::new("probes.leak.check.value.ip").arg("ip", "198.51.100.2"),
+            )
+            .note(Msg::new("probes.leak.check.ipv4.realIp")),
         ],
     };
     let view = crate::api_maintenance::report::to_view(report);
     assert_eq!(view.ran_at, 5);
-    assert_eq!(view.items.len(), 2);
+    assert_eq!(view.items.len(), 3);
     assert_eq!(view.items[0].category, DiagCategory::Network);
     assert_eq!(view.items[0].verdict, Some(Verdict::Ok));
     assert_eq!(view.items[1].category, DiagCategory::Routing);
     assert_eq!(view.items[1].notes, vec![Msg::new("z")]);
+    assert_eq!(view.items[2].value.key, "probes.leak.check.ipv4.realIp");
+    assert_eq!(
+        view.items[2].notes,
+        vec![Msg::new("probes.leak.check.value.ip").arg("ip", "198.51.100.2")]
+    );
 }
 
-/// The sweep looks under the folders the engines are launched from, each folder once.
+/// Only the exact images on either side of an update are eligible for a sweep.
 #[test]
-fn engine_sweep_covers_each_engine_folder_once() {
-    use crate::api_maintenance::repair::engine_dirs;
+fn engine_sweep_covers_each_engine_image_once() {
+    use crate::api_maintenance::repair::engine_images;
     use crate::services::Engines;
     let together = Engines {
         singbox: PathBuf::from(r"C:\App\resources\sing-box.exe"),
         xray: PathBuf::from(r"C:\App\resources\xray.exe"),
     };
     assert_eq!(
-        engine_dirs(&together),
-        vec![PathBuf::from(r"C:\App\resources")]
+        engine_images(&together, &together),
+        vec![together.singbox.clone(), together.xray.clone()]
     );
     let apart = Engines {
         singbox: PathBuf::from(r"C:\App\resources\sing-box.exe"),
         xray: PathBuf::from(r"D:\Engines\xray.exe"),
     };
     assert_eq!(
-        engine_dirs(&apart),
-        vec![
-            PathBuf::from(r"C:\App\resources"),
-            PathBuf::from(r"D:\Engines")
-        ]
+        engine_images(&together, &apart),
+        vec![together.singbox, together.xray, apart.xray]
     );
 }
 

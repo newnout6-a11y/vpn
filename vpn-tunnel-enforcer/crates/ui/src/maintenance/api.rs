@@ -29,7 +29,8 @@ pub trait MaintenanceApi: 'static {
     /// [`super::RepairStep::ALL`] in order, each independent of the others' outcome. It must run
     /// in its own task: dropping the returned future (the page went away) must not stop it
     /// between two privileged steps. Progress and outcomes go to [`MaintenanceState::repair`];
-    /// the future resolves after the last step with the final view (the value published last).
+    /// a fresh baseline is required before mutations, and a separate full re-check follows the
+    /// last step. The final view includes both (or why the re-check could not be completed).
     async fn repair(&self) -> AppResult<RepairView>;
 
     /// The leak self-test (physical-adapter probes, IP cross-check).

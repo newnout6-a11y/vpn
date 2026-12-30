@@ -25,7 +25,7 @@ use vpnte_tunnel::lifecycle::{
     SwitchReq,
 };
 use vpnte_tunnel::runtime::{EngineExes, EngineStarts};
-use vpnte_winnet::wfp::{ExceptionKind, KillSwitchException, RemoveReport, Toggles};
+use vpnte_winnet::wfp::{ExceptionKind, FilterCleanup, KillSwitchException, RemoveReport, Toggles};
 
 use super::guard::Guard;
 use super::{TunnelService, decide, probe};
@@ -292,11 +292,8 @@ impl TunnelOps for TunnelService {
         self.runtime.status()
     }
 
-    async fn repair_engines(
-        &self,
-        sweep: crate::services::SweepEngines,
-    ) -> AppResult<vpnte_winnet::process::SweepReport> {
-        self.lifecycle.commit_while_idle(sweep).await?
+    async fn repair_idle(&self, job: crate::services::IdleRepair) -> AppResult<()> {
+        self.lifecycle.commit_while_idle(job).await?
     }
 
     async fn kill_switch(&self) -> KillSwitchStatus {
@@ -398,12 +395,37 @@ impl TunnelOps for TunnelService {
         self.guarded(move |g| g.remove_exception(&id)).await
     }
 
-    async fn release_kill_switch(&self) -> AppResult<RemoveReport> {
+    async fn cleanup_filters(&self, mode: FilterCleanup) -> AppResult<RemoveReport> {
         if !self.tun_available() {
             return Err(needs_admin());
         }
-        // An escape hatch: with the lane held, allowed in blocked / unknown / error states.
         let guard = self.guard.clone();
+        if let FilterCleanup::RepairIdle { expected } = mode {
+            let status = self.runtime.status();
+            let session = self.lifecycle.session();
+            let snapshot = self.lifecycle.snapshot();
+            let pause = self.lifecycle.kill_switch();
+            return self
+                .lifecycle
+                .commit_while_idle(move || {
+                    let s = status.borrow().clone();
+                    let fsm = snapshot.borrow().clone();
+                    if s.running
+                        || s.pid.is_some()
+                        || s.session.is_some()
+                        || session.borrow().is_some()
+                        || pause.borrow().pause.is_some()
+                        || fsm.transition.is_some()
+                        || fsm.pid.is_some()
+                        || fsm.state != vpnte_tunnel::fsm::TunnelState::Disconnected
+                    {
+                        return Err(vpnte_winnet::wfp::ProtectionError::SessionActive.into());
+                    }
+                    guard.repair_filters(expected)
+                })
+                .await?;
+        }
+        // The manual escape hatch alone works in blocked / unknown / error states.
         self.lifecycle
             .maintenance(move || async move {
                 tokio::task::spawn_blocking(move || guard.release())
@@ -470,6 +492,10 @@ impl TunnelOps for TunnelService {
     fn service_protocol(&self) -> Option<u32> {
         let remote = self.runtime.remote();
         remote.installed().then(|| remote.protocol()).flatten()
+    }
+
+    async fn service_legacy_inventory(&self) -> Option<bool> {
+        self.runtime.remote().legacy_inventory().await
     }
 
     fn service_rule_sets(&self) -> Option<vpnte_service::proto::RuleSetsWire> {

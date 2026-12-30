@@ -45,7 +45,7 @@ impl KillSwitch for Arc<Slow> {
         broadcast::channel(1).1
     }
 
-    async fn cleanup(&self) -> AppResult<RemoveReport> {
+    async fn cleanup(&self, _mode: FilterCleanup) -> AppResult<RemoveReport> {
         Ok(RemoveReport::default())
     }
 

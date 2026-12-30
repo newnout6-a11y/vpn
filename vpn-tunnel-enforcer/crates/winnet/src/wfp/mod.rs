@@ -34,8 +34,8 @@ pub use engine::{Engine, Lifetime, ProviderInfo, SublayerInfo, WfpError};
 pub use filters::{FilterInfo, ListQuery, app_id};
 pub use fwpolicy::{FwProfile, FwProfileBlock, outbound_block_profiles, tun_inbound_blocked};
 pub use model::{
-    Conn, EnginePaths, ExceptionKind, ExceptionTarget, KillSwitchException, KillSwitchState,
-    ProtectionError, ProtectionSettings, ProtectionStatus, Toggles, Unconfirmed,
+    Conn, EnginePaths, ExceptionKind, ExceptionTarget, FilterCleanup, KillSwitchException,
+    KillSwitchState, ProtectionError, ProtectionSettings, ProtectionStatus, Toggles, Unconfirmed,
 };
 pub use protection::{Owner, Persist, Protection, WATCHDOG_PERIOD, remove_all};
 pub use spec::{Action, AppId, Cond, FilterSpec, Layer};
@@ -94,6 +94,8 @@ mod tests {
                 vpnte_base::ErrorKind::Internal,
             ))),
             ProtectionError::SessionActive,
+            ProtectionError::RepairRefused,
+            ProtectionError::CleanupUnverified,
             ProtectionError::Unconfirmed(Unconfirmed::Level),
             ProtectionError::Unconfirmed(Unconfirmed::Exceptions),
         ];

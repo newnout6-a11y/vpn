@@ -12,9 +12,9 @@ use super::{Category, CheckItem};
 pub use network::{
     ProxyState, adapter_items, client_items, dns_item, proxy_item, routes_item, system_proxy_rows,
 };
-pub use runtime::{CORE_SERVICES, OTHER_SERVICES, app_log_item, service_items, tun_log_item};
 #[cfg(test)]
-pub use runtime::{FRESH_PROBLEM_MS, engine_errors};
+pub use runtime::FRESH_PROBLEM_MS;
+pub use runtime::{CORE_SERVICES, OTHER_SERVICES, app_log_item, service_items};
 
 pub(super) use proxy::snapshot_proxies;
 pub use proxy::strip_userinfo;
@@ -55,33 +55,28 @@ pub fn settings_item(summary: Msg, rows: Vec<String>) -> CheckItem {
     .details(rows, 24)
 }
 
-/// `runtime-tun-status`: `Ok` while our TUN runs, informational when it is stopped.
+/// The runtime's state is context, not an independent measurement of traffic.
 pub fn tun_item(running: bool, upstream: Option<&str>) -> CheckItem {
-    let (verdict, value) = match running {
-        true => (
-            Some(Verdict::Ok),
-            Msg::new("probes.diag.tun.running").arg("upstream", upstream.unwrap_or("-")),
-        ),
-        false => (None, Msg::new("probes.diag.tun.stopped")),
+    let value = match running {
+        true => Msg::new("probes.diag.tun.running").arg("upstream", upstream.unwrap_or("-")),
+        false => Msg::new("probes.diag.tun.stopped"),
     };
     CheckItem::new(
         "runtime-tun-status",
         Category::Tun,
         "probes.diag.tun.label",
-        verdict,
+        None,
         value,
     )
 }
 
-/// `binaries`: every bundled engine file present (sizes) plus each engine's version (or why it
-/// could not be read; `None` = not run because the file is missing).
-pub fn binaries_item(
-    files: &[(&str, Option<u64>)],
-    versions: &[(&str, Option<String>)],
-) -> CheckItem {
+type VersionCheck<'a> = (&'a str, Option<Result<String, String>>);
+
+/// Verify engines and sidecars, not just presence (`None` = missing executable).
+pub fn binaries_item(files: &[(&str, Option<u64>)], versions: &[VersionCheck<'_>]) -> CheckItem {
     let missing: Vec<&str> = files
         .iter()
-        .filter(|(_, s)| s.is_none())
+        .filter(|(_, s)| matches!(s, None | Some(0)))
         .map(|(n, _)| *n)
         .collect();
     let mut rows: Vec<String> = files
@@ -91,12 +86,15 @@ pub fn binaries_item(
             None => format!("{name}: missing"),
         })
         .collect();
-    rows.extend(
-        versions
-            .iter()
-            .map(|(name, v)| format!("{name} version: {}", v.as_deref().unwrap_or("not run"))),
-    );
+    rows.extend(versions.iter().map(|(name, v)| match v {
+        Some(Ok(version)) => format!("{name} version: {version}"),
+        Some(Err(reason)) => format!("{name} check failed: {reason}"),
+        None => format!("{name} version: not run"),
+    }));
     let (verdict, value) = match missing.is_empty() {
+        true if versions.is_empty() || versions.iter().any(|(_, v)| !matches!(v, Some(Ok(_)))) => {
+            (Verdict::Fail, Msg::new("probes.diag.binaries.invalid"))
+        }
         true => (Verdict::Ok, Msg::new("probes.diag.binaries.present")),
         false => (
             Verdict::Fail,
@@ -138,17 +136,29 @@ pub struct Hy2Facts {
 }
 
 /// `active-profile-capabilities`: protocol, disguise and what to know (a warning if anything).
-pub fn profile_item(profile: Option<&ProfileFacts>) -> CheckItem {
+pub fn profile_item(profile: Result<Option<&ProfileFacts>, &Msg>) -> CheckItem {
     let id = "active-profile-capabilities";
     let label = "probes.diag.profile.label";
-    let Some(p) = profile else {
-        return CheckItem::new(
-            id,
-            Category::Profile,
-            label,
-            None,
-            Msg::new("probes.diag.profile.none"),
-        );
+    let p = match profile {
+        Ok(Some(p)) => p,
+        Err(reason) => {
+            return CheckItem::new(
+                id,
+                Category::Profile,
+                label,
+                Some(Verdict::NotChecked),
+                reason.clone(),
+            );
+        }
+        Ok(None) => {
+            return CheckItem::new(
+                id,
+                Category::Profile,
+                label,
+                None,
+                Msg::new("probes.diag.profile.none"),
+            );
+        }
     };
     let mut rows = vec![
         format!("name={}", vpnte_core::redact::text(&p.name)),
@@ -181,41 +191,32 @@ pub fn profile_item(profile: Option<&ProfileFacts>) -> CheckItem {
     item
 }
 
-/// Longest details text in a logged finding.
-pub const FINDING_DETAILS_MAX: usize = 4_000;
-
-/// A warn / fail item as it goes to the log: redacted and bounded.
+/// The log gets structured reasons, never user labels, URLs, IPs, arbitrary
+/// response text or a copy of the log lines included in the report itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
     pub check: String,
     pub status: Verdict,
-    pub value: String,
-    pub details: String,
+    pub reason: String,
+    pub code: Option<u16>,
 }
 
-/// The log rows of a report: one per warn / fail item, everything through the log redactor.
+/// The log rows of a report: one per problem or missing measurement.
 pub fn findings(items: &[CheckItem]) -> Vec<Finding> {
     items
         .iter()
         .filter_map(|i| {
-            let status = i
-                .verdict
-                .filter(|v| matches!(v, Verdict::Warn | Verdict::Fail))?;
-            let value = std::iter::once(i.value.key.to_string())
-                .chain(i.value.args.iter().map(|(k, v)| format!("{k}={v}")))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let details: String = i
-                .details
-                .join(" | ")
-                .chars()
-                .take(FINDING_DETAILS_MAX)
-                .collect();
+            let status = i.verdict.filter(|v| *v != Verdict::Ok)?;
             Some(Finding {
                 check: i.id.clone(),
                 status,
-                value: vpnte_core::redact::for_log(&value).into_owned(),
-                details: vpnte_core::redact::for_log(&details).into_owned(),
+                reason: i.value.key.to_string(),
+                code: i
+                    .value
+                    .args
+                    .iter()
+                    .find(|(k, _)| k == "code")
+                    .and_then(|(_, v)| v.parse().ok()),
             })
         })
         .collect()

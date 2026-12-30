@@ -1,8 +1,8 @@
 //! Release pins of the engine files and the bundled Smart RU rule sets, enforced while the
 //! process is elevated. The per-user install folder is writable by the user, so any program
 //! running as the user could swap an engine (or a DLL it loads from its own folder, or a rule set
-//! it parses) and have it used with administrator rights. Unelevated, an engine runs with the
-//! user's own rights: nothing to gain, nothing checked.
+//! it parses) and have it used with administrator rights. Diagnostics and rule-set validation
+//! also verify their inputs unelevated, with a fresh, scoped inspection.
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
@@ -46,6 +46,31 @@ static HELD: Mutex<Vec<(PathBuf, Verified)>> = Mutex::new(Vec::new());
 struct Verified {
     _handle: File,
     digest: [u8; 32],
+}
+
+/// Keep the checked files read-only for a diagnostic invocation only. Unlike the
+/// elevated startup cache, a new check needs a new read of the current files.
+pub struct Inspection {
+    _files: Vec<Verified>,
+}
+
+/// Check the actual executable and its sidecars before running `version`, even
+/// in a non-elevated client. On refusal expose only the affected file name.
+pub fn inspect(engine: Engine, exe: &Path) -> Result<Inspection, String> {
+    inspect_files(expected(engine, exe, policy::trusted_keys()))
+}
+
+/// Verify a fresh copy of the release pins without locking the install until exit.
+pub(crate) fn inspect_rule_sets(dir: &Path) -> Result<Inspection, String> {
+    inspect_files(expected_rule_sets(dir))
+}
+
+fn inspect_files(expected: Vec<Expected>) -> Result<Inspection, String> {
+    let files = expected
+        .into_iter()
+        .map(|(path, pins)| open_verified(&path, &pins).map_err(|err| err.file))
+        .collect::<Result<_, _>>()?;
+    Ok(Inspection { _files: files })
 }
 
 /// One hashing pass at a time (speed3 S3-06, feasibility review): a start that meets the
@@ -130,11 +155,14 @@ pub fn warm_rule_sets(dir: &Path, elevated: bool) -> bool {
 /// like the engines afterwards. Call it only while elevated (an elevated sing-box parses them
 /// from a user-writable folder); a refused file means Smart RU off for the run.
 pub(crate) fn rule_sets_pinned(dir: &Path) -> bool {
-    let files = rule_set_files(dir)
+    hold(expected_rule_sets(dir)).is_ok()
+}
+
+fn expected_rule_sets(dir: &Path) -> Vec<Expected> {
+    rule_set_files(dir)
         .into_iter()
         .map(|(path, name)| (path, release_pins(name, dir.is_absolute())))
-        .collect();
-    hold(files).is_ok()
+        .collect()
 }
 
 /// A file to check and every hash it may have (none = refused).

@@ -219,6 +219,14 @@ impl<T: Document> Store<T> {
         self.state.read().clone()
     }
 
+    /// Read back a persisted snapshot without startup cleanup or quarantine. An
+    /// in-memory value, a missing file and a newer schema are not confirmation.
+    pub fn matches_disk(&self, expected: &T) -> bool {
+        read_document::<T>(&self.path).is_ok_and(
+            |bytes| matches!(decode::<T>(&bytes), Decoded::Current(doc) if &doc == expected),
+        )
+    }
+
     /// A cheap preflight for operations spanning several documents. It does not
     /// reserve the writer; update rechecks under its lock and can still fail on I/O.
     pub fn require_writable(&self) -> AppResult<()> {

@@ -21,6 +21,8 @@ mod service;
 mod transfer;
 mod wizard;
 
+pub(crate) use pump::tunnel_note;
+
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]

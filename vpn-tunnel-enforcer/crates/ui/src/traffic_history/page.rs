@@ -25,6 +25,10 @@ use crate::widgets::{
 #[derive(Clone)]
 struct PageTz(TimeZone);
 
+// The reader and rows are released when leaving Traffic. Keep only the
+// search text in this window, never in the history file or preferences.
+static SEARCH: GlobalSignal<String> = Signal::global(String::new);
+
 /// The Traffic page (register as `Page::TrafficHistory`). Needs `Rc<dyn TrafficHistoryApi>`
 /// and the [`Toasts`] provider in context.
 #[component]
@@ -35,7 +39,7 @@ pub fn TrafficHistoryPage() -> Element {
         move || api.state()
     });
     let toasts = Toasts::use_context();
-    let mut query = use_signal(String::new);
+    let mut query = SEARCH.signal();
     let mut confirm_open = use_signal(|| false);
     let reload_job = use_job::<()>();
     let clear_job = use_job::<()>();
@@ -60,8 +64,9 @@ pub fn TrafficHistoryPage() -> Element {
             clear_job.start(move |_| async move {
                 let result = api.clear().await;
                 confirm_open.set(false);
-                if let Err(err) = result {
-                    toasts.failed(&Msg::new("trafficHistory.clearFailed"), &err);
+                match result {
+                    Ok(()) => query.set(String::new()),
+                    Err(err) => toasts.failed(&Msg::new("trafficHistory.clearFailed"), &err),
                 }
                 Ok(())
             });

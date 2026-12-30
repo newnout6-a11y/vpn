@@ -42,6 +42,7 @@ windows.workspace = true
 windows-core-061 = { package = "windows-core", version = "0.61" }
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
 # paused clock for the coalescing tests (traffic_history)
 tokio = { workspace = true, features = ["test-util"] }
 

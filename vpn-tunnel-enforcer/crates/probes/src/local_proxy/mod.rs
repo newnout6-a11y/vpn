@@ -21,6 +21,7 @@ pub use candidates::{
     listener_candidates, merge, proxy_server_candidates, strip_comment, text_candidates,
     typical_candidates,
 };
+pub(crate) use handshake::verify_route;
 pub use handshake::{
     Attempt, CHECK_HOST, ECHO_URL, PROBE_TIMEOUT, attempt, classify, is_http_200, pick, verify,
 };
@@ -103,9 +104,12 @@ fn upstream_candidates(
     candidates
 }
 
-/// One full scan of the system, budget [`SCAN_BUDGET`].
-pub async fn scan(options: ScanOptions) -> Option<LocalProxy> {
-    let deadline = Instant::now() + SCAN_BUDGET;
+/// Select by local protocol only. The report measures HTTPS separately.
+pub async fn detect(options: ScanOptions) -> Option<(Candidate, ProxyKind)> {
+    select(options, Instant::now() + SCAN_BUDGET).await
+}
+
+async fn select(options: ScanOptions, deadline: Instant) -> Option<(Candidate, ProxyKind)> {
     let gather = async move {
         let roots = config_roots();
         let configs = tokio::task::spawn_blocking(move || scan_configs(&roots));
@@ -121,7 +125,13 @@ pub async fn scan(options: ScanOptions) -> Option<LocalProxy> {
         )
     };
     let candidates = timeout_at(deadline, gather).await.ok()?;
-    let (winner, kind) = timeout_at(deadline, pick(candidates)).await.ok()??;
+    timeout_at(deadline, pick(candidates)).await.ok()?
+}
+
+/// One full scan of the system, budget [`SCAN_BUDGET`].
+pub async fn scan(options: ScanOptions) -> Option<LocalProxy> {
+    let deadline = Instant::now() + SCAN_BUDGET;
+    let (winner, kind) = select(options, deadline).await?;
     let left = deadline
         .saturating_duration_since(Instant::now())
         .min(VERIFY_TIMEOUT);

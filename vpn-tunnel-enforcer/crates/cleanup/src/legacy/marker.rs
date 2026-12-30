@@ -50,11 +50,9 @@ impl CleanupMarker {
         self.last_attempt_at = Some(now);
     }
 
-    pub(crate) fn finish(&mut self, report: &CleanupReport, now: UnixMs) {
+    pub(crate) fn finish(&mut self, report: &CleanupReport, now: UnixMs, verified: bool) {
         self.steps = report.steps.clone();
-        if !report.failed() {
-            self.completed_at = Some(now);
-        }
+        self.completed_at = (verified && !report.failed()).then_some(now);
     }
 }
 
@@ -76,16 +74,20 @@ mod tests {
         for attempt in 1..=MAX_ATTEMPTS {
             assert!(m.is_due());
             m.begin(attempt as i64);
-            m.finish(&report(Outcome::Failed), 10);
+            m.finish(&report(Outcome::Failed), 10, true);
         }
         assert!(!m.is_due());
         assert!(m.gave_up());
         assert_eq!(m.attempts, 3);
         assert_eq!(m.completed_at, None);
-        // The maintenance action may still run and complete it.
+        // A skipped or unverified manual replay is not a completed cleanup.
         m.begin(20);
-        m.finish(&report(Outcome::Skipped), 21);
-        assert_eq!(m.completed_at, Some(21));
+        m.finish(&report(Outcome::Skipped), 21, false);
+        assert_eq!(m.completed_at, None);
+        m.finish(&report(Outcome::Done), 22, false);
+        assert_eq!(m.completed_at, None);
+        m.finish(&report(Outcome::Done), 23, true);
+        assert_eq!(m.completed_at, Some(23));
         assert!(!m.is_due() && !m.gave_up());
     }
 
@@ -102,7 +104,7 @@ mod tests {
     fn marker_shape() {
         let mut m = CleanupMarker::default();
         m.begin(5);
-        m.finish(&report(Outcome::Done), 6);
+        m.finish(&report(Outcome::Done), 6, true);
         let v = serde_json::to_value(&m).unwrap();
         assert_eq!(v["completedAt"], 6);
         assert_eq!(v["attempts"], 1);
@@ -116,15 +118,15 @@ mod tests {
     fn a_failed_manual_run_does_not_inherit_the_first_success() {
         let mut m = CleanupMarker::default();
         m.begin(1);
-        m.finish(&report(Outcome::Done), 2);
+        m.finish(&report(Outcome::Done), 2, true);
         assert!(!m.is_due());
         m.begin(3);
         assert!(m.is_due(), "a crash in manual recovery must be retryable");
-        m.finish(&report(Outcome::Failed), 4);
+        m.finish(&report(Outcome::Failed), 4, false);
         assert!(m.is_due());
         assert_eq!(m.completed_at, None);
         m.begin(5);
-        m.finish(&report(Outcome::Done), 6);
+        m.finish(&report(Outcome::Done), 6, true);
         assert_eq!(m.attempts, 3);
         assert_eq!(m.completed_at, Some(6));
         assert!(!m.is_due() && !m.gave_up());

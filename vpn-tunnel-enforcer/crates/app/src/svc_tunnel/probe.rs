@@ -9,7 +9,7 @@ use futures_util::StreamExt;
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 use vpnte_base::types::{ClientDevice, Creds, EnginePref, KillSwitchLevel, Loopback, ProxyKind};
-use vpnte_base::{AppError, AppResult};
+use vpnte_base::{AppError, AppResult, ErrorKind};
 use vpnte_core::net::{HostPort, Route};
 use vpnte_core::settings::{ConnectionMode, Settings};
 use vpnte_core::store::Store;
@@ -18,6 +18,7 @@ use vpnte_engine::routing::process::THIRD_PARTY_CORES;
 use vpnte_engine::routing::rulesets::{RefreshOutcome, RefreshSettings, RouteKind, RuleSetService};
 use vpnte_probes::ip_monitor::IpEvidence;
 use vpnte_probes::key_health::ProbeCtx;
+use vpnte_probes::leak::check::Capture;
 use vpnte_probes::leak::{
     CheckInput, CheckReport, ConnRecord, DirectAudit, Mode, SelfTestResult, audit_direct,
 };
@@ -117,12 +118,88 @@ pub(super) async fn leak_check(
 ) -> AppResult<CheckReport> {
     let run = async {
         let input = check_input(settings, status, evidence, self_test, logs).await;
-        vpnte_probes::leak::leak_check(reader, input, cancel).await
+        let capture = input.capture;
+        let report = vpnte_probes::leak::leak_check(reader, input, cancel).await;
+        recheck_capture(capture, status).await?;
+        Ok(report)
     };
     tokio::select! {
-        report = run => Ok(report),
+        report = run => report,
         () = cancel.cancelled() => Err(AppError::cancelled()),
     }
+}
+
+/// Use the actual session endpoint, or the explicit override while idle.
+/// A changed preference must not send credentials to the previous upstream.
+pub(crate) fn upstream_mode(settings: &Settings, status: &TunStatus) -> Mode {
+    let configured = settings.proxy_override.as_ref();
+    let (addr, kind) = if status.running {
+        match status.mode {
+            Some(ModeKind::DirectVpn) => return Mode::DirectVpn,
+            Some(ModeKind::LocalProxy) => {
+                let addr = status
+                    .proxy_addr
+                    .as_deref()
+                    .and_then(|a| HostPort::parse(a).ok());
+                let (Some(addr), Some(kind)) = (addr, status.proxy_type) else {
+                    return Mode::Unavailable;
+                };
+                (addr, kind)
+            }
+            None => return Mode::Unavailable,
+        }
+    } else {
+        if settings.connection_mode == ConnectionMode::DirectVpn {
+            return Mode::DirectVpn;
+        }
+        let Some(proxy) = configured else {
+            return Mode::LocalProxy { upstream: None };
+        };
+        (proxy.addr.clone(), settings.proxy_type)
+    };
+    let matched = configured.filter(|p| p.addr == addr && settings.proxy_type == kind);
+    let creds = matched.and_then(|p| p.creds());
+    if creds.is_none() && matched.is_some_and(|p| p.credentials.is_some()) {
+        return Mode::Unavailable;
+    }
+    Mode::LocalProxy {
+        upstream: Some(Route::proxy(kind, &addr, creds.as_ref())),
+    }
+}
+
+/// Shared by diagnostics and the leak card. Only a genuinely idle runtime
+/// may use the unprotected route as its ordinary Internet check.
+pub(crate) async fn capture_path(status: &TunStatus, listed: bool) -> Capture {
+    if !status.running {
+        return if status.session.is_none() && status.pid.is_none() {
+            Capture::Idle
+        } else {
+            Capture::Unknown
+        };
+    }
+    match status.capture {
+        Some(CaptureKind::Tun) if status.listed_only.unwrap_or(listed) => Capture::ListedOnly,
+        Some(CaptureKind::Tun) => Capture::Tun,
+        Some(CaptureKind::Proxy) => {
+            let port = status.session.as_ref().and_then(|s| s.proxy_port);
+            if super::check_proxy_binding(port, status.pid).await.is_ok() {
+                Capture::Proxy(port)
+            } else {
+                Capture::Unknown
+            }
+        }
+        None => Capture::Unknown,
+    }
+}
+
+/// A port can change hands even when the tunnel snapshot has not changed.
+pub(crate) async fn recheck_capture(capture: Capture, status: &TunStatus) -> AppResult<()> {
+    if let Capture::Proxy(port) = capture {
+        super::check_proxy_binding(port, status.pid)
+            .await
+            .map_err(|why| AppError::msg(ErrorKind::Conflict, why))?;
+    }
+    Ok(())
 }
 
 /// What the card cannot measure itself, for `status`'s session.
@@ -133,26 +210,17 @@ async fn check_input(
     self_test: Option<SelfTestResult>,
     logs: EngineLogs,
 ) -> CheckInput {
-    let configured = || settings.proxy_override.as_ref().map(|o| o.addr.clone());
-    let running_mode = status.mode.filter(|_| status.running);
-    let mode = match (running_mode, settings.connection_mode) {
-        (Some(ModeKind::DirectVpn), _) | (None, ConnectionMode::DirectVpn) => Mode::DirectVpn,
-        (Some(ModeKind::LocalProxy), _) => Mode::LocalProxy {
-            upstream: status
-                .proxy_addr
-                .as_deref()
-                .and_then(|a| HostPort::parse(a).ok())
-                .or_else(configured),
-        },
-        (None, ConnectionMode::LocalProxy) => Mode::LocalProxy {
-            upstream: configured(),
-        },
-    };
+    let mode = upstream_mode(settings, status);
     let smart_ru = settings.smart_ru_split;
     let (engine_log, direct) = tokio::join!(logs.read(), direct_audit(status, smart_ru));
+    let capture = capture_path(
+        status,
+        settings.app_scope == vpnte_core::settings::AppScope::OnlyListed,
+    )
+    .await;
     CheckInput {
         mode,
-        tunnel_up: status.running,
+        capture,
         evidence,
         self_test: self_test.filter(|sample| current_sample(status, settings, sample)),
         self_test_applies: self_test_applies(status, settings),
@@ -262,21 +330,47 @@ fn engine_log_of(path: &Path) -> Option<EngineLog> {
     }
 }
 
+/// Xray is an optional sidecar. Its quiet log cannot stand in for the capture
+/// engine, but errors we did see must survive even a failed sing-box read.
+#[derive(Default)]
+struct SessionLines {
+    primary: bool,
+    lines: Vec<String>,
+}
+
+impl SessionLines {
+    fn add(&mut self, log: EngineLog, mut lines: Vec<String>) {
+        lines.retain(|s| !s.trim().is_empty());
+        self.primary |= log == EngineLog::SingBox && !lines.is_empty();
+        self.lines.extend(lines);
+    }
+
+    fn finish(self) -> Option<Vec<String>> {
+        (self.primary
+            || self
+                .lines
+                .iter()
+                .any(|l| vpnte_probes::leak::check::is_real_error(l)))
+        .then_some(self.lines)
+    }
+}
+
 /// The service's answers for `logs`, each cut to the bytes a file read takes.
 async fn service_engine_log(logs: Vec<EngineLog>) -> Option<Vec<String>> {
-    let mut lines = Vec::new();
-    let mut read_any = false;
+    let mut lines = SessionLines::default();
     for log in logs {
         match crate::api_logs::ask_for(Request::EngineLog(log)).await {
             Ok(ServiceAnswer::Lines(wire)) => {
-                read_any = true;
-                lines.extend(recent(wire.lines.into_iter().map(|l| l.text).collect()));
+                lines.add(
+                    log,
+                    recent(wire.lines.into_iter().map(|l| l.text).collect()),
+                );
             }
             Ok(_) => tracing::debug!(?log, "the service gave no engine log"),
             Err(e) => tracing::debug!(error = %e, ?log, "engine log not read from the service"),
         }
     }
-    read_any.then_some(lines)
+    lines.finish()
 }
 
 /// The last lines of `lines` within [`LOG_TAIL_BYTES`], as a file read would give them.
@@ -293,21 +387,20 @@ fn recent(mut lines: Vec<String>) -> Vec<String> {
     lines.split_off(lines.len() - keep)
 }
 
-/// The recent lines of the session's engine logs; `None` when none could be read.
+/// Apply the same evidence rule as the service, including for missing files.
 async fn engine_log(paths: Vec<PathBuf>) -> Option<Vec<String>> {
     tokio::task::spawn_blocking(move || {
-        let mut lines = Vec::new();
-        let mut read_any = false;
+        let mut lines = SessionLines::default();
         for path in &paths {
+            let Some(log) = engine_log_of(path) else {
+                continue;
+            };
             match tail_lines(path) {
-                Ok(tail) => {
-                    read_any = true;
-                    lines.extend(tail);
-                }
+                Ok(tail) => lines.add(log, tail),
                 Err(e) => tracing::debug!(error = %e, "engine log not readable"),
             }
         }
-        read_any.then_some(lines)
+        lines.finish()
     })
     .await
     .ok()

@@ -76,7 +76,7 @@ pub(super) fn TechnicalTab() -> Element {
     let mut text = use_remembered(|s| s.tech.text.clone(), |s, v| s.tech.text = v);
     let mut follow = use_remembered(|s| s.tech.follow, |s, v| s.tech.follow = v);
     let mut reload = use_signal(|| 0u64);
-    let expanded = use_signal(|| None::<u64>);
+    let mut expanded = use_remembered(|s| s.open_line, |s, v| s.open_line = v);
     let mut copied = use_signal(|| false);
     let open_job = use_job::<()>();
     let loader = use_load({
@@ -216,7 +216,10 @@ pub(super) fn TechnicalTab() -> Element {
                     {t!("logs.live.openFolder")}
                 }
             }
-            ClearButton { target: ClearTarget::Technical, on_done: move |()| *reload.write() += 1 }
+            ClearButton { target: ClearTarget::Technical, on_done: move |()| {
+                expanded.set(None);
+                *reload.write() += 1;
+            } }
             if let Some(count) = count {
                 span { class: "lg-count swiss-mono", {t!("logs.live.lines", count = count)} }
             }
@@ -224,16 +227,39 @@ pub(super) fn TechnicalTab() -> Element {
         if let Some(note) = note {
             p { class: "lg-hint lg-note", {t!(note)} }
         }
-        {lines_body(shown, level(), loader, expanded)}
+        {lines_body(shown, current, level(), loader, expanded)}
+    }
+}
+
+/// Log rotation and different sources can reuse an offset. Never expand
+/// an unrelated row on return, or keep the log text after leaving the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LineKey {
+    source: LogSource,
+    offset: u64,
+    content: u64,
+}
+
+impl LineKey {
+    fn new(source: LogSource, offset: u64, text: &str) -> Self {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        text.hash(&mut h);
+        Self {
+            source,
+            offset,
+            content: h.finish(),
+        }
     }
 }
 
 /// The lines, or why there are none.
 fn lines_body(
     shown: Load<(LogTail, Vec<JournalLine>)>,
+    source: LogSource,
     level: LevelFilter,
     loader: Loader<(LogSource, LogTail)>,
-    expanded: Signal<Option<u64>>,
+    expanded: Signal<Option<LineKey>>,
 ) -> Element {
     match shown {
         Load::Loading => rsx! {
@@ -277,7 +303,8 @@ fn lines_body(
                 for line in lines {
                     TechLine {
                         key: "{line.key}",
-                        open: expanded() == Some(line.key),
+                        selected: expanded().filter(|key| key.offset == line.key),
+                        source,
                         line,
                         expanded,
                     }
@@ -292,13 +319,20 @@ fn lines_body(
 
 /// One line: time, level, short scope, text; a click shows its fields and «Скопировать строку».
 #[component]
-fn TechLine(line: JournalLine, open: bool, mut expanded: Signal<Option<u64>>) -> Element {
+fn TechLine(
+    line: JournalLine,
+    source: LogSource,
+    selected: Option<LineKey>,
+    mut expanded: Signal<Option<LineKey>>,
+) -> Element {
     let api = use_api();
     let mut copied = use_signal(|| false);
     let key = line.key;
+    let text = line.copy_text();
+    let identity = LineKey::new(source, key, &text);
+    let open = selected == Some(identity);
     let detail_id = format!("lg-line-{key}");
     let copy = {
-        let text = line.copy_text();
         move |_| {
             let (api, text) = (api.clone(), text.clone());
             spawn(async move {
@@ -317,7 +351,7 @@ fn TechLine(line: JournalLine, open: bool, mut expanded: Signal<Option<u64>>) ->
                 class: "lg-line-head",
                 aria_expanded: if open { "true" } else { "false" },
                 aria_controls: "{detail_id}",
-                onclick: move |_| expanded.set(if open { None } else { Some(key) }),
+                onclick: move |_| expanded.set((!open).then_some(identity)),
                 span { class: "lg-line-time", {line.time.clone().unwrap_or_default()} }
                 span { class: "lg-line-level", {line.level.name()} }
                 if let Some(slot) = line.slot {

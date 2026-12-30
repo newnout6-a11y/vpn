@@ -128,6 +128,7 @@
         "autoUpdateHint": "Try to download fresh rules once a day through the app's download route. On failure the built-in lists stay.",
         "refreshing": "Updating the lists…",
         "usingBundled": "Using the built-in lists",
+        "unavailable": "No verified Smart RU lists. Run a check in Maintenance.",
         "usingManaged": "Using the downloaded lists from {{when}}",
         "usingManagedUndated": "Using the downloaded lists",
         "refresh": "Update now",

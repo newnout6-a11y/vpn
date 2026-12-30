@@ -19,6 +19,7 @@ mod protection;
 mod repair;
 mod report;
 mod selftest;
+mod smart_ru;
 
 #[cfg(test)]
 mod tests;

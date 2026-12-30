@@ -42,6 +42,12 @@ fn junk_bodies_are_rejected() {
         "",
         "{}",
         r#"{"ip":""}"#,
+        r#"{"ip":"8.8.4.4","ip":"8.8.8.8"}"#,
+        r#"{"query":"8.8.4.4","ip":"8.8.8.8"}"#,
+        r#"{"ip":"8.8.4.4","error":"not authorized"}"#,
+        "ip=8.8.4.4\nerror=denied",
+        "success=false\nip=8.8.4.4",
+        "status=denied\nip=8.8.4.4",
         "999.1.1.1",
         "{",
     ] {
@@ -295,6 +301,22 @@ async fn fetch_parses_and_filters_answers() {
         reader.fetch(1, &client, ok, Family::V4).await,
         Ok(ip("8.8.4.4"))
     );
+    for (reply, expected) in [
+        (
+            "HTTP/1.1 206 Partial Content\r\ncontent-length: 7\r\nconnection: close\r\n\r\n8.8.4.4",
+            206,
+        ),
+        (
+            "HTTP/1.1 200 OK\r\ncontent-range: bytes 0-6/80\r\ncontent-length: 7\r\nconnection: close\r\n\r\n8.8.4.4",
+            200,
+        ),
+    ] {
+        let (partial, _) = serve(reply).await;
+        assert_eq!(
+            reader.fetch(1, &client, partial, Family::V4).await,
+            Err(Fault::Status(expected))
+        );
+    }
     let (private, _) =
         serve("HTTP/1.1 200 OK\r\ncontent-length: 9\r\nconnection: close\r\n\r\n10.0.0.1\n").await;
     assert_eq!(

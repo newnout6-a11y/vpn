@@ -40,9 +40,14 @@ pub(crate) fn CapturePanel(ctl: Controller) -> Element {
             if capture.available && !capture.enabled {
                 p { class: "mt-quiet", {t!("ui.maintenance.capture.disabled")} }
             }
-            Tiles { capture: capture.clone() }
-            if let Some(etw) = capture.etw.clone().filter(rules::show_etw_detail) {
-                EtwDetail { etw }
+            if capture.available || capture.running || capture.etw.is_some() {
+                details { class: "mt-report",
+                    summary { class: "mt-report-toggle", {t!("ui.maintenance.results.details")} }
+                    Tiles { capture: capture.clone() }
+                    if let Some(etw) = capture.etw.clone().filter(rules::show_etw_detail) {
+                        EtwDetail { etw }
+                    }
+                }
             }
             div { class: "mt-actions",
                 Button {
@@ -179,8 +184,11 @@ pub(crate) fn FaultPanel(fault: FaultView) -> Element {
     rsx! {
         Panel { title: t!("ui.maintenance.fault.title"), id: "mt-fault",
             p { class: "mt-warning", {t!("ui.maintenance.fault.caught")} }
-            pre { class: "mt-item-details swiss-mono", "{fault.code}: {fault.detail}" }
             p { class: "mt-meta swiss-mono", {fmt_time(fault.at)} }
+            details { class: "mt-report",
+                summary { class: "mt-report-toggle", {t!("ui.maintenance.results.details")} }
+                pre { class: "mt-item-details swiss-mono", "{fault.code}: {fault.detail}" }
+            }
         }
     }
 }

@@ -128,6 +128,8 @@ unknown fields.
 pub enum Request { Hello(Hello), Start(Box<TunnelStart>), Stop(StopTunnel), Restart(Box<TunnelStart>),
     RestartWithLast { reason: String }, RestartAdaptive(Box<AdaptiveRestart>), Switch(Box<TunnelStart>),
     Inputs(Box<RoutingInputs>), Status, KillSwitch(Box<ProtectionSettings>), Cleanup, ForgetMe,
+    RepairIdleFilters { expected: KillSwitchLevel } /* after Hello; never retry as Cleanup */,
+    LegacyInventory /* after Hello; no arguments, read-only, older service: badRequest */,
     Update(UpdateAsk) /* p-svc-update: a first frame like ForgetMe, or after Hello */,
     ServiceLog /* p-logs: a first frame like Update, or after Hello; no PROTOCOL bump (never on a
                   negotiated connection from the app; an older service answers badRequest) */,
@@ -157,6 +159,7 @@ pub struct RoutingInputs { smart_ru, smart_ru_maps_direct, domain_rules: Vec<Dom
 pub enum Reply { Welcome { protocol, service_version }, Started(Option<StartReceiptWire>),
     Stopped(StopReceiptWire), Switched(Option<SwitchReceiptWire>), Status(Box<StatusReply>),
     Done { removing: bool }, Cleaned { filters, sublayer, provider }, Update(ServiceUpdateWire),
+    LegacyInventory { leftovers: bool },
     ServiceLog(ServiceLogWire), EngineLog(ServiceLogWire) }
 pub struct ServiceLogWire { pub lines: Vec<ServiceLogLine { offset: u64, text: String }>, pub truncated: bool }
 pub struct ServiceUpdateWire { pub version: String, pub phase: UpdatePhase /* Off | Idle | Working | Waiting

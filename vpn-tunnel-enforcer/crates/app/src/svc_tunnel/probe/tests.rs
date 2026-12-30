@@ -27,6 +27,70 @@ fn status(capture: Option<CaptureKind>, proxy_port: Option<u16>) -> TunStatus {
     }
 }
 
+#[test]
+fn upstream_uses_the_session_address_not_new_settings_or_unrelated_credentials() {
+    let (proxy, _) =
+        vpnte_core::settings::ProxyOverride::parse("http://alice:private-key@127.0.0.1:8123")
+            .unwrap();
+    let s = Settings {
+        connection_mode: ConnectionMode::LocalProxy,
+        proxy_type: ProxyKind::Http,
+        proxy_override: Some(proxy.clone()),
+        ..Default::default()
+    };
+    let configured = upstream_mode(&s, &TunStatus::default());
+    assert_eq!(
+        configured,
+        Mode::LocalProxy {
+            upstream: Some(proxy.route(ProxyKind::Http))
+        }
+    );
+    assert!(!format!("{configured:?}").contains("private-key"));
+    let mut up = TunStatus {
+        running: true,
+        mode: Some(ModeKind::LocalProxy),
+        proxy_type: Some(ProxyKind::Http),
+        proxy_addr: Some("127.0.0.1:8990".into()),
+        ..TunStatus::default()
+    };
+    let addr = HostPort::parse("127.0.0.1:8990").unwrap();
+    assert_eq!(
+        upstream_mode(&s, &up),
+        Mode::LocalProxy {
+            upstream: Some(Route::proxy(ProxyKind::Http, &addr, None))
+        }
+    );
+    up.proxy_addr = None;
+    assert_eq!(upstream_mode(&s, &up), Mode::Unavailable);
+    up.mode = Some(ModeKind::DirectVpn);
+    assert_eq!(upstream_mode(&s, &up), Mode::DirectVpn);
+}
+
+#[tokio::test]
+async fn a_quiet_sidecar_cannot_hide_a_missing_or_empty_capture_log() {
+    let temp = crate::api_settings::test_support::TempDir::new("capture-log");
+    let main = temp.0.join("sing-box.log");
+    let side = temp.0.join("xray-a.log");
+    let read = || engine_log(vec![main.clone(), side.clone()]);
+    std::fs::write(&side, "INFO started\n").unwrap();
+    assert_eq!(read().await, None);
+    std::fs::write(&main, "  \n").unwrap();
+    assert_eq!(read().await, None);
+    std::fs::write(&side, "ERROR [1] outbound/vless: connection failed\n").unwrap();
+    let lines = read().await.unwrap();
+    assert_eq!(
+        check::engine_log_item(Some(&lines), true).status,
+        CheckStatus::Warn
+    );
+    std::fs::write(&side, "").unwrap();
+    std::fs::write(&main, "INFO [1] sing-box started\n").unwrap();
+    let lines = read().await.unwrap();
+    assert_eq!(
+        check::engine_log_item(Some(&lines), true).status,
+        CheckStatus::Ok
+    );
+}
+
 /// Re-check item 12c: the proxy capture's own inbound is the session route; under the TUN
 /// a direct request already rides the tunnel, and idle there is none.
 #[test]
@@ -65,6 +129,7 @@ fn only_a_current_completed_test_can_describe_an_active_tunnel() {
         default_v4: None,
         probes: Vec::new(),
         inspection_complete: true,
+        cross_checked: true,
         services_disagree: None,
         cancelled: false,
         default_direct: false,
@@ -324,10 +389,15 @@ async fn a_clean_tunnel_session_reads_no_leaks() {
         ..settings
     };
     assert!(self_test_applies(&tun, &on));
-    assert!(!self_test_applies(
-        &status(Some(CaptureKind::Proxy), Some(20808)),
-        &on
-    ));
+    let proxy = status(Some(CaptureKind::Proxy), Some(20808));
+    assert!(!self_test_applies(&proxy, &on));
+    // A port from the snapshot alone cannot authorize an HTTP request.
+    assert_eq!(capture_path(&proxy, false).await, Capture::Unknown);
+    assert!(
+        recheck_capture(Capture::Proxy(Some(20808)), &proxy)
+            .await
+            .is_err()
+    );
 }
 
 /// An engine that does not answer leaves the audit unknown, never a pass.

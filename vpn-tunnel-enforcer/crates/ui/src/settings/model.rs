@@ -262,6 +262,7 @@ pub struct AdaptiveView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RuleSource {
     #[default]
+    Unavailable,
     Bundled,
     Managed,
 }

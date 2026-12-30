@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use tokio::sync::broadcast;
 use vpnte_base::types::{KillSwitchLevel, Notice};
 use vpnte_base::{AppError, AppResult};
-use vpnte_winnet::wfp::{Protection, ProtectionSettings, RemoveReport};
+use vpnte_winnet::wfp::{FilterCleanup, Protection, ProtectionSettings, RemoveReport};
 
 use crate::proto::ProtectionWire;
 
@@ -28,8 +28,8 @@ pub trait KillSwitch: Send + Sync {
     async fn status(&self) -> ProtectionWire;
     /// Notices (traffic blocked, exception skipped, protection unverified).
     fn notices(&self) -> broadcast::Receiver<Notice>;
-    /// Removes every object of our provider (refused while a session runs).
-    async fn cleanup(&self) -> AppResult<RemoveReport>;
+    /// Explicit reset or narrowly scoped idle repair. Both refuse a live session.
+    async fn cleanup(&self, mode: FilterCleanup) -> AppResult<RemoveReport>;
     /// The last user leaves: the level goes to off (saved, so a later start-up removes leftovers
     /// instead of applying them again), then every WFP object of ours goes. An error keeps the
     /// service and its user (review 4555679938).
@@ -162,11 +162,14 @@ impl KillSwitch for WfpKillSwitch {
         self.protection.notices()
     }
 
-    async fn cleanup(&self) -> AppResult<RemoveReport> {
+    async fn cleanup(&self, mode: FilterCleanup) -> AppResult<RemoveReport> {
         let (protection, store) = (self.protection.clone(), self.store.clone());
         blocking(move || {
-            let persist = |s: &ProtectionSettings| save_settings(&store, s);
-            protection.reset(&persist).map_err(AppError::from)
+            match mode {
+                FilterCleanup::RepairIdle { expected } => protection.repair_idle(expected),
+                FilterCleanup::Manual => protection.reset(&|s| save_settings(&store, s)),
+            }
+            .map_err(AppError::from)
         })
         .await?
     }

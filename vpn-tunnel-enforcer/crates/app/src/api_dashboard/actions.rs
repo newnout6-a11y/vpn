@@ -361,7 +361,9 @@ impl Hub {
         let tunnel = self.tunnel()?;
         let hub = self.clone();
         detached(async move {
-            let res = tunnel.release_kill_switch().await;
+            let res = tunnel
+                .cleanup_filters(vpnte_winnet::wfp::FilterCleanup::Manual)
+                .await;
             hub.read_firewall().await;
             let report = res?;
             tracing::info!(

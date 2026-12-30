@@ -9,6 +9,7 @@ use vpnte_base::{AppError, AppResult, ErrorKind, Msg};
 use vpnte_tunnel::api::{
     CaptureKind, Mode, RestartOptions, ServerFacts, StartRequest, StopOptions, TunError, VpnProfile,
 };
+use vpnte_winnet::wfp::{FilterCleanup, ProtectionError};
 
 use super::Host;
 use super::engine_log::LogPermit;
@@ -243,16 +244,48 @@ impl Host {
                 .await?;
                 Ok(Reply::Done { removing: false })
             }
-            Request::Cleanup => {
+            request @ (Request::Cleanup | Request::RepairIdleFilters { .. }) => {
                 let kill_switch = self.deps.kill_switch.clone();
+                let runtime = runtime.clone();
                 let report = self
-                    .serialized(async move { kill_switch.cleanup().await })
+                    .serialized(async move {
+                        let mode = if let Request::RepairIdleFilters { expected } = request {
+                            let status = runtime.status();
+                            let status = status.borrow();
+                            if status.running || status.pid.is_some() || status.session.is_some() {
+                                return Err(ProtectionError::SessionActive.into());
+                            }
+                            if expected == KillSwitchLevel::Strict
+                                || kill_switch.level() != expected
+                                || kill_switch.level_in_force() != expected
+                            {
+                                return Err(ProtectionError::RepairRefused.into());
+                            }
+                            FilterCleanup::RepairIdle { expected }
+                        } else {
+                            FilterCleanup::Manual
+                        };
+                        kill_switch.cleanup(mode).await
+                    })
                     .await?;
                 Ok(Reply::Cleaned {
                     filters: report.filters,
                     sublayer: report.sublayer,
                     provider: report.provider,
                 })
+            }
+            Request::LegacyInventory => {
+                // No user paths, process IDs, journals or policy values cross
+                // the pipe. The inventory holds its own non-blocking lease.
+                let read = tokio::task::spawn_blocking(vpnte_cleanup::legacy::has_leftovers);
+                match read.await {
+                    Ok(Ok(leftovers)) => Ok(Reply::LegacyInventory { leftovers }),
+                    _ => Err(WireError::new(
+                        ErrorCode::Failed,
+                        ErrorKind::Conflict,
+                        "cleanup.legacy.unknown",
+                    )),
+                }
             }
             Request::ForgetMe => self.forget(client).await,
             Request::Update(ask) => self.update(&client.user, ask).await,

@@ -1,7 +1,6 @@
 //! The real process layer of the installer gate: Toolhelp snapshot with session ids, image
 //! paths, creation times, bound handles, a detached start and termination (delivery §6.6
 //! `ProcessOs`).
-use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
 use std::os::windows::ffi::OsStringExt;
@@ -16,9 +15,6 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-};
-use windows::Win32::System::RemoteDesktop::{
-    WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW, WTSEnumerateProcessesW, WTSFreeMemory,
 };
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS,
@@ -35,7 +31,7 @@ pub struct RealProcesses;
 impl ProcessOs for RealProcesses {
     fn snapshot(&self) -> io::Result<Vec<ProcRow>> {
         // Before the snapshot: a process started in between has no session (counts as ours).
-        let sessions = sessions();
+        let sessions = vpnte_winnet::process::sessions();
         // SAFETY: plain call; the handle is owned right below.
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }?;
         // SAFETY: the snapshot handle is ours and closed only by `Owned`.
@@ -170,30 +166,6 @@ fn open(pid: u32, rights: PROCESS_ACCESS_RIGHTS) -> Result<Owned<HANDLE>, ProcEr
     let handle = unsafe { OpenProcess(rights, false, pid) }.map_err(classify)?;
     // SAFETY: the handle was just returned to us and is closed only by `Owned`.
     Ok(unsafe { Owned::new(handle) })
-}
-
-/// Session id of every process from the session list. Unlike `ProcessIdToSessionId` it opens no
-/// process, so it covers another user's processes, which a standard user cannot open. Empty when
-/// the list is unavailable: then no process counts as another session's.
-fn sessions() -> HashMap<u32, u32> {
-    let mut info: *mut WTS_PROCESS_INFOW = std::ptr::null_mut();
-    let mut count = 0u32;
-    // SAFETY: two valid out pointers; on success `info` is freed with WTSFreeMemory below.
-    let listed = unsafe {
-        WTSEnumerateProcessesW(Some(WTS_CURRENT_SERVER_HANDLE), 0, 1, &mut info, &mut count)
-    };
-    if listed.is_err() || info.is_null() {
-        return HashMap::new();
-    }
-    // SAFETY: on success `info` points to `count` initialised entries owned by wtsapi32 until
-    // the free below.
-    let map = unsafe { std::slice::from_raw_parts(info, count as usize) }
-        .iter()
-        .map(|p| (p.ProcessId, p.SessionId))
-        .collect();
-    // SAFETY: `info` came from WTSEnumerateProcessesW and is freed exactly once.
-    unsafe { WTSFreeMemory(info.cast()) };
-    map
 }
 
 /// ERROR_INVALID_PARAMETER from `OpenProcess` means the PID no longer exists.

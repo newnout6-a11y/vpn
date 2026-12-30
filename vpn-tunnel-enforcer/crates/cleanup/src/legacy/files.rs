@@ -57,6 +57,7 @@ fn real_file(m: &std::fs::Metadata) -> bool {
 #[derive(Default)]
 struct Tally {
     deleted: usize,
+    read_only: bool,
     kept: Vec<String>,
     errors: Vec<String>,
 }
@@ -98,6 +99,10 @@ impl Tally {
     }
 
     fn remove(&mut self, path: &Path, dir: bool) {
+        if self.read_only {
+            self.deleted += 1;
+            return;
+        }
         let result = match dir {
             true => std::fs::remove_dir_all(path),
             false => std::fs::remove_file(path),
@@ -115,8 +120,22 @@ impl Tally {
 /// folder: the old app may have created `root` without its protected ACL, and leaving configs
 /// with credentials on disk is the worse outcome; only fixed names are ever deleted there.
 pub(crate) fn clean(root: &Path, finished: &[&str], trust: Trust) -> StepRecord {
+    walk(root, finished, trust, false)
+}
+
+/// The same bounded walk as cleanup, without removing even empty folders.
+/// The caller inventories the journals separately.
+pub(super) fn pending(root: &Path, trust: Trust) -> Option<bool> {
+    let record = walk(root, &[], trust, true);
+    (record.outcome == Outcome::Done).then_some(record.changed)
+}
+
+fn walk(root: &Path, finished: &[&str], trust: Trust, read_only: bool) -> StepRecord {
     let step = StepId::Files;
-    let mut t = Tally::default();
+    let mut t = Tally {
+        read_only,
+        ..Tally::default()
+    };
     let Some(metadata) = t.inspect(root) else {
         return match t.errors.pop() {
             Some(e) => StepRecord::new(step, Outcome::Failed, e),
@@ -164,13 +183,17 @@ pub(crate) fn clean(root: &Path, finished: &[&str], trust: Trust) -> StepRecord 
                     t.remove(&staged, true);
                 }
             }
-            let _ = std::fs::remove_dir(&instance);
+            if !read_only {
+                let _ = std::fs::remove_dir(&instance);
+            }
         }
     }
     // Only empty folders go; a folder that still holds something stays silently.
-    for dir in [&runtime, &manifests, &root.to_path_buf()] {
-        if t.real_dir(dir) {
-            let _ = std::fs::remove_dir(dir);
+    if !read_only {
+        for dir in [&runtime, &manifests, &root.to_path_buf()] {
+            if t.real_dir(dir) {
+                let _ = std::fs::remove_dir(dir);
+            }
         }
     }
     let mut detail = format!("{} old files or folders deleted", t.deleted);

@@ -25,9 +25,10 @@
 }
 .mt-alert { border: 1px solid var(--signal); border-left-width: 2px; padding: 8px 12px; font-weight: 500; color: var(--signal-ink); }
 
-/* ── Status marks: square, ink = fine, signal = problem, dashed = not checked ── */
+/* ── Status marks: check = passed, signal = problem, dashed = not checked ── */
 .mt-mark { display: inline-block; flex: 0 0 auto; width: 10px; height: 10px; margin-top: 4px; border: 1px solid var(--rule-strong); background: transparent; }
-.mt-mark[data-state='ok'] { border-color: var(--ink); background: var(--ink); }
+.mt-mark[data-state='ok'] { display: inline-flex; align-items: center; justify-content: center; border: 0; color: var(--ink); }
+.mt-mark > .w-icon { flex: none; }
 .mt-mark[data-state='warn'] { border-color: var(--signal); background: transparent; box-shadow: inset 0 0 0 2px var(--paper), inset 0 0 0 5px var(--signal); }
 .mt-mark[data-state='fail'] { border-color: var(--signal); background: var(--signal); }
 .mt-mark[data-state='unknown'] { border-style: dashed; border-color: var(--mute); }
@@ -44,7 +45,8 @@
 .mt-export .w-progress-wrap { flex: 1 1 auto; }
 .mt-export-stage { flex: 0 0 auto; min-width: 16ch; font-size: 11px; color: var(--mute); text-align: right; }
 .mt-outcome { margin: 16px 0 0; border-top: 1px solid var(--rule); padding-top: 12px; font-size: 13px; line-height: 1.5; color: var(--ink); overflow-wrap: anywhere; }
-.mt-outcome::before { content: ''; display: inline-block; width: 8px; height: 8px; margin: 0 8px 1px 0; background: var(--ink); }
+.mt-outcome:not([data-verdict='ok'])::before { content: ''; display: inline-block; width: 8px; height: 8px; margin: 0 8px 1px 0; }
+.mt-outcome > .w-icon { display: inline-block; vertical-align: -3px; margin-right: 8px; }
 .mt-outcome[data-verdict='warn']::before,
 .mt-outcome[data-verdict='unknown']::before { background: transparent; outline: 1px solid var(--signal); }
 .mt-outcome[data-verdict='fail'] { color: var(--signal-ink); }

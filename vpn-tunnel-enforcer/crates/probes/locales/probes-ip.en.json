@@ -16,6 +16,7 @@
     },
     "leak": {
       "why": {
+        "control": "control request failed",
         "launch": "curl.exe did not start",
         "processTimeout": "the probe hung and was stopped",
         "bind": "the address could not be bound",
@@ -26,8 +27,9 @@
       },
       "probe": {
         "reached": "{{alias}} ({{local}}) is seen as {{ip}}",
-        "blocked": "{{alias}} ({{local}}): no way to the Internet (curl {{code}})",
+        "blocked": "{{alias}} ({{local}}): no connection (curl {{code}}); the unbound request succeeded",
         "unknown": {
+          "control": "{{alias}} ({{local}}): control request failed",
           "launch": "{{alias}} ({{local}}): not checked — curl.exe did not start",
           "processTimeout": "{{alias}} ({{local}}): not checked — the probe hung and was stopped",
           "bind": "{{alias}} ({{local}}): not checked — the address could not be bound (network changing?)",
@@ -50,6 +52,7 @@
         "directIpUnknown": "IP of apps outside the list, around the VPN: unknown",
         "disagreement": "IP checks disagree: another service sees {{other}}, the TUN shows {{default}}. Anycast and CDN routing can cause this, but part of the traffic may bypass the VPN",
         "unproven": {
+          "noCrossCheck": "Protection unconfirmed: the second IP service did not respond",
           "incomplete": "Protection not confirmed: physical adapters were not fully checked",
           "noTunIp": "Protection not confirmed: the public IP through the TUN is unknown",
           "noAddresses": "Protection not confirmed: no physical IPv4 addresses to test",
@@ -57,6 +60,7 @@
         }
       },
       "check": {
+        "pathUnknown": "Cannot verify the protected application's path for this session",
         "label": {
           "proxy": "Proxy",
           "ipv4": "Public IPv4",
@@ -64,6 +68,7 @@
           "self-test": "Physical adapter check",
           "adapters": "TUN/VPN adapters",
           "dns": "DNS",
+          "dns-capture": "DNS capture",
           "engine-log": "Engine log",
           "direct-out": "Apps' direct-out"
         },
@@ -81,8 +86,9 @@
           "directVpn": "Direct VPN (sing-box)",
           "directVpnOn": "No local proxy is used — sing-box holds the VLESS/Reality tunnel itself. This is normal.",
           "directVpnOff": "Direct VPN mode: no local proxy is needed. sing-box brings the tunnel up itself.",
-          "open": "The TCP port accepts connections",
-          "closed": "The port does not answer; the TUN cannot start through it",
+          "open": "The IP service replied over HTTPS via the proxy",
+          "closed": "The proxy refused the connection",
+          "unknown": "HTTPS access through the proxy is unconfirmed",
           "notNeeded": "Not needed: an external VPN is active",
           "externalOnly": "Found {{name}}. The app's tunnel is off on purpose, so no upstream proxy is needed now.",
           "missing": "Not set",

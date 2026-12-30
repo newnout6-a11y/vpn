@@ -151,7 +151,10 @@ impl TunnelOps for FakeTunnel {
     async fn remove_exception(&self, _id: String) -> AppResult<()> {
         Err(needs_admin())
     }
-    async fn release_kill_switch(&self) -> AppResult<RemoveReport> {
+    async fn cleanup_filters(
+        &self,
+        _mode: vpnte_winnet::wfp::FilterCleanup,
+    ) -> AppResult<RemoveReport> {
         Err(needs_admin())
     }
     fn ip_evidence(&self) -> watch::Receiver<IpEvidence> {

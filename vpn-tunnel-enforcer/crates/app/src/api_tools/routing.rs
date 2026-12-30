@@ -7,14 +7,16 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
-use vpnte_base::AppResult;
-use vpnte_base::types::ProxyKind;
+use vpnte_base::types::{ProxyKind, now_ms};
+use vpnte_base::{AppResult, Msg};
 use vpnte_core::net::{self, HostPort, Route};
 use vpnte_core::ops::{FeatureKind, RunOpts, Source};
-use vpnte_probes::diagnostics::RoutingInputs;
+use vpnte_core::settings::{AppScope, Settings};
 use vpnte_probes::diagnostics::routing::{
-    ECHO_TIMEOUT, EchoFn, EchoPath, HttpEcho, routing_test_with,
+    ECHO_TIMEOUT, EchoFn, EchoPath, HttpEcho, fetch, routing_test_with,
 };
+use vpnte_probes::diagnostics::{RoutingInputs, RoutingResult, RoutingVerdict, SmartRuCheck};
+use vpnte_tunnel::api::TunStatus;
 use vpnte_ui::availability::RoutingReport;
 use vpnte_winnet::adapters::TUN_V4;
 
@@ -22,22 +24,8 @@ use super::{Session, Shared, project};
 
 /// Runs the self-test for the session that runs now.
 pub(super) async fn run(shared: &Shared, cancel: CancellationToken) -> AppResult<RoutingReport> {
-    let session = shared.session()?;
-    let settings = shared.backend.settings.snapshot();
-    let (direct, tun_source, soft_proxy) = match &session {
-        Session::Off => (None, None, None),
-        Session::Tun { direct, .. } => (direct.clone(), Some(IpAddr::V4(TUN_V4.addr())), None),
-        Session::Proxy { proxy, direct } => (direct.clone(), None, Some(*proxy)),
-    };
-    let inputs = RoutingInputs {
-        tunnel_active: session.running(),
-        direct,
-        tun_source,
-        smart_ru: settings.smart_ru_split,
-        disable_geo_lookup: settings.disable_geo_lookup,
-        other_vpn: crate::api_maintenance::other_vpn().await,
-    };
-    let echo = echo_for(&inputs, soft_proxy);
+    let tunnel = shared.backend.tunnel()?.clone();
+    let config = shared.backend.settings.clone();
     let opts = RunOpts {
         source: Source::Ui,
         cancel: Some(cancel),
@@ -49,12 +37,84 @@ pub(super) async fn run(shared: &Shared, cancel: CancellationToken) -> AppResult
         .run(FeatureKind::RoutingCheck, opts, move |lease| async move {
             let token = lease.token().clone();
             let result = lease
-                .wait(async move { routing_test_with(&inputs, &echo, token).await })
+                .wait(async move {
+                    let job = async {
+                        let status = tunnel.runtime_status().borrow().clone();
+                        let settings = config.snapshot();
+                        let listed = status
+                            .listed_only
+                            .unwrap_or(settings.app_scope == AppScope::OnlyListed);
+                        measure(&status, &settings, listed, token.clone()).await
+                    };
+                    crate::api_maintenance::observe_session(
+                        tunnel.as_ref(),
+                        CancellationToken::new(),
+                        &token,
+                        job,
+                    )
+                    .await
+                })
                 .await??;
             lease.commit(|| Ok(result))
         })
         .await?;
     Ok(project::routing_report(&result))
+}
+
+/// The same live measurement for Availability, Maintenance and the full report.
+/// Never compare a deliberately excluded curl process to the direct route.
+pub(crate) async fn measure(
+    status: &TunStatus,
+    settings: &Settings,
+    listed_only: bool,
+    cancel: CancellationToken,
+) -> AppResult<RoutingResult> {
+    if cancel.is_cancelled() {
+        return Err(vpnte_base::AppError::cancelled());
+    }
+    let session = Session::of(status);
+    let unverified = |message| RoutingResult {
+        ran_at: now_ms(),
+        tunnel_active: true,
+        vpn_ip: None,
+        direct_ip: None,
+        split_works: false,
+        smart_ru: SmartRuCheck {
+            enabled: settings.smart_ru_split,
+            ..Default::default()
+        },
+        verdict: RoutingVerdict::Inconclusive,
+        message,
+    };
+    if listed_only && matches!(session, Session::Tun { .. }) {
+        return Ok(unverified(Msg::new("app.maintenance.route.listedOnly")));
+    }
+    if let Session::Proxy { proxy, .. } = &session
+        && let Err(reason) = crate::svc_tunnel::check_proxy_binding(*proxy, status.pid).await
+    {
+        return Ok(unverified(reason));
+    }
+    let (direct, tun_source, soft_proxy) = match &session {
+        Session::Off => (None, None, None),
+        Session::Tun { direct, .. } => (direct.clone(), Some(IpAddr::V4(TUN_V4.addr())), None),
+        Session::Proxy { proxy, direct } => (direct.clone(), None, Some(*proxy)),
+    };
+    let inputs = RoutingInputs {
+        tunnel_active: session.running(),
+        direct,
+        tun_source,
+        smart_ru: settings.smart_ru_split,
+        disable_geo_lookup: settings.disable_geo_lookup,
+        other_vpn: session.running() && crate::api_maintenance::other_vpn().await,
+    };
+    let echo = echo_for(&inputs, soft_proxy);
+    let result = routing_test_with(&inputs, &echo, cancel).await?;
+    if let Some(port) = soft_proxy
+        && let Err(reason) = crate::svc_tunnel::check_proxy_binding(port, status.pid).await
+    {
+        return Ok(unverified(reason));
+    }
+    Ok(result)
 }
 
 /// The echo requests of one run. `soft_proxy`: `Some` for a Soft session, whose "VPN" reads go
@@ -75,21 +135,12 @@ fn echo_for(inputs: &RoutingInputs, soft_proxy: Option<Option<u16>>) -> EchoFn {
     })
 }
 
-/// A client through the unauthenticated loopback mixed inbound (SOCKS5 with remote names, so
-/// the engine resolves and routes them as it does for the user's programs).
+/// Use the HTTP side of the mixed inbound, just like WinINet. A working
+/// SOCKS5 handshake is not evidence that an HTTP CONNECT will work.
 fn proxy_client(port: u16) -> AppResult<reqwest::Client> {
     let addr = HostPort::new("127.0.0.1", port)?;
-    net::builder_for(&Route::proxy(ProxyKind::Socks5, &addr, None), ECHO_TIMEOUT)?
+    net::builder_for(&Route::proxy(ProxyKind::Http, &addr, None), ECHO_TIMEOUT)?
         .pool_max_idle_per_host(0)
         .build()
         .map_err(|err| vpnte_base::AppError::internal(err.without_url()))
-}
-
-/// The body of a successful answer; `None` on any failure (as the probes' own echo).
-async fn fetch(client: reqwest::Client, url: &str) -> Option<String> {
-    let response = client.get(url).send().await.ok()?;
-    if !response.status().is_success() {
-        return None;
-    }
-    response.text().await.ok()
 }

@@ -23,6 +23,7 @@ use super::{Recheck, SessionTest};
 /// reaches it only when `leaky` (the filters let it out).
 struct FakeEnv {
     leaky: AtomicBool,
+    online: bool,
     pause_first: Option<(CancellationToken, CancellationToken)>,
 }
 
@@ -39,14 +40,21 @@ impl LeakEnv for FakeEnv {
             }
             .boxed();
         }
-        let bound = args.iter().any(|a| a == "--interface");
-        let reached = !bound || self.leaky.load(Ordering::SeqCst);
+        let bound = args.windows(2).find(|pair| pair[0] == "--interface");
+        let reached = self.online && (bound.is_none() || self.leaky.load(Ordering::SeqCst));
+        // Simulate the transport, not the verdict. The bound response must
+        // name the adapter below; the independent control uses the TUN.
+        let source = if bound.is_some() {
+            "192.0.2.10"
+        } else {
+            "172.19.0.1"
+        };
         let outcome = CurlOutcome {
             exit: Some(if reached { 0 } else { 7 }),
             stdout: if reached {
-                "198.51.100.7".into()
+                format!("8.8.4.4\n200|{source}|1.1.1.1|1|0.1")
             } else {
-                String::new()
+                "\n000|||0|0.1".into()
             },
             stderr: String::new(),
             launched: true,
@@ -94,6 +102,7 @@ fn recheck(
     let counted = ticks.clone();
     let env = Arc::new(FakeEnv {
         leaky: AtomicBool::new(leaky),
+        online: true,
         pause_first: None,
     });
     let recheck = Arc::new(Recheck {
@@ -191,6 +200,34 @@ async fn a_leak_is_published_and_repaired_at_once() {
     r.cancel.cancel();
 }
 
+/// AT-04-001: the same refused adapter dial is inconclusive if the reference
+/// request also failed. Do not promote an offline sample or start a repair.
+#[tokio::test]
+async fn an_offline_control_neither_certifies_the_filters_nor_triggers_repair() {
+    let (mut monitor, ticks, status) = recheck(true, false, QUIET);
+    Arc::get_mut(&mut monitor).unwrap().env = Arc::new(FakeEnv {
+        leaky: AtomicBool::new(false),
+        online: false,
+        pause_first: None,
+    });
+    let session = status.borrow().native_tun().unwrap();
+    let active = CancellationToken::new();
+    let result = run_self_test(&*monitor.env, KillSwitchLevel::Standard, &active).await;
+    assert!(!result.probes.is_empty());
+    let event = LeakEvent {
+        reason: "offline",
+        verdict: verdict(&result),
+        result,
+    };
+    monitor.take(event, session, &active).await;
+    let sample = monitor.results.borrow();
+    assert_eq!(
+        verdict(&sample.as_ref().unwrap().result),
+        SelfTestVerdict::Inconclusive
+    );
+    assert_eq!(ticks.load(Ordering::SeqCst), 0);
+}
+
 /// With the kill switch off (gate closed) no self-test runs; the filter check still does.
 #[tokio::test]
 async fn no_self_test_while_the_gate_is_closed() {
@@ -245,6 +282,7 @@ async fn a_new_run_drops_the_old_probe_even_with_the_same_pid_and_start_time() {
     let (began, dropped) = (CancellationToken::new(), CancellationToken::new());
     Arc::get_mut(&mut monitor).expect("not yet shared").env = Arc::new(FakeEnv {
         leaky: AtomicBool::new(false),
+        online: true,
         pause_first: Some((began.clone(), dropped.clone())),
     });
     let results = monitor.results.subscribe();

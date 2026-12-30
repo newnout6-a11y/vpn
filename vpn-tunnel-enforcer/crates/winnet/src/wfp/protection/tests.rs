@@ -34,6 +34,8 @@ struct World {
     persistent: BTreeMap<u64, FilterSpec>,
     fail_dynamic: bool,
     unconfirmed_session: bool,
+    unconfirmed_persistent: bool,
+    ignore_deletion: bool,
     fail_persistent: bool,
     /// The next call finds the dynamic session gone (BFE restart).
     lose_session: bool,
@@ -152,6 +154,9 @@ impl Backend for Fake {
         add: &[FilterSpec],
     ) -> Result<Vec<u64>, WfpError> {
         let mut w = self.0.lock();
+        if w.ignore_deletion && add.is_empty() {
+            return Ok(Vec::new());
+        }
         if w.fail_persistent {
             return Err(FAIL);
         }
@@ -167,6 +172,7 @@ impl Backend for Fake {
             dynamic: w.dynamic.keys().copied().collect(),
             persistent: w.persistent.keys().copied().collect(),
             unconfirmed_session: w.unconfirmed_session,
+            unconfirmed_persistent: w.unconfirmed_persistent,
             session_block: w
                 .dynamic
                 .values()
@@ -684,6 +690,66 @@ fn reset_network_protection() {
         (p.settings().level, store.levels()),
         (KillSwitchLevel::Off, vec![KillSwitchLevel::Off])
     );
+}
+
+#[test]
+fn evidence_idle_filter_repair_requires_policy_ownership_and_actual_removal() {
+    use KillSwitchLevel::{Off, Standard, Strict};
+    let (strict, fake) = with_service(Strict);
+    strict.startup().unwrap();
+    let count = fake.0.lock().persistent.len();
+    assert!(count > 0);
+    let before = fake.0.lock().churn.len();
+    for expected in [Off, Standard, Strict] {
+        assert!(matches!(
+            strict.repair_idle(expected),
+            Err(ProtectionError::RepairRefused)
+        ));
+    }
+    let dormant = over(&fake, Strict, Owner::App);
+    assert_eq!(dormant.level_in_force(), Standard);
+    assert!(
+        dormant.repair_idle(Standard).is_err(),
+        "even a dormant Always preference is kept"
+    );
+    drop(strict);
+    let other = over(&fake, Standard, Owner::Service("another-owner".into()));
+    assert!(other.repair_idle(Standard).is_err());
+    let owner = over(&fake, Standard, service_owner());
+    assert!(owner.repair_idle(Off).is_err());
+    fake.0.lock().unconfirmed_persistent = true;
+    assert!(owner.repair_idle(Standard).is_err());
+    assert_eq!(owner.filter_status().persistent_filters, None);
+    fake.0.lock().unconfirmed_persistent = false;
+    assert_eq!(fake.0.lock().churn.len(), before);
+    assert_eq!(fake.0.lock().persistent.len(), count);
+
+    // A backend can return Ok without changing the observed system.
+    fake.0.lock().ignore_deletion = true;
+    assert!(matches!(
+        owner.repair_idle(Standard),
+        Err(ProtectionError::CleanupUnverified)
+    ));
+    assert_eq!(fake.0.lock().persistent.len(), count);
+    fake.0.lock().ignore_deletion = false;
+    let done = owner.repair_idle(Standard).unwrap();
+    assert_eq!(done.filters, count);
+    assert!(!done.provider && !done.sublayer);
+    assert!(fake.0.lock().provider.is_some());
+    assert!(fake.0.lock().persistent.is_empty());
+    assert_eq!(owner.settings().level, Standard);
+
+    let writes = fake.0.lock().churn.len();
+    assert_eq!(
+        owner.repair_idle(Standard).unwrap(),
+        RemoveReport::default()
+    );
+    assert_eq!(fake.0.lock().churn.len(), writes);
+    owner.connect_begin(&[], &[]).unwrap();
+    assert!(matches!(
+        owner.repair_idle(Standard),
+        Err(ProtectionError::SessionActive)
+    ));
 }
 
 /// §6.5 update_settings: public Wi-Fi compatibility off adds the DNS block to the strict set

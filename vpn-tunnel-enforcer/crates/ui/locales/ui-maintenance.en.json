@@ -20,15 +20,19 @@
         "notChecked": "Not checked"
       },
       "health": {
-        "ok": "No critical recovery problems found",
+        "incomplete": "Some essential checks were inconclusive",
+        "ok": "The items checked are in order",
         "attention": "Health check finished: some items need attention",
         "failed": "The check could not run:"
       },
       "steps": {
-        "title": "What the auto-repair does",
-        "filters": "Network: remove the VPNTE filters",
-        "legacy": "Old version leftovers: undo its changes",
-        "engines": "Processes: stop stuck sing-box/xray",
+        "title": "What repair can do",
+        "filters": "Remove leftover VPN restrictions",
+        "legacy": "Remove leftovers from the old version",
+        "legacyCheck": "Check for leftovers from the old version",
+        "legacyNeedsAdmin": "Found leftovers from the old version. Removing them requires administrator privileges.",
+        "engines": "Stop unresponsive VPN processes",
+        "smartRu": "Smart RU: restore and recheck the lists",
         "pending": "Waiting…",
         "running": "Running…",
         "done": "Done",
@@ -36,17 +40,28 @@
         "changed": "Changed: {{items}}"
       },
       "repair": {
-        "disconnectFirst": "Disconnect the VPN first: the auto-repair changes nothing while protection is active.",
-        "done": "Auto-repair finished",
-        "warned": "Auto-repair finished with warnings",
-        "failed": "Auto-repair finished with errors",
+        "last": "Last repair",
+        "disconnectFirst": "Disconnect the VPN before starting a repair.",
+        "issues": "Issues after the check: {{count}}.",
+        "unknown": "Unverified checks: {{count}}.",
+        "resolved": "Issues no longer detected: {{count}}.",
+        "measuring": "Checking the system before making changes…",
+        "verifying": "Repeating the checks after repair…",
+        "comparison": "Before and after the repair at {{time}}",
+        "delta": "No longer observed: {{resolved}}. Remaining: {{remaining}}. First seen: {{new}}. Unverified: {{unknown}}.",
+        "incomparable": "Could not compare the two measurements.",
+        "incomplete": "The repair could not be verified",
+        "done": "The follow-up check found no issues",
+        "warned": "Some items need attention after repair",
+        "failed": "Errors during repair or the follow-up check",
         "recheckFailed": "The check afterwards did not run:"
       },
       "protectionTest": {
         "title": "Protection test",
+        "routeOk": "Your public address changes when using the VPN.",
         "needsVpn": "The protection test needs an active VPN",
-        "failed": "Protection test: a problem was found.",
-        "inconclusive": "The protection test is not conclusive.",
+        "failed": "Traffic may be bypassing the VPN.",
+        "inconclusive": "Could not verify protection.",
         "passed": "Protection test passed."
       },
       "export": {
@@ -54,19 +69,22 @@
         "progress": "Building the diagnostics archive",
         "saved": "Diagnostics saved: {{path}}",
         "failed": "Could not create the archive:",
-        "permissionHint": "Choose a local personal folder such as Documents. Shared and network folders and drives without ACLs may not be supported.",
+        "permissionHint": "Save the archive to a personal folder such as Documents.",
         "cleanupFailed": "Diagnostics cleanup not finished",
         "cleanupFailedBody": "Temporary diagnostics files could not be removed."
       },
       "results": {
         "title": "Check results",
-        "important": "Important items",
-        "nothingCritical": "The diagnostics found no critical network items.",
+        "details": "Details",
+        "stale": "The connection or settings changed. Run the check again.",
+        "previous": "Previous results",
+        "important": "System check",
+        "nothingCritical": "No issues found.",
         "ranAt": "checked {{time}}",
         "fullReport": "Full report: {{count}} items"
       },
       "protection": {
-        "title": "VPNTE network protection",
+        "title": "Network protection",
         "verified": "read from Windows {{time}}",
         "level": {
           "off": "Kill switch: off",
@@ -78,12 +96,16 @@
           "armed": "Ready: the filters come with the next connection.",
           "engaged": "Working: filters active, tunnel up.",
           "blockingStrict": "Strict mode: traffic outside the VPN is blocked, as intended.",
-          "blocking": "Traffic is blocked: the VPN dropped and the filters stayed. Reconnect the VPN or turn the kill switch off."
+          "blocking": "The VPN connection dropped. Traffic is blocked until you reconnect."
         },
         "bfeRunning": "The BFE service (Base Filtering Engine) is running.",
-        "bfeStopped": "The BFE service (Base Filtering Engine) is not running: the kill switch and route protection are unavailable.",
+        "bfeStopped": "The Windows filtering service has stopped. Leak protection is unavailable.",
         "filters": "VPNTE filters: {{dynamic}} session, {{persistent}} persistent.",
-        "leftoverFilters": "Persistent VPNTE filters left over: {{n}}. Repair removes them.",
+        "leftoverFilters": "Persistent VPNTE filters left over: {{n}}.",
+        "idleSessionFilters": "VPNTE session filters left after disconnecting: {{n}}.",
+        "bfeUnknown": "Could not check the Windows filtering service.",
+        "filtersUnknown": "VPNTE filter counts could not be verified.",
+        "firewallUnknown": "Could not read Windows Firewall outbound policies.",
         "strictMissing": "Strict mode is on but there are no persistent filters: nothing blocks traffic outside the VPN.",
         "fwBlock": {
           "domain": "Windows Firewall, Domain profile: outgoing connections are blocked by default (the profile is not in use).",
@@ -91,18 +113,18 @@
           "public": "Windows Firewall, Public profile: outgoing connections are blocked by default (the profile is not in use)."
         },
         "fwBlockActive": {
-          "domain": "Windows Firewall, active Domain profile: outgoing connections are blocked by default. Allow the VPN engines in Windows Firewall or set outbound to Allow.",
-          "private": "Windows Firewall, active Private profile: outgoing connections are blocked by default. Allow the VPN engines in Windows Firewall or set outbound to Allow.",
-          "public": "Windows Firewall, active Public profile: outgoing connections are blocked by default. Allow the VPN engines in Windows Firewall or set outbound to Allow."
+          "domain": "The firewall blocks outgoing connections on the domain network. Check that the VPN is allowed.",
+          "private": "The firewall blocks outgoing connections on the private network. Check that the VPN is allowed.",
+          "public": "The firewall blocks outgoing connections on the public network. Check that the VPN is allowed."
         }
       },
       "leak": {
-        "title": "Leak test result",
+        "title": "Leaks and routes",
         "checkedAt": "Checked: {{time}}",
-        "tunIp": "Public IP through TUN: {{ip}}",
+        "tunIp": "Ordinary request without binding: {{ip}}",
         "noIp": "no IP",
-        "reached": "seen as {{ip}}",
-        "notReached": "no external IP received (curl exit {{code}})",
+        "reached": "bound to this adapter, the service saw {{ip}}",
+        "notReached": "no bound connection (curl {{code}}); the unbound request succeeded",
         "unknown": "result unknown (curl exit {{code}}): {{why}}"
       },
       "category": {

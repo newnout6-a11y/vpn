@@ -166,7 +166,11 @@ async fn unelevated_service_refuses_privileged_operations() {
         (KillSwitchLevel::Standard, KillSwitchLevel::Standard)
     );
 
-    permission(t.release_kill_switch().await.unwrap_err());
+    permission(
+        t.cleanup_filters(vpnte_winnet::wfp::FilterCleanup::Manual)
+            .await
+            .unwrap_err(),
+    );
     permission(t.remove_exception("e1".into()).await.unwrap_err());
     permission(
         t.add_exception(ExceptionKind::Ip, "10.0.0.0/8".into(), "lan".into())

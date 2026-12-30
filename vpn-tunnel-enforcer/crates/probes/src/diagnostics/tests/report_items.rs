@@ -5,7 +5,7 @@ use vpnte_base::Msg;
 use vpnte_base::types::Verdict;
 
 use crate::diagnostics::checks::{self, Finding, Hy2Facts, ProfileFacts, ProxyState};
-use crate::diagnostics::endpoints::{endpoint_item, parse_write_out};
+use crate::diagnostics::endpoints::ENDPOINTS;
 use crate::diagnostics::sysinfo::{ServiceRow, ServiceStart};
 use crate::diagnostics::{Category, CheckItem, summarize};
 
@@ -30,30 +30,9 @@ fn benign_engine_noise() {
         .copied()
         .chain(["INFO started"])
         .collect();
-    assert_eq!(checks::engine_errors(lines), real.to_vec());
-}
-
-/// The engine log warns only while the TUN runs; with it stopped the lines are history (and
-/// the copy says so instead of "not used by the current route" while running).
-#[test]
-fn tun_log_item() {
-    let lines = vec![
-        "ERROR[1] outbound/vless[proxy-out]: connection to server failed: i/o timeout".to_owned(),
-    ];
-    let running = checks::tun_log_item(&lines, true);
     assert_eq!(
-        (running.verdict, running.value.key.as_ref()),
-        (Some(Verdict::Warn), "probes.diag.tunLog.errors")
-    );
-    let stopped = checks::tun_log_item(&lines, false);
-    assert_eq!(
-        (stopped.verdict, stopped.value.key.as_ref()),
-        (None, "probes.diag.tunLog.historical")
-    );
-    let clean = checks::tun_log_item(&[], true);
-    assert_eq!(
-        (clean.verdict, clean.value.key.as_ref()),
-        (Some(Verdict::Ok), "probes.diag.tunLog.clean")
+        crate::leak::check::summarize_engine_log(lines).errors,
+        real.to_vec()
     );
 }
 
@@ -129,6 +108,17 @@ fn bulk(n: usize) -> Vec<CheckItem> {
 /// AT-00-005 / F-143: only warn / fail items become finding rows, redacted and bounded.
 #[test]
 fn findings_are_redacted_and_bounded() {
+    let measured = CheckItem::new(
+        "exits",
+        Category::Routing,
+        "label",
+        Some(Verdict::Warn),
+        Msg::new("probes.routing.thirdExit").arg("vpn", "8.8.4.4"),
+    )
+    .details(vec!["9.9.9.9".into()], 1);
+    let logged = checks::findings(&[measured]);
+    assert_eq!(logged[0].reason, "probes.routing.thirdExit");
+    assert!(!format!("{logged:?}").contains("8.8.4.4"));
     let mut items = bulk(35);
     items.push(
         CheckItem::new(
@@ -180,7 +170,20 @@ fn findings_are_redacted_and_bounded() {
         Msg::new("v"),
     )
     .details(vec!["a".repeat(9_000)], 1);
-    assert!(checks::findings(&[long])[0].details.len() < 4_500);
+    assert!(format!("{:?}", checks::findings(&[long])).len() < 200);
+    let unknown = CheckItem::new(
+        "custom",
+        Category::Profile,
+        "label",
+        Some(Verdict::NotChecked),
+        Msg::new("auth")
+            .arg("code", 403)
+            .arg("name", "Private label"),
+    )
+    .details(vec!["name=Private label".into()], 1);
+    let logged = checks::findings(&[unknown]);
+    assert_eq!(logged[0].code, Some(403));
+    assert!(!format!("{logged:?}").contains("Private label"));
     // Healthy only: summary ok, no rows.
     let mut healthy = bulk(3);
     healthy.push(CheckItem::new(
@@ -220,8 +223,7 @@ fn proxy_rows_never_carry_credentials() {
     );
 }
 
-/// Direct VPN idle is informational, never a warning; a missing proxy next to another VPN's
-/// tunnel is fine; listeners without a selection warn.
+/// Direct VPN idle is informational; an unrelated tunnel cannot prove an upstream proxy.
 #[test]
 fn proxy_item_states() {
     let v = |s: ProxyState| {
@@ -242,7 +244,7 @@ fn proxy_item_states() {
             listeners: 0
         })
         .0,
-        None
+        Some(Verdict::NotChecked)
     );
     assert_eq!(
         v(ProxyState::Missing {
@@ -277,10 +279,41 @@ fn proxy_item_states() {
     );
 }
 
+#[test]
+fn client_names_and_typical_ports_are_not_evidence_of_working_or_failed_proxies() {
+    let running = [crate::diagnostics::ProcessRow {
+        name: "xray.exe".into(),
+        pid: 34,
+    }];
+    let listeners = [crate::diagnostics::ListenerInfo {
+        process: "new-client".into(),
+        pid: 34,
+        addr: "127.0.0.1:1080".parse().unwrap(),
+    }];
+    for rows in [
+        checks::client_items(Some(&listeners), Some(&running), false),
+        checks::client_items(Some(&[]), Some(&[]), false),
+    ] {
+        assert!(rows.iter().all(|i| i.verdict.is_none()));
+    }
+    for row in checks::client_items(None, None, false) {
+        assert_eq!(row.verdict, Some(Verdict::NotChecked));
+        assert_eq!(row.value.key, "probes.diag.readFailed");
+    }
+    assert!(
+        checks::adapter_items(&Err("access denied".into()))
+            .iter()
+            .all(|i| i.verdict == Some(Verdict::NotChecked))
+    );
+}
+
 /// `buildActiveProfileDiagnosticItems` vectors, over the facts the app takes from the profile.
 #[test]
 fn profile_item() {
-    let none = checks::profile_item(None);
+    let locked = checks::profile_item(Err(&Msg::new("locked")));
+    assert_eq!(locked.verdict, Some(Verdict::NotChecked));
+    assert_eq!(locked.value.key, "locked");
+    let none = checks::profile_item(Ok(None));
     assert_eq!(
         (none.id.as_str(), none.verdict, none.value.key.as_ref()),
         (
@@ -298,7 +331,7 @@ fn profile_item() {
         ech: true,
         ..Default::default()
     };
-    let item = checks::profile_item(Some(&naive));
+    let item = checks::profile_item(Ok(Some(&naive)));
     assert_eq!(item.verdict, None);
     assert!(item.details.contains(&"echConfigured=true".to_owned()));
     assert!(
@@ -321,7 +354,7 @@ fn profile_item() {
         warnings: vec![Msg::new("profiles.caps.udpOnTcpOnly")],
         ..Default::default()
     };
-    let item = checks::profile_item(Some(&hy2));
+    let item = checks::profile_item(Ok(Some(&hy2)));
     assert_eq!(item.verdict, Some(Verdict::Warn));
     for row in [
         "hy2Transport=QUIC/UDP",
@@ -388,6 +421,10 @@ fn service_items() {
         checks::service_items(&unknown, &[])[0].verdict,
         Some(Verdict::NotChecked)
     );
+    for incomplete in [&ok[..0], &ok[..1], &[ok[0].clone(), ok[0].clone()][..]] {
+        let rows = checks::service_items(incomplete, &unknown);
+        assert!(rows.iter().all(|i| i.verdict == Some(Verdict::NotChecked)));
+    }
 }
 
 /// A and AAAA are independent: an AAAA-only answer is fine; no answer fails.
@@ -397,6 +434,18 @@ fn dns_item() {
     let v6_only = checks::dns_item(&Ok(vec![ip("2606:2800:21f:cb07:6820:80da:af6b:8b2c")]));
     assert_eq!(v6_only.verdict, Some(Verdict::Ok));
     assert!(v6_only.details[0].starts_with("AAAA "));
+    for addr in [
+        "127.0.0.1",
+        "0.0.0.0",
+        "198.18.1.8",
+        "::ffff:192.168.0.1",
+        "::1",
+    ] {
+        for ips in [vec![ip(addr)], vec![ip("8.8.8.8"), ip(addr)]] {
+            let row = checks::dns_item(&Ok(ips));
+            assert_eq!(row.verdict, Some(Verdict::NotChecked), "{addr}");
+        }
+    }
     assert_eq!(
         checks::dns_item(&Ok(Vec::new())).verdict,
         Some(Verdict::Fail)
@@ -416,7 +465,10 @@ fn binaries_item() {
             ("wintun.dll", Some(427_552)),
             ("libcronet.dll", Some(1)),
         ],
-        &[("sing-box.exe", Some("1.14.4".into())), ("xray.exe", None)],
+        &[
+            ("sing-box.exe", Some(Ok("1.14.4".into()))),
+            ("xray.exe", None),
+        ],
     );
     assert_eq!(item.verdict, Some(Verdict::Fail));
     assert!(
@@ -445,7 +497,12 @@ async fn binaries_read_versions_through_the_engine_crate() {
         .iter()
         .all(|exe| resources.join(exe).is_file());
     if bundled {
-        let item = crate::diagnostics::report::binaries(&resources).await;
+        let item = crate::diagnostics::report::binaries(&[
+            resources.join("sing-box.exe"),
+            resources.join("xray.exe"),
+        ])
+        .await;
+        assert_eq!(item.verdict, Some(Verdict::Ok), "{:?}", item.details);
         let row = |name: &str| {
             item.details
                 .iter()
@@ -464,7 +521,9 @@ async fn binaries_read_versions_through_the_engine_crate() {
         );
     }
     let none = std::env::temp_dir().join("vpnte-probes-no-resources");
-    let item = crate::diagnostics::report::binaries(&none).await;
+    let item =
+        crate::diagnostics::report::binaries(&[none.join("sing-box.exe"), none.join("xray.exe")])
+            .await;
     assert_eq!(item.verdict, Some(Verdict::Fail));
     assert!(
         item.details
@@ -476,50 +535,50 @@ async fn binaries_read_versions_through_the_engine_crate() {
     );
 }
 
-/// curl output: any HTTP answer is reachable (5xx warns), a non-zero exit fails, a curl that
-/// could not run is "not checked".
+/// AT-04-001: a successful transfer still needs the right answer and socket evidence.
 #[test]
 fn endpoint_items() {
-    let o = parse_write_out(Some(0), "204|142.250.74.4|0.153201|");
+    use crate::curl::CurlOutcome;
+    let check = |endpoint: usize, code, body: &str, meta: &str| {
+        ENDPOINTS[endpoint].item(&CurlOutcome {
+            launched: true,
+            exit: Some(code),
+            stdout: format!("{body}\n{meta}"),
+            stderr: String::new(),
+        })
+    };
+    let ok = "200|10.0.0.1|1.2.3.4|1|0.15";
     assert_eq!(
-        (o.http_code, o.remote_ip, o.time_s),
-        (204, Some("142.250.74.4".parse().unwrap()), Some(0.153201))
+        check(2, 0, "", "204|10.0.0.1|1.2.3.4|1|0.153201").verdict,
+        Some(Verdict::Ok)
     );
-    let item = endpoint_item(
-        "endpoint-google",
-        "probes.diag.endpoint.google",
-        "https://www.google.com/generate_204",
-        Ok(o),
+    assert_eq!(check(2, 0, "", ok).verdict, Some(Verdict::Warn));
+    assert_eq!(
+        check(3, 0, "Microsoft Connect Test", ok).verdict,
+        Some(Verdict::Ok)
+    );
+    assert_eq!(check(3, 0, "Login", ok).verdict, Some(Verdict::Warn));
+    assert_eq!(
+        check(1, 0, "fl=1\nip=8.8.8.8", ok).verdict,
+        Some(Verdict::Ok)
     );
     assert_eq!(
-        (item.verdict, item.value.key.as_ref()),
-        (Some(Verdict::Ok), "probes.diag.endpoint.http")
+        check(1, 0, "ip=8.8.8.8\nip=9.9.9.9", ok).verdict,
+        Some(Verdict::Warn)
     );
-    let busy = endpoint_item(
-        "e",
-        "probes.diag.endpoint.store",
-        "u",
-        Ok(parse_write_out(Some(0), "503|1.2.3.4|1.0|")),
-    );
-    assert_eq!(busy.verdict, Some(Verdict::Warn));
-    let dns = parse_write_out(Some(6), "000||0.012|Could not resolve host: www.google.com");
-    let item = endpoint_item("e", "probes.diag.endpoint.google", "u", Ok(dns));
     assert_eq!(
-        (item.verdict, item.value.key.as_ref()),
-        (Some(Verdict::Fail), "probes.diag.endpoint.noConnection")
+        check(0, 0, "8.8.8.8", "000||1.2.3.4|1|1.0").verdict,
+        Some(Verdict::NotChecked)
     );
-    assert!(
-        item.details
-            .iter()
-            .any(|d| d.starts_with("curl exit=6 Could not resolve host"))
+    assert_eq!(
+        check(0, 0, "8.8.8.8", "403|10.0.0.1|1.2.3.4|1|0.1").verdict,
+        Some(Verdict::NotChecked)
     );
-    let missing = endpoint_item(
-        "e",
-        "probes.diag.endpoint.google",
-        "u",
-        Err("curl.exe not found".into()),
+    assert_eq!(check(0, 6, "", "000|||0|0.01").verdict, Some(Verdict::Fail));
+    assert_eq!(
+        ENDPOINTS[0].item(&CurlOutcome::not_launched()).verdict,
+        Some(Verdict::NotChecked)
     );
-    assert_eq!(missing.verdict, Some(Verdict::NotChecked));
 }
 
 /// The whole report on this machine (DNS, curl.exe, `sing-box version`, native reads). Read-only;
@@ -535,12 +594,19 @@ async fn real_report_runs() {
     let dirs = vpnte_core::paths::DataDirs::new(tmp.clone(), tmp.join("legacy"), resources);
     let inputs = ReportInputs {
         app_version: "2.0.0".into(),
+        engines: [
+            dirs.resources.join("sing-box.exe"),
+            dirs.resources.join("xray.exe"),
+        ],
         dirs,
         settings,
-        tunnel: TunnelFacts::default(),
-        proxy: None,
-        engine_log: Vec::new(),
-        profile: None,
+        tunnel: TunnelFacts {
+            capture: crate::leak::check::Capture::Idle,
+            upstream: None,
+            luid: None,
+        },
+        proxy: crate::leak::Mode::DirectVpn,
+        profile: Ok(None),
         routing: Vec::new(),
         extra: Vec::new(),
         own_pids: Vec::new(),
@@ -551,15 +617,30 @@ async fn real_report_runs() {
         .unwrap();
     for i in &report.items {
         println!(
-            "{:<28} {:<16} {} {:?}",
+            "{:<28} {:<16} {}",
             i.id,
             format!("{:?}", i.verdict),
-            i.value.key,
-            i.value.args
+            i.value.key
         );
     }
     println!("summary {:?} in {:?}", report.summary, started.elapsed());
-    assert!(report.items.len() >= 20);
+    for expected in ["binaries", "dns-resolve", "adapters", "services-core"] {
+        let row = report.items.iter().find(|i| i.id == expected).unwrap();
+        assert_eq!(
+            row.verdict,
+            Some(Verdict::Ok),
+            "{expected}: {}",
+            row.value.key
+        );
+    }
+    let ok = report
+        .items
+        .iter()
+        .filter(|i| i.category == Category::Internet && i.verdict == Some(Verdict::Ok));
+    assert!(
+        ok.count() >= 2,
+        "no independent confirmations of Internet access"
+    );
 }
 
 /// Cancelled before it starts: `Cancelled`, nothing read or run.
@@ -569,16 +650,20 @@ async fn cancelled_report_does_nothing() {
     let tmp = std::env::temp_dir().join("vpnte-probes-report-cancel");
     let inputs = ReportInputs {
         app_version: "2.0.0".into(),
+        engines: [tmp.join("sing-box.exe"), tmp.join("xray.exe")],
         dirs: vpnte_core::paths::DataDirs::new(
             tmp.clone(),
             tmp.join("legacy"),
             tmp.join("resources"),
         ),
         settings: vpnte_core::settings::Settings::default(),
-        tunnel: TunnelFacts::default(),
-        proxy: None,
-        engine_log: Vec::new(),
-        profile: None,
+        tunnel: TunnelFacts {
+            capture: crate::leak::check::Capture::Idle,
+            upstream: None,
+            luid: None,
+        },
+        proxy: crate::leak::Mode::DirectVpn,
+        profile: Ok(None),
         routing: Vec::new(),
         extra: Vec::new(),
         own_pids: Vec::new(),

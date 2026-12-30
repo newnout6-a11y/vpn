@@ -16,6 +16,54 @@ use super::demo::{DemoTrafficHistory, generated, sample};
 use super::*;
 use crate::schedule::tests::{en, lookup, render, ru};
 
+/// Type into the actual search box and navigate without waiting for an
+/// effect. Leaving the page should still release the expensive reader.
+#[tokio::test(start_paused = true)]
+async fn navigating_back_restores_the_search_in_this_window_only() {
+    use crate::pages::{Nav, Page, PageHost, PageRegistry, use_nav_provider};
+    use crate::test_support::{Shown, attr, input, settle};
+    use dioxus::core::Mutations;
+    use std::cell::Cell;
+
+    fn root() -> Element {
+        crate::widgets::Toasts::use_provider();
+        use_context_provider(|| {
+            Rc::new(DemoTrafficHistory::new("sample", 0)) as Rc<dyn TrafficHistoryApi>
+        });
+        let nav = use_nav_provider(Page::TrafficHistory, use_signal(|| false).into());
+        use_context::<Rc<Cell<Option<Nav>>>>().set(Some(nav));
+        let mut registry = PageRegistry::new();
+        registry.register(Page::TrafficHistory, TrafficHistoryPage);
+        rsx! {PageHost { registry }}
+    }
+
+    crate::test_locales::init_locales();
+    dioxus::html::set_event_converter(Box::new(dioxus::html::SerializedHtmlEventConverter));
+    let slot = Rc::new(Cell::<Option<Nav>>::new(None));
+    let mut dom = VirtualDom::new(root).with_root_context(slot.clone());
+    let mut edits = Mutations::default();
+    dom.rebuild(&mut edits);
+    let field = attr(
+        &dom,
+        &edits,
+        "placeholder",
+        "trafficHistory.searchPlaceholder",
+    );
+    let nav = slot.get().unwrap();
+    input(&dom, field, "api.example");
+    dom.in_runtime(|| nav.go(Page::Dashboard));
+    settle(&mut dom, 4, 5).await;
+    dom.in_runtime(|| nav.go(Page::TrafficHistory));
+    let mut shown = Shown::default();
+    dom.render_immediate(&mut shown);
+    assert!(shown.has("value", "api.example"), "{:?}", shown.attrs);
+    assert!(shown.shows("api.example.org"));
+    let mut other = VirtualDom::new(root).with_root_context(slot);
+    let mut fresh = Shown::default();
+    other.rebuild(&mut fresh);
+    assert!(!fresh.has("value", "api.example"));
+}
+
 fn utc_ms(y: i16, mo: i8, d: i8, h: i8, mi: i8, s: i8) -> i64 {
     date(y, mo, d)
         .at(h, mi, s, 0)

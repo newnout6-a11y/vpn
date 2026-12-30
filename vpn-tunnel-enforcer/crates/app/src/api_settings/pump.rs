@@ -256,7 +256,8 @@ fn rule_set_view(
     let active = backend.rule_sets.active(managed);
     let (active_source, managed_at) = match &active {
         Some((ActiveSource::Managed { since, .. }, _)) => (ui::RuleSource::Managed, Some(*since)),
-        _ => (ui::RuleSource::Bundled, None),
+        Some((ActiveSource::Bundled, _)) => (ui::RuleSource::Bundled, None),
+        None => (ui::RuleSource::Unavailable, None),
     };
     let service = backend.tunnel().ok().and_then(|t| t.service_rule_sets());
     let tunnel_note = service.and_then(|report| {
@@ -274,7 +275,7 @@ fn rule_set_view(
 
 /// The line for the lists the service reports, against the digest of the app's own set (the one
 /// it hands over); `None` when the service runs that very set.
-fn tunnel_note(report: &RuleSetsWire, ours: Option<&str>) -> Option<vpnte_base::Msg> {
+pub(crate) fn tunnel_note(report: &RuleSetsWire, ours: Option<&str>) -> Option<vpnte_base::Msg> {
     if report.digest.is_some() && report.digest.as_deref() == ours {
         return None;
     }

@@ -190,6 +190,14 @@ impl Conn {
     }
 }
 
+/// Only an explicit user reset may turn off "Always". The separate repair
+/// request carries the level observed before the caller acquired its lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterCleanup {
+    Manual,
+    RepairIdle { expected: KillSwitchLevel },
+}
+
 /// What the kill switch is doing right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KillSwitchState {
@@ -281,6 +289,10 @@ pub enum ProtectionError {
     /// Maintenance actions are refused while a TUN session exists.
     #[error("not possible while a VPN session is active")]
     SessionActive,
+    #[error("cannot confirm that these filters are idle and safe to repair")]
+    RepairRefused,
+    #[error("filter cleanup did not pass a fresh enumeration")]
+    CleanupUnverified,
     /// Saving failed and restoring the previous filters failed too.
     #[error("{0:?} change not confirmed: not saved and the previous filters could not be restored")]
     Unconfirmed(Unconfirmed),
@@ -292,7 +304,7 @@ impl ProtectionError {
         match self {
             ProtectionError::AccessDenied => ErrorKind::Permission,
             ProtectionError::Validation(_) => ErrorKind::Validation,
-            ProtectionError::SessionActive => ErrorKind::Conflict,
+            ProtectionError::SessionActive | ProtectionError::RepairRefused => ErrorKind::Conflict,
             ProtectionError::Persist(e) => e.kind,
             _ => ErrorKind::Internal,
         }
@@ -317,6 +329,8 @@ impl ProtectionError {
             ProtectionError::Validation(v) => v.msg(),
             ProtectionError::Persist(_) => Msg::new("winnet.wfp.error.persist"),
             ProtectionError::SessionActive => Msg::new("winnet.wfp.error.sessionActive"),
+            ProtectionError::RepairRefused => Msg::new("winnet.wfp.error.repairRefused"),
+            ProtectionError::CleanupUnverified => Msg::new("winnet.wfp.error.cleanupUnverified"),
             ProtectionError::Unconfirmed(Unconfirmed::Level) => {
                 Msg::new("winnet.wfp.error.levelUnconfirmed")
             }

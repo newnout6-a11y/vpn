@@ -120,9 +120,13 @@ fn proxy_item_cases() {
         (CheckStatus::Info, "probes.leak.check.proxy.directVpn")
     );
     assert_eq!(direct.details[0].key, "probes.leak.check.proxy.directVpnOn");
-    let addr = HostPort::parse("127.0.0.1:10808").unwrap();
+    let addr = vpnte_core::net::HostPort::parse("127.0.0.1:10808").unwrap();
     let mode = Mode::LocalProxy {
-        upstream: Some(addr),
+        upstream: Some(Route::proxy(
+            vpnte_base::types::ProxyKind::Socks5,
+            &addr,
+            None,
+        )),
     };
     assert_eq!(
         proxy_item(&mode, true, Some(true), None).status,
@@ -336,7 +340,16 @@ fn direct_out_audit() {
 fn no_leaks_needs_every_leak_item() {
     let e = evidence();
     let clean = super::super::self_test::tests::complete();
-    let audit = DirectAudit::default();
+    let audit = audit_direct(
+        &[conn(
+            "domain=example.org => route(direct-out)",
+            Some("example.org"),
+            None,
+            None,
+        )],
+        false,
+        &core,
+    );
     let lines: Vec<String> = vec!["INFO started".into()];
     let ok_items = || {
         vec![
@@ -355,6 +368,32 @@ fn no_leaks_needs_every_leak_item() {
     let mut items = ok_items();
     items.push(direct_out_item(Some(&audit), false));
     assert_eq!(summarize(&items), CheckStatus::NotChecked);
+}
+
+#[test]
+fn evidence_direct_out_needs_observed_connections_and_an_actual_rule() {
+    let result =
+        |c: &[ConnRecord]| direct_out_item(Some(&audit_direct(c, true, &core)), true).status;
+    assert_eq!(result(&[]), CheckStatus::NotChecked);
+    let sample = |rule| conn(rule, Some("example.org"), Some("8.8.8.8"), None);
+    for opaque in [
+        "something",
+        "final => route(direct-out)",
+        "a => route(proxy-out)",
+    ] {
+        assert_eq!(result(&[sample(opaque)]), CheckStatus::NotChecked);
+    }
+    assert_eq!(
+        result(&[sample("  FINAL  "), sample("opaque")]),
+        CheckStatus::Fail
+    );
+    assert_eq!(
+        result(&[sample("future-rule => route(direct-out)")]),
+        CheckStatus::Ok
+    );
+    let mut proxied = sample("final");
+    proxied.chains = vec!["proxy-out".into()];
+    assert_eq!(result(&[proxied]), CheckStatus::Ok);
 }
 
 /// isRuHostname vectors.
@@ -392,7 +431,7 @@ async fn cancelled_card_is_not_a_pass() {
     cancel.cancel();
     let input = CheckInput {
         mode: Mode::DirectVpn,
-        tunnel_up: true,
+        capture: Capture::Tun,
         evidence: evidence(),
         self_test: None,
         self_test_applies: true,
@@ -401,21 +440,32 @@ async fn cancelled_card_is_not_a_pass() {
     };
     let report = leak_check(&IpReader::new(), input, &cancel).await;
     assert_eq!(report.summary, CheckStatus::NotChecked);
-    assert_eq!(report.items.len(), 8);
-    let ids: Vec<&str> = report.items.iter().map(|i| i.id).collect();
-    assert_eq!(
-        ids,
-        [
-            "proxy",
-            "ipv4",
-            "ipv6",
-            "self-test",
-            "adapters",
-            "dns",
-            "engine-log",
-            "direct-out"
-        ]
-    );
+    assert!(!report.items.iter().any(|i| i.status == CheckStatus::Ok));
+    for id in ["ipv4", "dns-capture", "direct-out"] {
+        assert!(
+            report
+                .items
+                .iter()
+                .any(|i| i.id == id && i.status == CheckStatus::NotChecked)
+        );
+    }
+}
+
+#[test]
+fn ordinary_route_and_successful_dns_lookup_do_not_prove_capture() {
+    assert!(matches!(
+        Capture::Proxy(Some(8888)).route(),
+        Some(IpRoute::Loopback(_))
+    ));
+    for capture in [Capture::Proxy(None), Capture::ListedOnly, Capture::Unknown] {
+        assert!(capture.route().is_none());
+    }
+    let status = |c| dns_capture_item(c, true).status;
+    assert_eq!(status(Some(Canary::Captured)), CheckStatus::Ok);
+    assert_eq!(status(Some(Canary::Escaped)), CheckStatus::Warn);
+    assert_eq!(status(Some(Canary::NotCaptured)), CheckStatus::Info);
+    assert_eq!(status(Some(Canary::NoAnswer)), CheckStatus::NotChecked);
+    assert_eq!(status(None), CheckStatus::NotChecked);
 }
 
 const RU: &str = include_str!("../../../locales/probes-ip.ru.json");
@@ -468,13 +518,20 @@ fn locale_fragments_match_the_code() {
                 "self-test",
                 "adapters",
                 "dns",
+                "dns-capture",
                 "engine-log",
                 "direct-out",
             ],
         ),
         (
             "probes.leak.selfTest.unproven.",
-            vec!["incomplete", "noTunIp", "noAddresses", "probes"],
+            vec![
+                "incomplete",
+                "noTunIp",
+                "noCrossCheck",
+                "noAddresses",
+                "probes",
+            ],
         ),
         (
             "probes.leak.check.proxy.",
@@ -484,6 +541,7 @@ fn locale_fragments_match_the_code() {
                 "directVpnOff",
                 "open",
                 "closed",
+                "unknown",
                 "notNeeded",
                 "externalOnly",
                 "missing",

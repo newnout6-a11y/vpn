@@ -144,15 +144,22 @@ pub struct SystemReport {
 }
 
 /// Summary rule: `Fail` iff an item of a critical category failed; else `Warn` if any item
-/// warned or a non-critical one failed; else `Ok` when at least one item was judged `Ok`;
-/// `NotChecked` when nothing was (informational and not-checked rows never count as fine).
+/// warned or a non-critical one failed. An unavailable or ambiguous measurement
+/// cannot be made green by another successful measurement.
 pub fn summarize(items: &[CheckItem]) -> Verdict {
+    let mut keys = std::collections::HashSet::new();
     let judged = |v: Verdict| items.iter().filter(move |i| i.verdict == Some(v));
     if judged(Verdict::Fail).any(|i| i.category.is_critical()) {
         Verdict::Fail
     } else if judged(Verdict::Warn).next().is_some() || judged(Verdict::Fail).next().is_some() {
         Verdict::Warn
-    } else if judged(Verdict::Ok).next().is_some() {
+    } else if items.iter().any(|i| {
+        i.verdict == Some(Verdict::NotChecked)
+            || i.id.trim().is_empty()
+            || !keys.insert((i.category, &i.id))
+    }) {
+        Verdict::NotChecked
+    } else if judged(Verdict::Ok).any(|i| i.category.is_critical()) {
         Verdict::Ok
     } else {
         Verdict::NotChecked

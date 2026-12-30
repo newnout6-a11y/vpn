@@ -1,18 +1,20 @@
 # vpnte-cleanup — API map for dependent crates
 
 One-shot removal of what the old Electron app left in the system. One module, `legacy`, plus the
-crate's locale layer; the crate has no cargo features. The only
-consumer is `vpnte-app` (start-up, `--cleanup`, maintenance page).
+crate's locale layer; the crate has no cargo features. `vpnte-app` owns start-up, `--cleanup`
+and interactive repair. `vpnte-service` uses only the read-only machine inventory.
 
 - **`run` / `uninstall` are blocking** (COM, BFE, INetCfg, Toolhelp, process waits up to ~3 s per
   image name, the INetCfg write lock up to 5 s): call them from `tokio::task::spawn_blocking`.
-- **Only `run` / `uninstall` need elevation.** They first check `vpnte_winnet::elevation::is_elevated()`;
+- **`has_leftovers` / `run` / `uninstall` need elevation.** They first check `vpnte_winnet::elevation::is_elevated()`;
   unelevated they return `Err(AppError { kind: Permission, msg: "cleanup.legacy.needsAdmin" })`
-  before anything is read or written (the marker is not touched either). Everything else (`LOCALES`,
-  the marker / report / record methods, `StepId::key`) is pure and works unelevated, e.g. for the
-  maintenance page. Privilege model (NOADMIN §0, current phase): there is no helper service, so the
-  app calls `run` / `uninstall` only when its own process is elevated and shows the cleanup as
-  unavailable otherwise.
+  before anything is read or written. The desktop caller checks for a still installed or running
+  old application before classifying leftovers. A standard client asks the helper for a fresh
+  `LegacyInventory` before and after repair; the helper cannot replay journals or remove anything
+  on this request. For `sing-tun` rules it compares the fixed runtime layout under both the known
+  ProgramData folder and its Windows-provided short spelling, never opening a path from a rule.
+  A lookup error leaves the inventory unverified. Only an explicitly elevated process can call
+  `run` / `uninstall` successfully.
 - No events, no tasks, no shared state: calls return plain data. User-facing text is `Msg` / `Notice`;
   `StepRecord::detail` and the `tracing` lines (`info` per step, `warn` per failed step) are English.
 - Machine-wide data is found through the ProgramData known folder (`%ProgramData%\VPNTE`, not the
@@ -41,15 +43,17 @@ pub struct Context {
     pub strict_ready: bool,        // Protection::startup() returned Ok
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode { Startup /* honours the marker */, Again /* maintenance "run again": ignores it */ }
+pub enum Mode { Startup /* honours the marker */, Repair /* requires a fresh inventory */ }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Run {
-    NotDue,                        // Startup only: completed earlier, or MAX_ATTEMPTS failed runs
+    NotDue,                        // Startup: completed or exhausted; Repair: no leftovers found
     Deferred,                      // an old Electron instance runs, or could not be ruled out (process
                                    // list / a candidate's image unreadable): nothing done, no attempt
                                    // counted; try on a later start
     Finished(CleanupReport),       // steps ran; the marker holds their records
 }
+pub fn old_app_running() -> bool;          // desktop only; unreadable candidate also defers cleanup
+pub fn has_leftovers() -> AppResult<bool>; // blocking, read-only; Err is never a clean inventory
 pub fn run(marker: &Store<CleanupMarker>, ctx: &Context, mode: Mode) -> AppResult<Run>;
 pub fn uninstall(ctx: &Context) -> AppResult<CleanupReport>;   // `--cleanup` / uninstaller; no marker
 ```
@@ -66,7 +70,7 @@ store error of the first marker write (`core.store.*`).
 #[serde(rename_all = "camelCase", default)]
 pub struct CleanupMarker {
     pub completed_at: Option<UnixMs>,     // first run without a failed step
-    pub attempts: u32,                    // runs started (Startup and Again)
+    pub attempts: u32,                    // runs started (Startup and Repair)
     pub last_attempt_at: Option<UnixMs>,
     pub steps: Vec<StepRecord>,           // records of the last finished run
 }
@@ -107,7 +111,7 @@ pub enum Outcome { Done, Skipped /* deliberately left alone: no retry */, Failed
 ```
 
 ### Steps (spec firewall-recovery §6.6 / §6.7), in run order
-Each step is independent and adds one record. `S` = start-up / `Again`, `U` = `uninstall`.
+Each step is independent and adds one record. `S` = start-up / `Repair`, `U` = `uninstall`.
 
 | Step | Runs | What it does | Not `Done` when |
 | --- | --- | --- | --- |
@@ -147,9 +151,9 @@ match tokio::task::spawn_blocking(move || legacy::run(&m, &ctx, Mode::Startup)).
     Err(e) => tracing::warn!(error = %e, "legacy cleanup panicked"),
 }
 
-// Maintenance page: list `marker.snapshot().steps` as `record.msg()` (+ `detail` in diagnostics);
-// offer "run legacy cleanup again" when `marker.read(CleanupMarker::gave_up)`; the action calls
-// `legacy::run(&marker, &ctx, Mode::Again)` and shows `report.notices()`.
+// Maintenance: an elevated client uses `legacy::run(&marker, &ctx, Mode::Repair)`.
+// A standard client only checks. The per-user marker is history, not machine evidence.
+// An absent or older service, failed read or uncertain ownership means "not checked".
 
 // `--cleanup` / uninstaller (elevated): our own WFP objects first, then the old leftovers.
 let wfp_ok = vpnte_winnet::wfp::remove_all().is_ok();
@@ -182,10 +186,8 @@ banner channel.
 - Teredo / 6to4 / ISATAP restore (needs `netsh`, forbidden): prior states are only reported.
 - Removal of the old Wintun device (SetupDi `DIF_REMOVE`): report only.
 - The old EOS hosts-file line and its backup / log: left in place (editing `hosts` is riskier).
-- A read-only `scan()` API: diagnostics read the marker's step records instead.
 - Quarantine of corrupt journals: they stay where they are (old `*.corrupt-*` copies are deleted).
-- Hosting in `vpnte-service`: the service is a later, optional phase (NOADMIN §0); today the code
-  runs in the elevated app process only.
+- Replay of old journals by `vpnte-service`: only the read-only `has_leftovers()` is exposed.
 
 ## Not verified on a real machine (needs elevation; the unit tests cover the decisions)
 Every acting path: firewall profile writes and rule removal, legacy WFP deletion, INetCfg write lock /

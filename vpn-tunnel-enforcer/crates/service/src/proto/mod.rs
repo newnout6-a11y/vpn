@@ -18,7 +18,7 @@
 use serde::{Deserialize, Serialize};
 use vpnte_base::Msg;
 use vpnte_base::error::ErrorKind;
-use vpnte_base::types::{AdaptiveMode, ClientDevice, EnginePref, ProxyKind};
+use vpnte_base::types::{AdaptiveMode, ClientDevice, EnginePref, KillSwitchLevel, ProxyKind};
 use vpnte_engine::routing::dns::DnsAddr;
 use vpnte_engine::routing::domain::DomainRule;
 use vpnte_engine::routing::rulesets::handover::RuleSetFiles;
@@ -97,6 +97,11 @@ pub enum Request {
     KillSwitch(Box<ProtectionSettings>),
     /// Removes protection leftovers (refused while a session runs).
     Cleanup,
+    /// After Hello: automatic maintenance only, never turn off protection.
+    /// Older services can refuse it; the client must not retry with `Cleanup`.
+    RepairIdleFilters { expected: KillSwitchLevel },
+    /// After Hello only. Inspect fixed machine locations; no paths, no writes.
+    LegacyInventory,
     /// The caller's Windows user no longer uses the service (per-user uninstall); the last one
     /// leaving removes the service.
     ForgetMe,
@@ -350,6 +355,8 @@ pub enum Reply {
         sublayer: bool,
         provider: bool,
     },
+    /// Only a completed read returns a bit. Unknown ownership is a failed request.
+    LegacyInventory { leftovers: bool },
     /// To `Update`: the service's version and update state.
     Update(ServiceUpdateWire),
     /// To `ServiceLog`: the caller's lines of the service log.

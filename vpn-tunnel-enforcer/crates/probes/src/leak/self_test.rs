@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::FutureExt;
-use futures_util::future::{BoxFuture, Shared, WeakShared, join, join_all};
+use futures_util::future::{BoxFuture, Shared, WeakShared, join};
+use futures_util::stream::{self, StreamExt};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -22,7 +23,7 @@ use super::probe::{self, CurlOutcome, Reach, Why};
 use crate::public_ip::Family;
 
 /// Default-route read (goes wherever an ordinary app's traffic goes: the TUN when it works).
-const DEFAULT_URL: &str = "https://api.ipify.org";
+pub(super) const DEFAULT_URL: &str = "https://api.ipify.org";
 const DEFAULT_MAX_S: u64 = 6;
 /// Bound probes target IP literals: no DNS dependency, and immune to a FakeIP resolver whose
 /// TUN-only answer would make a bound connect "fail" and read as blocked (B-LT-2).
@@ -74,6 +75,9 @@ pub struct SelfTestResult {
     pub probes: Vec<AddrProbe>,
     /// False when the physical adapters could not be enumerated.
     pub inspection_complete: bool,
+    /// Absent in samples from older helpers: silence is not agreement.
+    #[serde(default)]
+    pub cross_checked: bool,
     pub services_disagree: Option<Disagreement>,
     pub cancelled: bool,
     /// Only the listed apps use the VPN (p-app-split) and `curl.exe` is not one of them: the
@@ -103,6 +107,7 @@ impl SelfTestResult {
             default_v4: None,
             probes: Vec::new(),
             inspection_complete: false,
+            cross_checked: false,
             services_disagree: None,
             cancelled: true,
             default_direct: false,
@@ -152,6 +157,8 @@ fn unproven(r: &SelfTestResult) -> Option<&'static str> {
         Some("noTunIp")
     } else if v4_probes().next().is_none() {
         Some("noAddresses")
+    } else if !r.cross_checked {
+        Some("noCrossCheck")
     } else if r
         .probes
         .iter()
@@ -249,6 +256,7 @@ fn probe_line(p: &AddrProbe) -> Msg {
             Why::Dns => "probes.leak.probe.unknown.dns",
             Why::Tls => "probes.leak.probe.unknown.tls",
             Why::BadAnswer => "probes.leak.probe.unknown.badAnswer",
+            Why::Control => "probes.leak.probe.unknown.control",
             Why::Curl => "probes.leak.probe.unknown.curl",
         }),
     };
@@ -320,16 +328,13 @@ pub async fn run_self_test(
         );
         let bound = async {
             match env.physical_addresses().await {
-                Ok(addrs) => (
-                    true,
-                    join_all(addrs.into_iter().map(|a| bound_probe(env, a))).await,
-                ),
+                Ok(addrs) => (true, adapter_probes(env, addrs).await),
                 Err(()) => (false, Vec::new()),
             }
         };
         let ((default, cross), (inspection_complete, probes)) =
             join(join(default, cross_check(env)), bound).await;
-        let default_v4 = match probe::parse_probe_ip(&default.stdout, Family::V4) {
+        let default_v4 = match probe::observed(&default, Family::V4) {
             Some(IpAddr::V4(v4)) => Some(v4),
             _ => None,
         };
@@ -348,6 +353,7 @@ pub async fn run_self_test(
             default_v4,
             probes,
             inspection_complete,
+            cross_checked: cross.is_some(),
             services_disagree,
             cancelled: false,
             default_direct: false,
@@ -364,19 +370,43 @@ pub async fn run_self_test(
     }
 }
 
-async fn bound_probe(env: &dyn LeakEnv, addr: PhysicalAddr) -> AddrProbe {
-    let (family, url) = match addr.ip {
-        IpAddr::V4(_) => (Family::V4, BOUND_URL_V4),
-        IpAddr::V6(_) => (Family::V6, BOUND_URL_V6),
+/// Compare like with like. A connection refusal or timeout to an IP literal
+/// means nothing if the unbound process cannot reach that *same* service.
+/// Share one control per family, not one per privacy address.
+async fn adapter_probes(env: &dyn LeakEnv, addrs: Vec<PhysicalAddr>) -> Vec<AddrProbe> {
+    let ask = |family: Family, bind| {
+        let url = match family {
+            Family::V4 => BOUND_URL_V4,
+            Family::V6 => BOUND_URL_V6,
+        };
+        let args = probe::curl_args(family, bind, BOUND_MAX_S, url);
+        env.curl(args, probe::process_timeout(BOUND_MAX_S))
     };
-    let args = probe::curl_args(family, Some(addr.ip), BOUND_MAX_S, url);
-    let outcome = env.curl(args, probe::process_timeout(BOUND_MAX_S)).await;
-    AddrProbe {
-        reach: probe::classify(&outcome, family),
-        stderr_tail: outcome.stderr_tail(),
-        alias: addr.alias,
-        local: addr.ip,
-    }
+    let control =
+        |family| async move { probe::observed(&ask(family, None).await, family).is_some() };
+    let v4 = control(Family::V4).shared();
+    let v6 = control(Family::V6).shared();
+    stream::iter(addrs)
+        .map(|addr| {
+            let family = Family::of(addr.ip);
+            let check = match family {
+                Family::V4 => v4.clone(),
+                Family::V6 => v6.clone(),
+            };
+            let bound = ask(family, Some(addr.ip));
+            async move {
+                let (outcome, available) = join(bound, check).await;
+                AddrProbe {
+                    reach: probe::classify(&outcome, addr.ip, available),
+                    stderr_tail: outcome.stderr_tail(),
+                    alias: addr.alias,
+                    local: addr.ip,
+                }
+            }
+        })
+        .buffered(4)
+        .collect()
+        .await
 }
 
 /// First IPv4 any cross-check service reports, trying them in order.
@@ -384,7 +414,7 @@ async fn cross_check(env: &dyn LeakEnv) -> Option<IpAddr> {
     for url in CROSS_URLS {
         let args = probe::curl_args(Family::V4, None, CROSS_MAX_S, url);
         let outcome = env.curl(args, probe::process_timeout(CROSS_MAX_S)).await;
-        if let Some(ip) = probe::parse_probe_ip(&outcome.stdout, Family::V4) {
+        if let Some(ip) = probe::observed(&outcome, Family::V4) {
             return Some(ip);
         }
     }

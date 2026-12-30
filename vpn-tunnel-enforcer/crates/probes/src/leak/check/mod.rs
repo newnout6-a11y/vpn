@@ -19,10 +19,11 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use vpnte_base::Msg;
 use vpnte_base::types::{UnixMs, Verdict, now_ms};
-use vpnte_core::net::HostPort;
+use vpnte_core::net::Route;
 
 use crate::ip_monitor::IpEvidence;
 use crate::leak::self_test::SelfTestResult;
+use crate::netmode::{Canary, WireLookup, dns_canary};
 use crate::public_ip::{Family, IpReader, IpRoute, WAVE_BUDGET};
 
 pub use direct::{ConnRecord, DirectAudit, audit_direct, direct_out_item, is_ru_hostname};
@@ -58,7 +59,7 @@ impl CheckStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckItem {
     /// Stable id: `proxy`, `ipv4`, `ipv6`, `self-test`, `adapters`, `dns`, `engine-log`,
-    /// `direct-out`.
+    /// `dns-capture`, `direct-out`.
     pub id: &'static str,
     pub label: Msg,
     pub status: CheckStatus,
@@ -139,14 +140,50 @@ pub enum Mode {
     /// sing-box itself is the tunnel core: there is no local proxy to probe.
     DirectVpn,
     /// sing-box chains to a local upstream proxy (another VPN client); `None` = not configured.
-    LocalProxy { upstream: Option<HostPort> },
+    LocalProxy { upstream: Option<Route> },
+    /// The configured credentials or active endpoint could not be retrieved.
+    Unavailable,
+}
+
+/// Scope matters: the ordinary (unproxied) exit in Soft or listed-only mode
+/// is not a measurement of what a protected program sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Capture {
+    Idle,
+    Tun,
+    ListedOnly,
+    Proxy(Option<u16>),
+    Unknown,
+}
+
+impl Capture {
+    fn route(self) -> Option<IpRoute> {
+        match self {
+            Self::Idle | Self::Tun => Some(IpRoute::Direct),
+            Self::Proxy(Some(port)) if port != 0 => {
+                Some(IpRoute::Loopback(vpnte_base::types::Loopback {
+                    port,
+                    creds: None,
+                }))
+            }
+            _ => None,
+        }
+    }
+
+    async fn dns(self) -> Option<Canary> {
+        match self {
+            Self::Tun | Self::ListedOnly => Some(dns_canary(&WireLookup).await),
+            Self::Proxy(_) => Some(Canary::NotCaptured),
+            Self::Idle | Self::Unknown => None,
+        }
+    }
 }
 
 /// What the card cannot measure itself: the tunnel and the engine own it.
 #[derive(Debug, Clone)]
 pub struct CheckInput {
     pub mode: Mode,
-    pub tunnel_up: bool,
+    pub capture: Capture,
     /// IP monitor snapshot (adopted exit and home IP).
     pub evidence: IpEvidence,
     /// Latest self-test of this session, if one ran.
@@ -165,7 +202,7 @@ pub const CHECK_DEADLINE: Duration = Duration::from_secs(15);
 const DNS_TIMEOUT: Duration = Duration::from_secs(3);
 const PROXY_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Runs the card: public IPv4 / IPv6 over the OS route (what ordinary apps see), the
+/// Runs the card: public IPv4 / IPv6 over the appropriate application route, the
 /// physical adapters' IPv6, foreign tunnels, the OS resolver and the configured upstream, all
 /// concurrently within [`CHECK_DEADLINE`]; whatever did not finish is `NotChecked`.
 pub async fn leak_check(
@@ -173,32 +210,54 @@ pub async fn leak_check(
     input: CheckInput,
     cancel: &CancellationToken,
 ) -> CheckReport {
-    let (v4, v6, physical, foreign, dns, proxy) = tokio::join!(
-        bounded(
-            reader.wave(&IpRoute::Direct, Family::V4, WAVE_BUDGET, cancel),
-            cancel
-        ),
-        bounded(
-            reader.wave(&IpRoute::Direct, Family::V6, WAVE_BUDGET, cancel),
-            cancel
-        ),
+    let selected = input.capture.route();
+    let route = selected.as_ref();
+    let wave = |family| async move { reader.wave(route?, family, WAVE_BUDGET, cancel).await };
+    let (v4, v6, physical, foreign, dns, canary, proxy) = tokio::join!(
+        bounded(wave(Family::V4), cancel),
+        bounded(wave(Family::V6), cancel),
         bounded(blocking(physical_v6), cancel),
         bounded(blocking(foreign_tunnels), cancel),
         bounded(resolves("example.com"), cancel),
+        bounded(input.capture.dns(), cancel),
         bounded(probe_upstream(&input.mode), cancel),
     );
-    let up = input.tunnel_up;
+    let up = input.capture != Capture::Idle;
     let first_foreign = foreign.as_ref().and_then(|f| f.first()).map(String::as_str);
+    let ip = |item: CheckItem| {
+        if route.is_none() {
+            CheckItem::new(
+                item.id,
+                CheckStatus::NotChecked,
+                Msg::new("probes.leak.check.pathUnknown"),
+            )
+        } else {
+            item
+        }
+    };
     CheckReport::new(vec![
         proxy_item(&input.mode, up, proxy, first_foreign),
-        ipv4_item(v4.map(|s| s.ip), &input.evidence, up),
-        ipv6_item(v6.map(|s| s.ip), physical.as_deref(), up),
+        ip(ipv4_item(v4.map(|s| s.ip), &input.evidence, up)),
+        ip(ipv6_item(v6.map(|s| s.ip), physical.as_deref(), up)),
         self_test_item(input.self_test.as_ref(), input.self_test_applies),
         adapters_item(foreign.as_deref(), up),
         dns_item(dns, up),
+        dns_capture_item(canary, up),
         engine_log_item(input.engine_log.as_deref(), up),
         direct_out_item(input.direct.as_ref(), up),
     ])
+}
+
+fn dns_capture_item(canary: Option<Canary>, up: bool) -> CheckItem {
+    let status = match canary {
+        Some(Canary::Captured) => CheckStatus::Ok,
+        Some(Canary::Escaped) => CheckStatus::Warn,
+        Some(Canary::NotCaptured) => CheckStatus::Info,
+        _ if !up => CheckStatus::Info,
+        _ => CheckStatus::NotChecked,
+    };
+    let message = canary.map_or_else(|| Msg::new("probes.leak.check.dns.notProbed"), Canary::msg);
+    CheckItem::new("dns-capture", status, message)
 }
 
 async fn bounded<T>(fut: impl Future<Output = Option<T>>, cancel: &CancellationToken) -> Option<T> {
@@ -237,18 +296,28 @@ async fn resolves(host: &'static str) -> Option<bool> {
     Some(lookup.is_ok_and(|found| found.is_ok_and(|mut addrs| addrs.next().is_some())))
 }
 
-async fn probe_upstream(mode: &Mode) -> Option<bool> {
+/// A successful TCP connection is not evidence of usable egress. If HTTPS
+/// fails, only a refused local port proves the proxy is down; all other
+/// failures (including a blocked echo host) remain inconclusive.
+pub(crate) async fn probe_upstream(mode: &Mode) -> Option<bool> {
     let Mode::LocalProxy {
-        upstream: Some(addr),
+        upstream: Some(route @ Route::Proxy { url }),
     } = mode
     else {
         return None;
     };
-    let connect = tokio::net::TcpStream::connect(addr.to_string());
-    Some(matches!(
-        tokio::time::timeout(PROXY_TIMEOUT, connect).await,
-        Ok(Ok(_))
-    ))
+    if crate::local_proxy::verify_route(route, crate::local_proxy::VERIFY_TIMEOUT)
+        .await
+        .is_some()
+    {
+        return Some(true);
+    }
+    let host = url.host_str()?.trim_matches(['[', ']']);
+    let connect = tokio::net::TcpStream::connect((host, url.port_or_known_default()?));
+    match tokio::time::timeout(PROXY_TIMEOUT, connect).await {
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => Some(false),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

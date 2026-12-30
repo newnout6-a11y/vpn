@@ -95,9 +95,14 @@ fn CheckResult(check: NetCheckView) -> Element {
             if check.via_session {
                 p { class: "mt-meta", {t!("ui.maintenance.network.viaSession")} }
             }
-            ul { class: "mt-lines",
-                for step in check.steps.iter() {
-                    StepLine { key: "{step.kind:?}", step: step.clone() }
+            if !check.steps.is_empty() {
+                details { class: "mt-report",
+                    summary { class: "mt-report-toggle", {t!("ui.maintenance.results.details")} }
+                    ul { class: "mt-lines",
+                        for step in check.steps.iter() {
+                            StepLine { key: "{step.kind:?}", step: step.clone() }
+                        }
+                    }
                 }
             }
         }

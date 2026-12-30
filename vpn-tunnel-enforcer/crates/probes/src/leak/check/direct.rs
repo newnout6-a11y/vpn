@@ -23,6 +23,10 @@ pub struct ConnRecord {
 /// Direct-out traffic of the session, classified by what routed it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DirectAudit {
+    /// Public application connections with usable routing evidence.
+    pub observed: usize,
+    /// Records without a destination, chain or interpretable direct rule.
+    pub unknown: usize,
     /// Public destinations sent direct without any rule (up to 5 examples, IP or host).
     pub leaked: Vec<String>,
     pub leaked_count: usize,
@@ -43,16 +47,39 @@ pub fn audit_direct(
     is_core_process: &dyn Fn(&str) -> bool,
 ) -> DirectAudit {
     let mut audit = DirectAudit::default();
-    for c in conns
-        .iter()
-        .filter(|c| c.chains.iter().any(|h| h == "direct-out"))
-    {
+    for c in conns {
         if c.destination_ip.is_some_and(|ip| !net::is_public_ip(ip)) {
             continue;
         }
+        let direct = c.chains.iter().any(|h| h == "direct-out");
         if c.process_path.as_deref().is_some_and(is_core_process) {
-            audit.core += 1;
-        } else if !c.rule.is_empty() && !c.rule.eq_ignore_ascii_case("final") {
+            audit.core += usize::from(direct);
+            continue;
+        }
+        if c.chains.iter().all(|h| h.trim().is_empty())
+            || (c.destination_ip.is_none() && c.host.as_deref().is_none_or(|h| h.trim().is_empty()))
+        {
+            audit.unknown += 1;
+            continue;
+        }
+        if !direct {
+            audit.observed += 1;
+            continue;
+        }
+        let rule = c.rule.trim();
+        if !rule.is_empty() && !rule.eq_ignore_ascii_case("final") {
+            // A new/opaque rule representation is not proof of an exception.
+            // Inspect the matched action, not a catalogue of rule names.
+            let matched = rule.rsplit_once("=>").is_some_and(|(condition, action)| {
+                !condition.trim().is_empty()
+                    && !condition.trim().eq_ignore_ascii_case("final")
+                    && action.trim() == "route(direct-out)"
+            });
+            if !matched {
+                audit.unknown += 1;
+                continue;
+            }
+            audit.observed += 1;
             audit.by_rule += 1;
             if smart_ru && c.host.as_deref().is_some_and(is_ru_hostname) {
                 audit.smart_ru += 1;
@@ -87,6 +114,9 @@ pub fn direct_out_item(audit: Option<&DirectAudit>, tunnel_up: bool) -> CheckIte
         let value = key("leaked").arg("count", a.leaked_count);
         return CheckItem::new("direct-out", CheckStatus::Fail, value)
             .detail(key("examples").arg("list", a.leaked.join(", ")));
+    }
+    if a.unknown > 0 || a.observed == 0 {
+        return CheckItem::new("direct-out", CheckStatus::NotChecked, key("noData"));
     }
     let value = key(if a.by_rule + a.core == 0 {
         "none"

@@ -102,7 +102,10 @@ impl NetEpoch {
 /// banner disappears until a check of the new network finishes).
 pub(super) fn network_changed(epoch: &NetEpoch, state: &watch::Sender<MaintenanceState>) {
     epoch.advance();
-    state.send_modify(|s| s.network.last = None);
+    state.send_modify(|s| {
+        s.network.last = None;
+        s.invalidate_checks();
+    });
 }
 
 /// What a run probes.

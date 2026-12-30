@@ -1,15 +1,15 @@
 //! The full health-check report (old "Health check"): every group read in parallel, items in the
 //! old order, warn / fail findings logged at info level (report data, not a new app fault), and
 //! the summary rule of [`summarize`](super::summarize).
-use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 use vpnte_base::types::{Engine, now_ms};
 use vpnte_base::{AppError, AppResult, Msg};
 use vpnte_core::paths::DataDirs;
-use vpnte_core::settings::{ConnectionMode, Settings};
+use vpnte_core::settings::Settings;
 use vpnte_winnet::adapters::{self, Adapter, Family, Route};
 
 use super::checks::{self, ProxyState};
@@ -17,12 +17,13 @@ pub use super::checks::{Hy2Facts, ProfileFacts};
 use super::listeners::{CLIENT_PROCESS, proxy_listeners};
 use super::sysinfo::{self, OsInfo, ProcessRow, ServiceRow};
 use super::{CheckItem, SystemReport, endpoints, summarize};
-use crate::local_proxy::{ListenerRow, LocalProxy, SystemProxy, listener_rows};
+use crate::leak::check::{Capture, Mode, probe_upstream};
+use crate::local_proxy::{ListenerRow, SystemProxy, listener_rows};
 
 /// The tunnel as the runtime reports it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunnelFacts {
-    pub running: bool,
+    pub capture: Capture,
     /// What the TUN forwards to (`127.0.0.1:10808 (socks5)` or the profile's protocol).
     pub upstream: Option<String>,
     /// LUID of our TUN while it runs.
@@ -34,13 +35,13 @@ pub struct TunnelFacts {
 pub struct ReportInputs {
     pub app_version: String,
     pub dirs: DataDirs,
+    /// Files selected by the engine update channel (sing-box, Xray).
+    pub engines: [PathBuf; 2],
     pub settings: Settings,
     pub tunnel: TunnelFacts,
-    /// The proxy Hard mode would use (a probed override or the detector's result).
-    pub proxy: Option<LocalProxy>,
-    /// Lines of the current engine log session, oldest first.
-    pub engine_log: Vec<String>,
-    pub profile: Option<ProfileFacts>,
+    /// Active or selected next upstream. The report measures it itself.
+    pub proxy: Mode,
+    pub profile: Result<Option<ProfileFacts>, Msg>,
     /// Leak-check items, copied into the Routing group (a failure there is critical).
     pub routing: Vec<CheckItem>,
     /// Items owned by other crates (rule sets, traffic capture), appended as given.
@@ -54,7 +55,6 @@ pub const ENGINE_FILES: [&str; 4] = ["sing-box.exe", "xray.exe", "wintun.dll", "
 /// Name the DNS check resolves.
 pub const DNS_PROBE_HOST: &str = "example.com";
 const DNS_TIMEOUT: Duration = Duration::from_secs(10);
-const PROXY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Machine state read on a blocking thread.
 struct Machine {
@@ -62,36 +62,56 @@ struct Machine {
     elevated: bool,
     adapters: Result<Vec<Adapter>, String>,
     routes: Result<Vec<Route>, String>,
-    listeners: Vec<ListenerRow>,
-    processes: Vec<ProcessRow>,
+    listeners: Option<Vec<ListenerRow>>,
+    processes: Option<Vec<ProcessRow>>,
     core_services: Vec<ServiceRow>,
     other_services: Vec<ServiceRow>,
     system_proxy: SystemProxy,
-    external_tunnel: bool,
+    external_tunnel: Option<bool>,
     best_via_tun: Option<bool>,
 }
 
 fn read_machine(tun_luid: Option<u64>) -> Machine {
     let routes = adapters::routes(Family::V4)
         .map_err(|e| e.to_string())
-        .map(|mut v4| {
-            v4.extend(adapters::routes(Family::V6).unwrap_or_default());
-            v4
+        .and_then(|mut v4| {
+            v4.extend(adapters::routes(Family::V6).map_err(|e| e.to_string())?);
+            Ok(v4)
         });
     let aliases = adapters::alias::all_aliases();
     let own: Vec<&str> = aliases.iter().map(String::as_str).collect();
-    let external_tunnel =
-        adapters::foreign_tun::detect(tun_luid, &own).is_ok_and(|f| !f.is_empty());
-    let best_via_tun = tun_luid.map(|luid| {
-        adapters::best_route(IpAddr::from([1, 1, 1, 1])).is_ok_and(|best| best.luid == luid)
+    let external_tunnel = adapters::foreign_tun::detect(tun_luid, &own)
+        .ok()
+        .map(|f| !f.is_empty());
+    let adapters = adapters::inventory().map_err(|e| e.to_string());
+    let best_via_tun = tun_luid.and_then(|luid| {
+        let inventory = adapters.as_ref().ok()?;
+        let Some(a) = inventory.iter().find(|a| a.luid == luid) else {
+            return Some(false);
+        };
+        let dual_stack = a
+            .addresses
+            .iter()
+            .any(|addr| addr.ip == adapters::TUN_V6.addr());
+        // route_proof re-reads the adapter identity and asks Windows about
+        // several unrelated destinations, including IPv6 on a dual-stack TUN.
+        adapters::route_proof(&adapters::OwnedTun {
+            alias: a.alias.clone(),
+            luid,
+            guid: a.guid,
+            if_index: a.if_index,
+            v4: adapters::TUN_V4,
+            v6: dual_stack.then_some(adapters::TUN_V6),
+        })
+        .ok()
     });
     Machine {
         os: sysinfo::os_info(),
         elevated: vpnte_winnet::elevation::is_elevated(),
-        adapters: adapters::inventory().map_err(|e| e.to_string()),
+        adapters,
         routes,
-        listeners: listener_rows().unwrap_or_default(),
-        processes: sysinfo::processes().unwrap_or_default(),
+        listeners: listener_rows().ok(),
+        processes: sysinfo::processes().ok(),
         core_services: checks::CORE_SERVICES
             .iter()
             .map(|s| sysinfo::service(s))
@@ -123,26 +143,37 @@ async fn resolve_probe() -> Result<Vec<IpAddr>, String> {
 
 /// `<engine> version` through the engine crate, so an elevated app checks the release pins first
 /// like for every other engine run. A refusal or failure is shown as such, never as "not run".
-async fn engine_version(engine: Engine, exe: &Path) -> String {
+async fn engine_version(engine: Engine, exe: &Path) -> Result<String, String> {
+    let path = exe.to_owned();
+    let _files = tokio::task::spawn_blocking(move || vpnte_engine::pin::inspect(engine, &path))
+        .await
+        .map_err(|_| "inspection unavailable".to_owned())??;
     let version = match engine {
         Engine::SingBox => vpnte_engine::singbox_process::engine_version(exe).await,
         Engine::Xray => vpnte_engine::xray_process::engine_version(exe).await,
         #[cfg(feature = "lab")]
         Engine::Mihomo => vpnte_engine::mihomo_process::engine_version(exe).await,
     };
-    match version {
-        Ok((major, minor, patch)) => format!("{major}.{minor}.{patch}"),
-        Err(err) => format!("failed ({err})"),
-    }
+    version
+        .map(|(major, minor, patch)| format!("{major}.{minor}.{patch}"))
+        .map_err(|_| "version unavailable".to_owned())
 }
 
-pub(super) async fn binaries(resources: &Path) -> CheckItem {
+pub(super) async fn binaries([singbox, xray]: &[PathBuf; 2]) -> CheckItem {
+    let resources = singbox.parent().unwrap_or(Path::new(""));
+    let paths = [
+        singbox.clone(),
+        xray.clone(),
+        resources.join("wintun.dll"),
+        resources.join("libcronet.dll"),
+    ];
     let files: Vec<(&str, Option<u64>)> = ENGINE_FILES
         .iter()
-        .map(|name| {
+        .zip(paths)
+        .map(|(name, path)| {
             (
                 *name,
-                std::fs::metadata(resources.join(name))
+                std::fs::metadata(path)
                     .ok()
                     .filter(|m| m.is_file())
                     .map(|m| m.len()),
@@ -150,25 +181,17 @@ pub(super) async fn binaries(resources: &Path) -> CheckItem {
         })
         .collect();
     let mut versions = Vec::new();
-    for (exe, engine) in [
-        ("sing-box.exe", Engine::SingBox),
-        ("xray.exe", Engine::Xray),
+    for (exe, engine, path) in [
+        ("sing-box.exe", Engine::SingBox, singbox),
+        ("xray.exe", Engine::Xray, xray),
     ] {
-        let path = resources.join(exe);
         let version = match path.is_file() {
-            true => Some(engine_version(engine, &path).await),
+            true => Some(engine_version(engine, path).await),
             false => None,
         };
         versions.push((exe, version));
     }
     checks::binaries_item(&files, &versions)
-}
-
-async fn tcp_open(addr: SocketAddr) -> bool {
-    matches!(
-        tokio::time::timeout(PROXY_PROBE_TIMEOUT, tokio::net::TcpStream::connect(addr)).await,
-        Ok(Ok(_))
-    )
 }
 
 /// Settings keys shown in `runtime-settings` (never `logKey` or the proxy credentials).
@@ -236,18 +259,12 @@ pub async fn system_report(
     let work = async {
         let luid = inputs.tunnel.luid;
         let machine = tokio::task::spawn_blocking(move || read_machine(luid));
-        let proxy_open = async {
-            match &inputs.proxy {
-                Some(p) => Some(tcp_open(p.addr).await),
-                None => None,
-            }
-        };
-        let (machine, dns, endpoint_items, binaries, proxy_open) = tokio::join!(
+        let (machine, dns, endpoint_items, binaries, proxy_verified) = tokio::join!(
             machine,
             resolve_probe(),
-            endpoints::endpoint_items(),
-            binaries(&inputs.dirs.resources),
-            proxy_open
+            endpoints::endpoint_items(inputs.tunnel.capture),
+            binaries(&inputs.engines),
+            probe_upstream(&inputs.proxy)
         );
         let m = machine.map_err(AppError::internal)?;
         Ok::<_, AppError>(build_items(
@@ -256,7 +273,7 @@ pub async fn system_report(
             dns,
             endpoint_items,
             binaries,
-            proxy_open,
+            proxy_verified,
         ))
     };
     let items = tokio::select! {
@@ -265,7 +282,7 @@ pub async fn system_report(
     };
     let summary = summarize(&items);
     for f in checks::findings(&items) {
-        tracing::info!(check = %f.check, status = ?f.status, value = %f.value, details = %f.details, "system diagnostic finding");
+        tracing::info!(check = %f.check, status = ?f.status, reason = %f.reason, code = f.code, "system diagnostic finding");
     }
     tracing::info!(summary = ?summary, items = items.len(), "full system diagnostics finished");
     Ok(SystemReport {
@@ -281,28 +298,36 @@ fn build_items(
     dns: Result<Vec<IpAddr>, String>,
     endpoint_items: Vec<CheckItem>,
     binaries: CheckItem,
-    proxy_open: Option<bool>,
+    proxy_verified: Option<bool>,
 ) -> Vec<CheckItem> {
-    let direct_vpn = inputs.settings.connection_mode == ConnectionMode::DirectVpn;
+    let direct_vpn = matches!(inputs.proxy, Mode::DirectVpn);
+    let tun = matches!(inputs.tunnel.capture, Capture::Tun | Capture::ListedOnly);
     let mut skip = inputs.own_pids.clone();
     skip.push(std::process::id());
-    let listeners = proxy_listeners(&m.listeners, &skip);
-    let clients: Vec<ProcessRow> = m
-        .processes
-        .iter()
-        .filter(|p| !skip.contains(&p.pid) && CLIENT_PROCESS.is_match(&p.name))
-        .cloned()
-        .collect();
-    let proxy_state = match (&inputs.proxy, proxy_open) {
-        _ if direct_vpn => ProxyState::DirectVpn(inputs.tunnel.running),
-        (Some(p), Some(open)) => ProxyState::Probed {
+    let listeners = m
+        .listeners
+        .as_ref()
+        .map(|rows| proxy_listeners(rows, &skip));
+    let clients = m.processes.as_ref().map(|rows| {
+        rows.iter()
+            .filter(|p| !skip.contains(&p.pid) && CLIENT_PROCESS.is_match(&p.name))
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    let proxy_state = match (&inputs.proxy, proxy_verified) {
+        (Mode::DirectVpn, _) => ProxyState::DirectVpn(inputs.tunnel.capture != Capture::Idle),
+        (Mode::LocalProxy { upstream: Some(p) }, Some(open)) => ProxyState::Probed {
             addr: p.label(),
             open,
         },
-        _ => ProxyState::Missing {
-            external_tunnel: m.external_tunnel,
-            listeners: listeners.len(),
+        (Mode::LocalProxy { upstream: None }, _) => match (m.external_tunnel, &listeners) {
+            (Some(external_tunnel), Some(rows)) => ProxyState::Missing {
+                external_tunnel,
+                listeners: rows.len(),
+            },
+            _ => ProxyState::Unverified,
         },
+        _ => ProxyState::Unverified,
     };
     let dirs = [
         ("dataDir", inputs.dirs.root.display().to_string()),
@@ -313,7 +338,7 @@ fn build_items(
     let mut items = vec![
         checks::app_item(&m.os, &inputs.app_version, m.elevated, &dirs),
         settings_item(&inputs.settings),
-        checks::tun_item(inputs.tunnel.running, inputs.tunnel.upstream.as_deref()),
+        checks::tun_item(tun, inputs.tunnel.upstream.as_deref()),
         binaries,
         checks::proxy_item(&proxy_state, checks::system_proxy_rows(&m.system_proxy)),
     ];
@@ -321,27 +346,29 @@ fn build_items(
     items.push(checks::routes_item(
         &m.routes,
         alias_lookup(&m.adapters),
-        inputs.tunnel.luid,
+        tun,
         m.best_via_tun,
     ));
     items.push(checks::dns_item(&dns));
-    items.extend(checks::client_items(&listeners, &clients, direct_vpn));
+    items.extend(checks::client_items(
+        listeners.as_deref(),
+        clients.as_deref(),
+        direct_vpn,
+    ));
     items.extend(endpoint_items);
     items.extend(checks::service_items(&m.core_services, &m.other_services));
     items.push(checks::app_log_item(
         &vpnte_core::logging::recent_problems(),
         now_ms(),
     ));
-    items.push(checks::tun_log_item(
-        &inputs.engine_log,
-        inputs.tunnel.running,
-    ));
     items.extend(inputs.routing.iter().cloned().map(|mut i| {
         i.id = format!("routing-{}", i.id);
         i.category = super::Category::Routing;
         i
     }));
-    items.push(checks::profile_item(inputs.profile.as_ref()));
+    items.push(checks::profile_item(
+        inputs.profile.as_ref().map(Option::as_ref),
+    ));
     items.extend(inputs.extra.iter().cloned());
     items
 }

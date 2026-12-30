@@ -27,6 +27,8 @@ const DAY: i64 = 24 * HOUR;
 /// A fake backend for the Logs page.
 pub struct DemoLogs {
     scene: String,
+    /// Existing lines must keep their original timestamp on a re-read.
+    started: UnixMs,
     snapshot: watch::Sender<LogsSnapshot>,
     /// Lines appended to the app log since start (the tail grows while the demo runs).
     ticks: Cell<u32>,
@@ -59,6 +61,7 @@ impl DemoLogs {
         };
         Self {
             scene: scene.to_owned(),
+            started: now,
             snapshot: watch::Sender::new(LogsSnapshot { history, events }),
             ticks: Cell::new(0),
             copied: RefCell::new(None),
@@ -146,9 +149,9 @@ impl LogsApi for DemoLogs {
                 self.ticks.set(ticks);
                 app_tail(now, ticks)
             }
-            LogSource::SingBox => singbox_tail(now, service),
+            LogSource::SingBox => singbox_tail(self.started, service),
             LogSource::Xray => LogTail::default(),
-            LogSource::Service if service => service_tail(now),
+            LogSource::Service if service => service_tail(self.started),
             LogSource::Service if self.scene == "stopped" => LogTail {
                 note: TailNote::ServiceStopped,
                 ..LogTail::default()

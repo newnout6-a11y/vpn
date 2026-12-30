@@ -13,6 +13,7 @@
 mod availability;
 mod project;
 mod routing;
+pub(crate) use routing::measure as measure_routing;
 mod speed;
 #[cfg(test)]
 mod tests;

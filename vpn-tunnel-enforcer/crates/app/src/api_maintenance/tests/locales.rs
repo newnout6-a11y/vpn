@@ -59,6 +59,10 @@ fn fragments_match_and_cover_the_code() {
         include_str!("../repair.rs"),
         include_str!("../report.rs"),
         include_str!("../selftest.rs"),
+        include_str!("../smart_ru.rs"),
+        include_str!("../observation.rs"),
+        include_str!("../../svc_tunnel/soft.rs"),
+        include_str!("../../api_tools/routing.rs"),
         include_str!("../export.rs"),
         include_str!("../network/mod.rs"),
     ];

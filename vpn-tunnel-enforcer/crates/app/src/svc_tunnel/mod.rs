@@ -63,8 +63,8 @@ pub(crate) use gate::BudgetGate;
 pub(crate) use inputs::own_exe;
 pub(crate) use monitor::{ExitRead, exit_reads, exit_route};
 pub(crate) use peers::vpn_profile;
-pub(crate) use probe::session_route;
-pub(crate) use soft::{ProxyStep, proxy_steps};
+pub(crate) use probe::{capture_path, recheck_capture, session_route, upstream_mode};
+pub(crate) use soft::{ProxyStep, check_proxy_binding, proxy_steps};
 
 /// The tunnel service and the automation over it, built together: automation drives this
 /// tunnel's lifecycle and shares its one tweak journal.
@@ -92,6 +92,7 @@ pub fn build(backend: &Arc<Backend>) -> AppResult<Built> {
             settings: b.settings.clone(),
             rules: b.rules.clone(),
             rule_sets: b.rule_sets.clone(),
+            notifier: b.notifier.clone(),
             always,
         })
     };

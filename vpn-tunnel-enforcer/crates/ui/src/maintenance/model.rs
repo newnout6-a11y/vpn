@@ -56,11 +56,6 @@ impl DiagCategory {
         )
     }
 
-    /// Whether a warning here concerns the route (App warnings are not shown as important).
-    pub fn is_route(self) -> bool {
-        self.is_critical() && self != DiagCategory::App
-    }
-
     /// Locale key of the group heading.
     pub fn label_key(self) -> &'static str {
         match self {
@@ -98,6 +93,22 @@ pub struct DiagItem {
 pub struct SystemReport {
     pub ran_at: UnixMs,
     pub items: Vec<DiagItem>,
+}
+
+impl SystemReport {
+    /// A check's identity is its category and stable ID, not its label, order,
+    /// translation, current result or position in a list known to this build.
+    pub fn identifiable(&self) -> bool {
+        let mut keys = std::collections::HashSet::new();
+        self.ran_at > 0
+            && self.items.iter().all(|item| {
+                !item.id.trim().is_empty() && keys.insert((item.category, item.id.as_str()))
+            })
+            && self.items.iter().any(|i| {
+                i.category.is_critical()
+                    && matches!(i.verdict, Some(Verdict::Ok | Verdict::Warn | Verdict::Fail))
+            })
+    }
 }
 
 /// State of the WFP kill switch.
@@ -151,13 +162,16 @@ pub struct ProtectionView {
     pub level: KillSwitchLevel,
     pub kill_switch: KillSwitchState,
     pub leak_protection_active: bool,
+    /// Confirmed absence of a running or transitioning session.
+    pub idle: bool,
     /// Our filters in the dynamic session (gone when the process exits).
-    pub dynamic_filters: u32,
+    pub dynamic_filters: Option<u32>,
     /// Our persistent filters (only the strict level keeps them).
-    pub persistent_filters: u32,
+    pub persistent_filters: Option<u32>,
     /// Base Filtering Engine service: the kill switch and sing-box's strict route depend on it.
-    pub bfe_running: bool,
-    pub firewall_blocks: Vec<FirewallBlock>,
+    pub bfe_running: Option<bool>,
+    /// `None` is not an empty set of blocking profiles.
+    pub firewall_blocks: Option<Vec<FirewallBlock>>,
     pub last_verified: Option<UnixMs>,
 }
 
@@ -166,15 +180,17 @@ pub struct ProtectionView {
 pub enum RepairStep {
     /// Remove our WFP filters (persistent ones only when the level is not strict).
     Filters,
-    /// Replay the old version's journals and remove its leftovers again.
+    /// Recover confirmed leftovers of the old version.
     Legacy,
     /// Stop sing-box / xray processes that no session owns.
     Engines,
+    /// Recover Smart RU lists only when managed downloads are already enabled.
+    SmartRu,
 }
 
 impl RepairStep {
     /// Run order.
-    pub const ALL: [RepairStep; 3] = [RepairStep::Filters, RepairStep::Legacy, RepairStep::Engines];
+    pub const ALL: [Self; 4] = [Self::Filters, Self::Legacy, Self::Engines, Self::SmartRu];
 
     /// Stable id (logs, DOM).
     pub fn id(self) -> &'static str {
@@ -182,6 +198,7 @@ impl RepairStep {
             RepairStep::Filters => "filters",
             RepairStep::Legacy => "legacy",
             RepairStep::Engines => "engines",
+            RepairStep::SmartRu => "smart-ru",
         }
     }
 
@@ -191,6 +208,7 @@ impl RepairStep {
             RepairStep::Filters => "ui.maintenance.steps.filters",
             RepairStep::Legacy => "ui.maintenance.steps.legacy",
             RepairStep::Engines => "ui.maintenance.steps.engines",
+            RepairStep::SmartRu => "ui.maintenance.steps.smartRu",
         }
     }
 }
@@ -253,21 +271,44 @@ pub enum StepState {
     /// Waiting for the earlier steps.
     Pending,
     Running,
+    /// The check could not establish a result. This is neither success nor a refusal.
+    Unverified(Msg),
+    /// The user disabled this feature. Show the reason, not a passed check.
+    Disabled(Msg),
     Done(StepOutcome),
+}
+
+/// A full measurement, not the list of commands that happened to run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthSample {
+    pub report: SystemReport,
+    pub protection: ProtectionView,
+}
+
+/// Retained by the operation when the user navigates away during a repair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepairEvidence {
+    pub before: HealthSample,
+    pub after: Result<HealthSample, Msg>,
 }
 
 /// The auto-repair as published by the backend operation (so it survives the page).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepairView {
     pub running: bool,
+    /// A refusal before the initial measurement could be established.
+    pub stopped: Option<Msg>,
     /// One entry per [`RepairStep::ALL`], in order.
     pub steps: Vec<(RepairStep, StepState)>,
+    pub evidence: Option<std::sync::Arc<RepairEvidence>>,
 }
 
 impl Default for RepairView {
     fn default() -> Self {
         Self {
             running: false,
+            stopped: None,
+            evidence: None,
             steps: RepairStep::ALL
                 .iter()
                 .map(|s| (*s, StepState::Idle))
@@ -344,7 +385,15 @@ impl LeakTestView {
     /// A cancelled or internally inconsistent result cannot prove success.
     /// Never soften an actual finding.
     pub(super) fn verified_verdict(&self) -> LeakVerdict {
-        if self.verdict == LeakVerdict::Ok && (self.cancelled || self.disagreement.is_some()) {
+        if self.verdict == LeakVerdict::Ok
+            && (self.cancelled
+                || self.disagreement.is_some()
+                || self.adapters.is_empty()
+                || self
+                    .adapters
+                    .iter()
+                    .any(|a| !matches!(a.reach, ProbeReach::NotReached { .. })))
+        {
             LeakVerdict::Inconclusive
         } else {
             self.verdict
@@ -367,7 +416,9 @@ pub enum RouteVerdict {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteTestView {
     pub verdict: RouteVerdict,
+    /// Short explanation for the main panel, without addresses.
     pub message: Msg,
+    pub detail: Option<Msg>,
 }
 
 /// Both halves of «Проверить защиту».
@@ -559,6 +610,8 @@ pub struct NetworkView {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MaintenanceState {
     pub tunnel: TunnelPhase,
+    /// Observations from an earlier network, session or configuration are history.
+    pub revision: u64,
     /// `None` until the first read.
     pub protection: Option<ProtectionView>,
     pub repair: RepairView,
@@ -568,4 +621,13 @@ pub struct MaintenanceState {
     pub legacy: LegacyView,
     /// The network-mode check (also read by the start page's network banner).
     pub network: NetworkView,
+}
+
+impl MaintenanceState {
+    /// Do not discard a completed repair receipt: it still describes the
+    /// last attempt, even though it no longer certifies the current setup.
+    pub fn invalidate_checks(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.protection = None;
+    }
 }

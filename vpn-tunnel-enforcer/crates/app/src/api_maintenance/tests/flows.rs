@@ -2,47 +2,94 @@
 //! The repair runs over a fake host: no test scans or stops a real process.
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use vpnte_base::types::KillSwitchLevel;
+use vpnte_base::types::{KillSwitchLevel, Verdict, now_ms};
 use vpnte_base::{AppResult, ErrorKind, Msg};
 use vpnte_cleanup::legacy::{CleanupMarker, Context, Run};
 use vpnte_core::store::Store;
 use vpnte_tunnel::fsm::{Transition, TunnelSnapshot, TunnelState};
 use vpnte_ui::maintenance::{
-    KillSwitchState, MaintenanceApi, MaintenanceState, RepairStep, StepOutcome, StepState,
-    TunnelPhase,
+    DiagCategory, DiagItem, HealthSample, KillSwitchState, MaintenanceApi, MaintenanceState,
+    ProtectionView, RepairStep, StepOutcome, StepState, SystemReport, TunnelPhase,
 };
 use vpnte_winnet::process::{OwnedProc, SweepReport};
 
 use crate::api_maintenance::repair::{ENGINE_NAMES, filters_step};
+use crate::api_maintenance::report::{LEGACY_NETWORK, LEGACY_UNCHECKED};
 use crate::api_maintenance::{MaintenanceService, RepairHost, Shared};
 use crate::api_settings::test_support::{FakeTunnel, TempDir, backend};
+
+mod lists;
+mod verification;
 
 /// Records what the repair asked of the machine.
 #[derive(Default)]
 struct FakeHost {
+    live_measurements: AtomicBool,
+    reads: AtomicUsize,
+    hook: Mutex<Option<MeasureHook>>,
+    hold_post: AtomicBool,
+    reached_post: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
     legacy_runs: AtomicUsize,
     sweeps: Mutex<Vec<(Vec<PathBuf>, Vec<String>)>>,
 }
 
+type MeasureHook = fn(usize, &Shared, &mut HealthSample) -> AppResult<()>;
+
+#[async_trait::async_trait]
 impl RepairHost for FakeHost {
+    async fn measure(&self, shared: &Shared) -> AppResult<HealthSample> {
+        let n = self.reads.fetch_add(1, Ordering::SeqCst);
+        if n == 1 && self.hold_post.load(Ordering::SeqCst) {
+            self.reached_post.notify_one();
+            self.resume.notified().await;
+        }
+        if self.live_measurements.load(Ordering::SeqCst) {
+            return crate::api_maintenance::WindowsHost.measure(shared).await;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let mut sample = HealthSample {
+            report: SystemReport {
+                ran_at: now_ms(),
+                items: vec![DiagItem {
+                    id: "fixture".into(),
+                    category: DiagCategory::Network,
+                    label: Msg::new("fixture.label"),
+                    verdict: Some(Verdict::Ok),
+                    value: Msg::new("fixture.value"),
+                    details: Vec::new(),
+                    notes: Vec::new(),
+                }],
+            },
+            protection: ProtectionView {
+                idle: true,
+                ..ProtectionView::default()
+            },
+        };
+        if let Some(hook) = *self.hook.lock() {
+            hook(n, shared, &mut sample)?;
+        }
+        Ok(sample)
+    }
+
     fn legacy(&self, _marker: &Store<CleanupMarker>, _ctx: &Context) -> AppResult<Run> {
         self.legacy_runs.fetch_add(1, Ordering::SeqCst);
         Ok(Run::NotDue)
     }
 
-    fn sweep(&self, prefixes: &[PathBuf], names: &[&str]) -> AppResult<SweepReport> {
+    fn sweep(&self, images: &[PathBuf], names: &[&str]) -> AppResult<SweepReport> {
         let names = names.iter().map(|n| (*n).to_owned()).collect();
-        self.sweeps.lock().push((prefixes.to_vec(), names));
+        self.sweeps.lock().push((images.to_vec(), names));
         Ok(SweepReport {
             stopped: vec![OwnedProc {
                 pid: 4242,
-                path: prefixes[0].join("sing-box.exe"),
+                path: images[0].clone(),
             }],
             ..SweepReport::default()
         })
@@ -67,8 +114,14 @@ fn rig(name: &str) -> Rig {
     let dir = TempDir::new(&format!("maint-{name}"));
     let tunnel = FakeTunnel::new(false);
     let host = Arc::new(FakeHost::default());
+    let backend = backend(&dir, tunnel.clone());
+    // Only the explicit live test below may fetch from the public repositories.
+    backend
+        .settings
+        .update(|s| s.smart_ru_split = false)
+        .unwrap();
     let shared = Shared::start(
-        backend(&dir, tunnel.clone()),
+        backend,
         host.clone(),
         None,
         None,
@@ -134,24 +187,27 @@ async fn repair_is_refused_during_a_session() {
     assert_eq!(r.host.legacy_runs.load(Ordering::SeqCst), 0);
 }
 
-/// NOADMIN §0 / AT-03-007: unelevated without the service, the two privileged steps are refused
-/// with their calm reason (never "done"; the filters are the service's, the old version's
-/// leftovers are not in this version) while our own stale engines are still swept, under the
+/// NOADMIN §0 / AT-03-007: without the service, filters are refused; an unknown inventory
+/// is not an administrator request. Our own stale engines are still swept under the
 /// resources dir only, sing-box first. The final view is the one published last.
 #[tokio::test]
 async fn unelevated_repair_refuses_privileged_steps_and_sweeps_engines() {
     let r = rig("repair");
     let view = r.api.repair().await.expect("repair ran");
     assert!(!view.running);
+    assert_eq!(r.host.reads.load(Ordering::SeqCst), 2);
+    assert!(view.evidence.as_ref().unwrap().after.is_ok());
     let via_service = StepOutcome::blocked(Msg::new("app.maintenance.repair.viaService"));
     assert_eq!(
         view.steps[0],
         (RepairStep::Filters, StepState::Done(via_service))
     );
-    let not_here = StepOutcome::blocked(Msg::new("app.maintenance.repair.notInVersion"));
     assert_eq!(
         view.steps[1],
-        (RepairStep::Legacy, StepState::Done(not_here))
+        (
+            RepairStep::Legacy,
+            StepState::Unverified(Msg::new(LEGACY_UNCHECKED))
+        )
     );
     let StepState::Done(engines) = &view.steps[2].1 else {
         panic!("engines step not finished: {:?}", view.steps[2]);
@@ -168,9 +224,77 @@ async fn unelevated_repair_refuses_privileged_steps_and_sweeps_engines() {
     );
     let sweeps = r.host.sweeps.lock().clone();
     assert_eq!(sweeps.len(), 1);
-    assert_eq!(sweeps[0].0, vec![r.shared.backend.dirs.resources.clone()]);
+    assert_eq!(
+        sweeps[0].0,
+        ENGINE_NAMES.map(|name| r.shared.backend.dirs.resources.join(name))
+    );
     assert_eq!(sweeps[0].1, ENGINE_NAMES.map(str::to_owned).to_vec());
+    assert!(
+        matches!(&view.steps[3], (RepairStep::SmartRu, StepState::Disabled(reason))
+        if reason.key == "app.maintenance.smartRu.off")
+    );
+    assert!(!r.shared.backend.dirs.cache.join("rulesets").exists());
     assert_eq!(r.shared.state.borrow().repair, view);
+}
+
+#[tokio::test]
+async fn legacy_repair_follows_machine_evidence_not_the_per_user_marker() {
+    fn inventory(sample: &mut HealthSample, verdict: Verdict, key: &'static str) {
+        let mut row = sample.report.items[0].clone();
+        row.id = LEGACY_NETWORK.into();
+        row.category = DiagCategory::App;
+        row.verdict = Some(verdict);
+        row.value = Msg::new(key);
+        sample.report.items.push(row);
+    }
+    let r = rig("repair-inventory");
+    let marker = &r.shared.backend.cleanup;
+    const ADMIN: &str = "ui.maintenance.steps.legacyNeedsAdmin";
+    const CLEAN: &str = "app.maintenance.legacy.clean";
+    *r.host.hook.lock() = Some(|_, _, sample| {
+        inventory(sample, Verdict::Warn, ADMIN);
+        Ok(())
+    });
+    assert_eq!(
+        r.api.repair().await.unwrap().steps[1].1,
+        StepState::Done(StepOutcome::blocked(Msg::new(ADMIN)))
+    );
+    marker.update(|m| m.attempts = 1).unwrap();
+    *r.host.hook.lock() = Some(|_, _, sample| {
+        inventory(sample, Verdict::Ok, CLEAN);
+        Ok(())
+    });
+    assert_eq!(
+        r.api.repair().await.unwrap().steps[1].1,
+        StepState::Done(StepOutcome {
+            message: Some(Msg::new(CLEAN)),
+            ..StepOutcome::done(Vec::new())
+        })
+    );
+    marker.update(|m| m.completed_at = Some(now_ms())).unwrap();
+    *r.host.hook.lock() = None;
+    assert_eq!(
+        r.api.repair().await.unwrap().steps[1].1,
+        StepState::Unverified(Msg::new(LEGACY_UNCHECKED))
+    );
+    *r.host.hook.lock() = Some(|n, _, sample| {
+        if n.is_multiple_of(2) {
+            inventory(sample, Verdict::Ok, CLEAN);
+        } else {
+            inventory(
+                sample,
+                Verdict::NotChecked,
+                "app.maintenance.repair.legacyDeferred",
+            );
+        }
+        Ok(())
+    });
+    assert_eq!(
+        r.api.repair().await.unwrap().steps[1].1,
+        StepState::Unverified(Msg::new("app.maintenance.repair.legacyDeferred"))
+    );
+    assert_eq!(marker.read(|m| m.attempts), 1);
+    assert_eq!(r.host.legacy_runs.load(Ordering::SeqCst), 0);
 }
 
 /// An engine appeared after the page checked the phase but before a blocking
@@ -238,9 +362,7 @@ async fn engine_sweep_waits_for_a_server_check() {
     let _ = check.await;
 }
 
-/// With our filters reachable, the strict level keeps its persistent filters; other levels release them
-/// through the tunnel (whose refusal is reported as a refusal). ks-a: only an "Always" in force
-/// (the helper service) is kept; a stored strict without it is released like the others.
+/// Both saved and active Always policies are outside the scope of automatic repair.
 #[tokio::test]
 async fn strict_filters_are_kept_by_the_repair() {
     let tunnel = FakeTunnel::new(false);
@@ -253,8 +375,8 @@ async fn strict_filters_are_kept_by_the_repair() {
     tunnel.always.store(false, Ordering::Relaxed);
     assert_eq!(
         filters_step(true, tunnel.as_ref()).await,
-        StepOutcome::blocked(Msg::new("app.base.needsAdmin")),
-        "released through the tunnel (the fake has no WFP)"
+        StepOutcome::blocked(Msg::new("app.maintenance.repair.strictKept")),
+        "a dormant strict preference is not a reset request"
     );
     *tunnel.level.lock() = KillSwitchLevel::Standard;
     assert!(
@@ -266,6 +388,86 @@ async fn strict_filters_are_kept_by_the_repair() {
         filters_step(false, tunnel.as_ref()).await,
         StepOutcome::blocked(Msg::new("app.maintenance.repair.viaService"))
     );
+    assert!(tunnel.filter_actions.lock().is_empty());
+}
+
+#[tokio::test]
+async fn evidence_filter_repair_needs_a_real_before_and_after_read() {
+    use vpnte_winnet::wfp::{Conn, FilterCleanup, KillSwitchState as State, ProtectionStatus};
+    let read = |dynamic| ProtectionStatus {
+        level: KillSwitchLevel::Off,
+        conn: Conn::Disconnected,
+        kill_switch: State::Off,
+        last_error: None,
+        leak_protection_active: false,
+        dynamic_filters: dynamic,
+        persistent_filters: Some(0),
+        sublayer_weight: None,
+        bfe_running: Some(true),
+        last_verified: Some(1),
+        skipped_exceptions: Vec::new(),
+        windows_firewall_outbound_block: None,
+        hyperv_switch_present: None,
+    };
+    for before in [
+        read(None),
+        ProtectionStatus {
+            level: KillSwitchLevel::Strict,
+            ..read(Some(3))
+        },
+        ProtectionStatus {
+            conn: Conn::Dropped,
+            ..read(Some(3))
+        },
+        ProtectionStatus {
+            bfe_running: None,
+            ..read(Some(3))
+        },
+        ProtectionStatus {
+            persistent_filters: None,
+            ..read(Some(3))
+        },
+    ] {
+        let tunnel = FakeTunnel::new(true);
+        tunnel.filter_reads.lock().push_back(before);
+        assert!(filters_step(true, tunnel.as_ref()).await.blocked);
+        assert!(tunnel.filter_actions.lock().is_empty());
+    }
+    let clean = FakeTunnel::new(true);
+    clean.filter_reads.lock().push_back(read(Some(0)));
+    assert_eq!(
+        filters_step(true, clean.as_ref()).await,
+        StepOutcome::done(Vec::new())
+    );
+    assert!(clean.filter_actions.lock().is_empty());
+    for remaining in [Some(1), None, Some(0)] {
+        let tunnel = FakeTunnel::new(true);
+        tunnel
+            .filter_reads
+            .lock()
+            .extend([read(Some(1)), read(remaining)]);
+        let result = filters_step(true, tunnel.as_ref()).await;
+        assert_eq!(result.success, remaining == Some(0));
+        assert!(tunnel.filter_reads.lock().is_empty());
+        assert_eq!(
+            *tunnel.filter_actions.lock(),
+            [FilterCleanup::RepairIdle {
+                expected: KillSwitchLevel::Off
+            }]
+        );
+    }
+}
+
+#[tokio::test]
+async fn uncertain_session_blocks_every_automatic_mutation() {
+    let r = rig("repair-unknown");
+    set_tunnel(&r.tunnel, TunnelState::Unknown, None);
+    assert_eq!(
+        refusal_key(r.api.repair().await).1,
+        "app.maintenance.repair.unknownSession"
+    );
+    assert!(r.tunnel.filter_actions.lock().is_empty());
+    assert!(r.host.sweeps.lock().is_empty());
 }
 
 /// Unelevated without the service, the read-back says the protection acts through the system
@@ -277,6 +479,18 @@ async fn unelevated_protection_read_back_is_published() {
     assert_eq!(view.kill_switch, KillSwitchState::ProxyOnly);
     assert_eq!(view.last_verified, None);
     assert_eq!(r.shared.state.borrow().protection.as_ref(), Some(&view));
+    r.tunnel.service.store(true, Ordering::Relaxed);
+    let missing = r
+        .api
+        .verify_protection()
+        .await
+        .expect("missing helper read");
+    assert_eq!(
+        missing.kill_switch,
+        KillSwitchState::Failed(Msg::new("app.maintenance.protection.unreadable"))
+    );
+    assert_eq!(missing.persistent_filters, None);
+    assert_eq!(missing.last_verified, None);
 }
 
 /// Unavailable features answer honestly: capture is not in this version, the key re-import does

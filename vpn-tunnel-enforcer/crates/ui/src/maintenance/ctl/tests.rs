@@ -76,7 +76,11 @@ impl MaintenanceApi for Script {
     async fn verify_protection(&self) -> AppResult<ProtectionView> {
         self.record("verify", None);
         Ok(ProtectionView {
-            bfe_running: true,
+            bfe_running: Some(true),
+            firewall_blocks: Some(Vec::new()),
+            dynamic_filters: Some(0),
+            persistent_filters: Some(0),
+            last_verified: Some(1),
             ..ProtectionView::default()
         })
     }
@@ -188,7 +192,7 @@ fn unmount(dom: &mut VirtualDom, probe: &Probe) {
 
 fn outcome(dom: &VirtualDom, probe: &Probe) -> Option<Outcome> {
     let ctl = ctl(probe);
-    dom.in_runtime(|| ctl.outcome.peek().clone())
+    dom.in_runtime(|| ctl.results.peek().outcome.clone())
 }
 
 fn toasts(dom: &VirtualDom, probe: &Probe) -> Vec<Toast> {
@@ -203,7 +207,12 @@ fn leak_view(headline: Msg) -> LeakTestView {
         cancelled: false,
         headline,
         tun_ip: Some("1.2.3.4".into()),
-        adapters: Vec::new(),
+        adapters: vec![AdapterProbe {
+            alias: "Ethernet".into(),
+            local: Some("192.168.0.2".into()),
+            reach: ProbeReach::NotReached { curl_exit: 7 },
+            stderr_tail: None,
+        }],
         disagreement: None,
     }
 }
@@ -212,6 +221,7 @@ fn route_ok() -> RouteTestView {
     RouteTestView {
         verdict: RouteVerdict::Ok,
         message: Msg::new("route.ok"),
+        detail: None,
     }
 }
 
@@ -260,6 +270,17 @@ async fn a_leak_failure_cancels_the_routing_probe() {
             .iter()
             .any(|t| t.kind == ToastKind::Error)
     );
+    // Saving a support bundle is not a new measurement.
+    let zip = reply(&probe.api.exports);
+    act(&dom, &probe, Controller::export_zip);
+    zip.send(Ok(done("bundle.zip", false))).unwrap();
+    settle(&mut dom, 6, 20).await;
+    assert_eq!(outcome(&dom, &probe).unwrap().verdict, Verdict::Ok);
+    let c = ctl(&probe);
+    assert_eq!(
+        dom.in_runtime(|| c.results.peek().protection_error.clone()),
+        Some(o)
+    );
 }
 
 /// §7.6 "routing rejects → the pending leak probe is cancelled once".
@@ -278,7 +299,7 @@ async fn a_routing_failure_cancels_the_leak_probe() {
     );
 }
 
-/// §7.6 "cancellation → quiet; the next run's success → last result contains FAKE-current";
+/// §7.6 "cancellation → quiet; the next run's evidence contains FAKE-current";
 /// "an old reply never clears a newer run" (new tokens per run).
 #[tokio::test]
 async fn cancellation_is_quiet_and_the_next_run_has_new_tokens() {
@@ -303,12 +324,15 @@ async fn cancellation_is_quiet_and_the_next_run_has_new_tokens() {
     settle(&mut dom, 6, 20).await;
     let o = outcome(&dom, &probe).expect("line");
     assert_eq!(o.verdict, Verdict::Ok);
+    assert_eq!(keys(&o), ["ui.maintenance.protectionTest.passed"]);
+    let last = dom.in_runtime(|| ctl.results.peek().test.clone().expect("evidence"));
     assert!(
-        o.parts
+        last.leak
+            .headline
+            .args
             .iter()
-            .any(|m| m.args.iter().any(|(_, v)| v == "FAKE-current"))
+            .any(|(_, v)| v == "FAKE-current")
     );
-    assert!(dom.in_runtime(|| ctl.test.peek().is_some()));
 }
 
 /// §7.6 "a late tunnel-status reply after unmount → neither probe starts": the phase is read
@@ -316,11 +340,20 @@ async fn cancellation_is_quiet_and_the_next_run_has_new_tokens() {
 #[tokio::test]
 async fn the_protection_test_needs_a_session() {
     let (mut dom, probe) = mount(TunnelPhase::Off);
+    let mut ctl = ctl(&probe);
+    dom.in_runtime(|| {
+        ctl.results.write().test = Some(ProtectionTest {
+            leak: leak_view(Msg::new("probes.leak.selfTest.okIp")),
+            route: route_ok(),
+        });
+    });
     act(&dom, &probe, Controller::protection_test);
     settle(&mut dom, 6, 20).await;
     assert_eq!(probe.api.calls("leak") + probe.api.calls("route"), 0);
     let o = outcome(&dom, &probe).expect("line");
     assert_eq!(keys(&o), ["ui.maintenance.protectionTest.needsVpn"]);
+    assert_eq!(o.verdict, Verdict::NotChecked);
+    assert!(dom.in_runtime(|| ctl.results.peek().test.is_none()));
 }
 
 fn done(path: &str, cleanup_failed: bool) -> Option<ExportDone> {
@@ -411,9 +444,32 @@ async fn export_dismissal_cancel_and_permission() {
     );
 }
 
-fn view(outcomes: [StepOutcome; 3]) -> RepairView {
+fn view(
+    outcomes: [StepOutcome; RepairStep::ALL.len()],
+    result: AppResult<SystemReport>,
+) -> RepairView {
+    let sample = |report| HealthSample {
+        report,
+        protection: ProtectionView {
+            idle: true,
+            dynamic_filters: Some(0),
+            persistent_filters: Some(0),
+            bfe_running: Some(true),
+            firewall_blocks: Some(Vec::new()),
+            ..ProtectionView::default()
+        },
+    };
+    let before = sample(report_with(Verdict::Ok));
+    let after = result
+        .map(|mut r| {
+            r.ran_at = 2;
+            sample(r)
+        })
+        .map_err(|err| err.user_msg());
     RepairView {
         running: false,
+        stopped: None,
+        evidence: Some(std::sync::Arc::new(RepairEvidence { before, after })),
         steps: RepairStep::ALL
             .into_iter()
             .zip(outcomes.map(StepState::Done))
@@ -444,13 +500,13 @@ async fn repair_is_refused_while_connected_and_always_ends_in_a_summary() {
     probe.api.state.send_modify(|s| s.tunnel = TunnelPhase::Off);
     settle(&mut dom, 6, 20).await;
     let tx = reply(&probe.api.repairs);
-    let check = reply(&probe.api.reports);
     act(&dom, &probe, Controller::repair);
     settle(&mut dom, 6, 20).await;
     let partial = StepOutcome::failed(Msg::new("partial").arg("killed", 1).arg("total", 2));
-    let _ = tx.send(Ok(view([fine(), fine(), partial])));
-    settle(&mut dom, 6, 20).await;
-    let _ = check.send(Err(AppError::new(ErrorKind::Internal)));
+    let _ = tx.send(Ok(view(
+        [fine(), fine(), partial, fine()],
+        Err(AppError::new(ErrorKind::Internal)),
+    )));
     settle(&mut dom, 6, 20).await;
     let o = outcome(&dom, &probe).expect("line");
     assert_eq!(o.verdict, Verdict::Fail);
@@ -464,18 +520,70 @@ async fn repair_is_refused_while_connected_and_always_ends_in_a_summary() {
     );
 }
 
-/// AT-00-004: every step fine → «Авто-починка завершена», success toast, fresh report.
+/// The backend owns the step logs. A blocked step and an unknown process must still
+/// be visible to the user, but the UI must emit only the tagged summary, not new faults.
+#[tokio::test(start_paused = true)]
+async fn repair_does_not_feed_its_warnings_back_into_the_next_check() {
+    use tracing_subscriber::prelude::*;
+
+    struct Warnings(std::sync::mpsc::Sender<bool>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let meta = event.metadata();
+            if *meta.level() <= tracing::Level::WARN
+                && (meta.target() == "ui" || meta.target().starts_with("vpnte_ui::maintenance"))
+            {
+                self.0
+                    .send(meta.fields().field("event_code").is_some())
+                    .unwrap();
+            }
+        }
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let subscriber = tracing_subscriber::registry().with(Warnings(tx));
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let (mut dom, probe) = mount(TunnelPhase::Off);
+    act(&dom, &probe, Controller::protection_test);
+    let repair = reply(&probe.api.repairs);
+    act(&dom, &probe, Controller::repair);
+    let blocked = StepOutcome::blocked(Msg::new("ui.maintenance.steps.legacyNeedsAdmin"));
+    let unknown = StepOutcome {
+        warning: true,
+        ..fine()
+    };
+    repair
+        .send(Ok(view(
+            [fine(), blocked, unknown, fine()],
+            Ok(report_with(Verdict::Ok)),
+        )))
+        .unwrap();
+    settle(&mut dom, 6, 20).await;
+    let o = outcome(&dom, &probe).unwrap();
+    assert_eq!(o.verdict, Verdict::Warn);
+    assert_eq!(keys(&o), ["ui.maintenance.repair.warned"]);
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        [true],
+        "one tagged summary only"
+    );
+}
+
+/// AT-00-004: every step and both independent measurements fine → success toast, fresh report.
 #[tokio::test]
 async fn a_clean_repair_says_done_and_refreshes_the_report() {
     let (mut dom, probe) = mount(TunnelPhase::Off);
     let tx = reply(&probe.api.repairs);
-    let check = reply(&probe.api.reports);
     act(&dom, &probe, Controller::repair);
     settle(&mut dom, 6, 20).await;
-    let _ = tx.send(Ok(view([fine(), fine(), fine()])));
-    settle(&mut dom, 6, 20).await;
-    // An empty report is unverified. Exercise a genuine clean result here.
-    let _ = check.send(Ok(report_with(Verdict::Ok)));
+    let _ = tx.send(Ok(view(
+        std::array::from_fn(|_| fine()),
+        Ok(report_with(Verdict::Ok)),
+    )));
     settle(&mut dom, 6, 20).await;
     let o = outcome(&dom, &probe).expect("line");
     assert_eq!(o.verdict, Verdict::Ok);
@@ -485,8 +593,35 @@ async fn a_clean_repair_says_done_and_refreshes_the_report() {
             .iter()
             .any(|t| t.kind == ToastKind::Success)
     );
-    let ctl = ctl(&probe);
-    assert!(dom.in_runtime(|| ctl.report.peek().is_some()));
+    let controller = ctl(&probe);
+    assert_eq!(
+        dom.in_runtime(|| controller.results.peek().report.as_ref().map(|r| r.ran_at)),
+        Some(2)
+    );
+    assert_eq!(
+        probe.api.calls("report"),
+        0,
+        "no third measurement from the UI"
+    );
+    unmount(&mut dom, &probe);
+    probe.show.set(true);
+    dom.mark_dirty(ScopeId::APP);
+    settle(&mut dom, 4, 10).await;
+    assert_eq!(outcome(&dom, &probe), Some(o));
+    let restored = ctl(&probe);
+    let status = || dom.in_runtime(|| restored.results.peek().stale(&restored.state.peek()));
+    assert!(!status());
+    probe
+        .api
+        .state
+        .send_modify(MaintenanceState::invalidate_checks);
+    settle(&mut dom, 4, 10).await;
+    dom.in_runtime(|| {
+        let saved = restored.results.read();
+        assert!(saved.stale(&restored.state.read()));
+        assert_eq!(saved.report.as_ref().unwrap().ran_at, 2);
+    });
+    assert_eq!(probe.api.calls("repair"), 1);
 }
 
 /// AT-00-005 through the page: a Network warning → «есть пункты для внимания»; a failed
@@ -643,19 +778,20 @@ async fn refresh_guard_failed_recheck_does_not_confirm_a_repair_or_use_an_old_re
     for reply_kind in ["error", "failed", "warning", "unverified"] {
         let (mut dom, probe) = mount(TunnelPhase::Off);
         let mut c = ctl(&probe);
-        dom.in_runtime(|| c.report.set(Some(report_with(Verdict::Ok))));
+        dom.in_runtime(|| c.results.write().report = Some(report_with(Verdict::Ok)));
         let repair = reply(&probe.api.repairs);
-        let check = reply(&probe.api.reports);
         act(&dom, &probe, Controller::repair);
-        repair.send(Ok(view([fine(), fine(), fine()]))).unwrap();
         settle(&mut dom, 4, 20).await;
+        assert!(dom.in_runtime(|| c.results.peek().report.is_none()));
         let result = match reply_kind {
             "error" => Err(AppError::new(ErrorKind::Timeout)),
             "failed" => Ok(report_with(Verdict::Fail)),
             "warning" => Ok(report_with(Verdict::Warn)),
             _ => Ok(SystemReport::default()),
         };
-        check.send(result).unwrap();
+        repair
+            .send(Ok(view(std::array::from_fn(|_| fine()), result)))
+            .unwrap();
         settle(&mut dom, 6, 20).await;
         let o = outcome(&dom, &probe).expect("summary");
         assert_ne!(o.verdict, Verdict::Ok, "{reply_kind}");
@@ -665,10 +801,15 @@ async fn refresh_guard_failed_recheck_does_not_confirm_a_repair_or_use_an_old_re
                 .any(|t| t.kind == ToastKind::Success)
         );
         if reply_kind == "error" {
-            assert!(dom.in_runtime(|| c.report.peek().is_none()));
+            assert!(dom.in_runtime(|| c.results.peek().report.is_none()));
             assert!(keys(&o).iter().any(|k| k.ends_with("recheckFailed")));
         } else {
-            assert!(keys(&o).iter().any(|k| k.ends_with("attention")));
+            let reason = if reply_kind == "unverified" {
+                "ui.maintenance.repair.incomparable"
+            } else {
+                "ui.maintenance.repair.issues"
+            };
+            assert!(keys(&o).iter().any(|k| k == reason), "{reply_kind}");
         }
     }
 }
@@ -677,11 +818,15 @@ async fn refresh_guard_failed_recheck_does_not_confirm_a_repair_or_use_an_old_re
 async fn refresh_guard_failed_health_check_does_not_leave_an_old_success_badge() {
     let (mut dom, probe) = mount(TunnelPhase::Off);
     let mut c = ctl(&probe);
-    dom.in_runtime(|| c.report.set(Some(report_with(Verdict::Ok))));
+    dom.in_runtime(|| c.results.write().report = Some(report_with(Verdict::Ok)));
     let tx = reply(&probe.api.reports);
     act(&dom, &probe, Controller::health_check);
     tx.send(Err(AppError::new(ErrorKind::Timeout))).unwrap();
     settle(&mut dom, 6, 20).await;
-    assert!(dom.in_runtime(|| c.report.peek().is_none()));
+    assert!(dom.in_runtime(|| c.results.peek().report.is_none()));
     assert_eq!(outcome(&dom, &probe).unwrap().verdict, Verdict::Fail);
+    assert_eq!(
+        dom.in_runtime(|| c.results.peek().health_error.clone()),
+        outcome(&dom, &probe)
+    );
 }

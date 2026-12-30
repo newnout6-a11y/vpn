@@ -8,7 +8,6 @@ use futures_util::stream::{self, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout_at};
-use vpnte_base::http::probe_body::{self, ECHO_LIMIT};
 use vpnte_base::types::ProxyKind;
 use vpnte_core::net::{self, HostPort, Route};
 
@@ -128,11 +127,16 @@ pub async fn pick(candidates: Vec<Candidate>) -> Option<(Candidate, ProxyKind)> 
 /// the Internet. Any failure is `None`.
 pub async fn verify(addr: SocketAddr, kind: ProxyKind, limit: Duration) -> Option<IpAddr> {
     let hp = HostPort::try_from(addr).ok()?;
-    let client = net::client_for(&Route::proxy(kind, &hp, None), limit).ok()?;
-    let response = client.get(ECHO_URL).send().await.ok()?;
-    if !response.status().is_success() {
+    verify_route(&Route::proxy(kind, &hp, None), limit).await
+}
+
+/// Accept a complete public HTTPS echo only through the selected proxy. Never
+/// retry directly when credentials or the proxy endpoint are unavailable.
+pub(crate) async fn verify_route(route: &Route, limit: Duration) -> Option<IpAddr> {
+    if !matches!(route, Route::Proxy { .. }) {
         return None;
     }
-    let body = probe_body::text(response, ECHO_LIMIT).await.ok()?;
-    body.trim().parse::<IpAddr>().ok()
+    let client = net::client_for(route, limit).ok()?;
+    let body = crate::diagnostics::routing::fetch(client, ECHO_URL).await?;
+    crate::ip_echo::public_echo(&body)
 }

@@ -89,8 +89,8 @@ fn HistoryHalf(history: Load<Arc<[SessionRow]>>) -> Element {
     let filters = use_remembered(|s| s.filters.clone(), |s, v| s.filters = v);
     let sort = use_remembered(|s| s.sort, |s, v| s.sort = v);
     let period = use_remembered(|s| s.period, |s, v| s.period = v);
-    let expanded = use_signal(|| None::<String>);
-    let failures_open = use_signal(|| false);
+    let expanded = use_remembered(|s| s.open_session.clone(), |s, v| s.open_session = v);
+    let failures_open = use_remembered(|s| s.failures_open, |s, v| s.failures_open = v);
     let tz = use_tz();
     let lang = *LANG.read();
 

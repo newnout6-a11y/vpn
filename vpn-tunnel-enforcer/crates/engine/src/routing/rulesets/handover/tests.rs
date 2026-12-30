@@ -1,7 +1,6 @@
 use serde_json::Value;
 
 use super::*;
-use crate::routing::rulesets::complete;
 use crate::test_support::{TempDir, resources, singbox_exe};
 
 /// The Windows user whose hand-over a test sends.
@@ -70,7 +69,7 @@ async fn the_service_accepts_only_sets_that_pass_its_own_checks() {
     let dir = accept(&set, &exe, &store, &resources(), USER)
         .await
         .expect("the bundled set");
-    assert!(complete(&dir));
+    assert_eq!(RuleSetFiles::read(&dir).as_ref(), Some(&set));
     for (_, file, _) in RULE_SETS {
         assert_eq!(
             std::fs::read(dir.join(file)).unwrap(),
@@ -138,7 +137,7 @@ async fn a_stored_set_is_used_only_while_its_bytes_hash_to_it() {
         let len = std::fs::metadata(dir.join(file)).unwrap().len();
         std::fs::write(dir.join(file), vec![0u8; len as usize]).unwrap();
     }
-    assert!(complete(&dir), "name and sizes look right");
+    assert_ne!(RuleSetFiles::read(&dir).unwrap().digest(), set.digest());
     assert_eq!(
         accept(&set, &exe, &store, &resources(), USER).await,
         Ok(dir.clone())
@@ -177,7 +176,7 @@ async fn the_last_accepted_set_is_recalled_by_its_bytes() {
         accept(&set, &exe, &store, &resources(), USER).await,
         Ok(dir.clone())
     );
-    assert!(complete(&dir));
+    assert_eq!(RuleSetFiles::read(&dir).as_ref(), Some(&set));
 
     let file = dir.join(RULE_SETS[0].1);
     let len = std::fs::metadata(&file).unwrap().len();
@@ -224,6 +223,10 @@ async fn a_prune_keeps_every_users_noted_set() {
     for dir in &dirs {
         std::fs::create_dir_all(dir).unwrap();
     }
+    let foreign = store.join("gen-unrelated");
+    std::fs::create_dir_all(&foreign).unwrap();
+    std::fs::write(note(&store, USER), b"../other").unwrap();
+    assert!(read_note(&note(&store, USER)).is_none());
     remember(&store, USER, &digests[0]).await;
     remember(&store, other, &digests[1]).await;
     prune_store(&store, &[dirs[3].as_path()]);
@@ -233,6 +236,7 @@ async fn a_prune_keeps_every_users_noted_set() {
     );
     forget(&store, other).await;
     prune_store(&store, &[dirs[3].as_path()]);
+    assert!(foreign.is_dir());
     assert_eq!(
         dirs.each_ref().map(|d| d.is_dir()),
         [true, false, false, true]

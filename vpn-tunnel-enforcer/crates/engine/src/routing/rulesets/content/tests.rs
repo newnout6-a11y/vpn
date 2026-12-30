@@ -239,25 +239,53 @@ async fn an_engine_fault_is_not_an_invalid_file() {
     }
 }
 
-/// Lab F-10 on the real list: the bundled gov list plus upstream's additions of 14.11.2026
-/// passes against the bundled copy.
+#[test]
+fn gov_budget_counts_distinct_new_names_and_expansions_of_exact_rules() {
+    let release = r#"{"rules":[{"domain":"exact.info","domain_suffix":"region.info"}]}"#;
+    let mut new: Vec<String> = (0..8).map(|i| format!("school{i}.info")).collect();
+    new.extend(["School0.info", "school0.info", "city.region.info"].map(str::to_owned));
+    let candidate =
+        |names: &[String]| serde_json::json!({"rules":[{"domain_suffix": names}]}).to_string();
+    assert_eq!(name_bounds(&candidate(&new), release), Ok(()));
+    new.truncate(8);
+    new.push("exact.info".to_owned());
+    assert_eq!(
+        name_bounds(&candidate(&new), release),
+        Err(OutOfBounds::ForeignNames(9))
+    );
+}
+
+/// The December snapshot added 14 names outside the RU zones. They must be covered by
+/// the reviewed baseline, not deducted from the next update's allowance.
 #[tokio::test]
 async fn upstream_gov_additions_pass() {
     let Some(exe) = singbox_exe() else { return };
     let copy = decompile(&exe, &resources().join("geosite-category-gov-ru.srs"))
         .await
         .expect("the bundled gov list decompiles");
-    let mut json: Value = serde_json::from_str(&copy).expect("json");
-    let added = [
+    let mut added = vec![
+        "admkamyshin.info",
+        "barnaul.org",
         "edu22.info",
+        "kaspiysk.org",
+        "kchr.info",
+        "khural.org",
+        "murom.info",
         "netschool.website",
+        "novoshakhtinsk.org",
+        "ntagil.org",
+        "oskol.city",
+        "rubtsovsk.org",
+        "sobranie.info",
         "volganet.net",
-        "cap.ru",
-        "yanao.ru",
     ];
-    json["rules"]
-        .as_array_mut()
-        .expect("rules")
-        .push(serde_json::json!({ "domain_suffix": added }));
-    assert_eq!(name_bounds(&json.to_string(), &copy), Ok(()));
+    assert_eq!(name_bounds(&sites(&added), &copy), Ok(()));
+    let future: Vec<String> = (0..8).map(|i| format!("region{i}.example")).collect();
+    added.extend(future.iter().map(String::as_str));
+    assert_eq!(name_bounds(&sites(&added), &copy), Ok(()));
+    added.push("ninth.example");
+    assert_eq!(
+        name_bounds(&sites(&added), &copy),
+        Err(OutOfBounds::ForeignNames(9))
+    );
 }

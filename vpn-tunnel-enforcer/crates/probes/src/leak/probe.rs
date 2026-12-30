@@ -29,6 +29,8 @@ pub enum Why {
     Tls,
     /// Finished but printed no address of the family.
     BadAnswer,
+    /// The same target also failed through the ordinary route.
+    Control,
     /// Any other curl failure.
     Curl,
 }
@@ -43,6 +45,7 @@ impl Why {
             Why::Dns => "probes.leak.why.dns",
             Why::Tls => "probes.leak.why.tls",
             Why::BadAnswer => "probes.leak.why.badAnswer",
+            Why::Control => "probes.leak.why.control",
             Why::Curl => "probes.leak.why.curl",
         })
     }
@@ -55,9 +58,8 @@ pub enum Reach {
     /// An answer came back: this address reaches the Internet outside the tunnel.
     #[serde(rename_all = "camelCase")]
     Reached { ip: IpAddr },
-    /// curl measured no connection: 7 (connect failed) or 28 (timed out). Neither proves a
-    /// firewall rule, but a dropped SYN to a public anycast address is the usual signature of
-    /// one; treating 28 as unknown would make "no leak" unreachable on many networks (B-LT-6).
+    /// No connection from the selected source, with a successful control to the same URL.
+    /// This describes a measured difference, not its cause (WFP, OS routing or upstream).
     #[serde(rename_all = "camelCase")]
     NotReached { curl_exit: i32 },
     /// DNS / TLS / launch / bind / garbage: nothing established about egress.
@@ -65,32 +67,50 @@ pub enum Reach {
     Inconclusive { curl_exit: Option<i32>, why: Why },
 }
 
-/// The address a probe printed: the `ip=` line of a Cloudflare trace, else the whole trimmed
-/// output; it must be an address of `family`.
-pub fn parse_probe_ip(stdout: &str, family: Family) -> Option<IpAddr> {
-    let text = stdout.trim();
-    let candidate = text
-        .lines()
-        .find_map(|line| line.strip_prefix("ip="))
-        .unwrap_or(text)
-        .trim();
-    let ip: IpAddr = candidate.parse().ok()?;
-    let right_family = matches!(
-        (ip, family),
-        (IpAddr::V4(_), Family::V4) | (IpAddr::V6(_), Family::V6)
-    );
-    right_family.then_some(ip)
+/// Require a complete public echo for the control and the ordinary exit.
+pub(super) fn observed(outcome: &CurlOutcome, family: Family) -> Option<IpAddr> {
+    let r = outcome.complete()?;
+    crate::ip_echo::public_echo(r.body).filter(|ip| Family::of(*ip) == family)
 }
 
-/// Evidence of one run. Positive evidence wins: an address printed before a late failure
-/// (exit 28 after the answer) still means the Internet was reached.
-pub fn classify(outcome: &CurlOutcome, family: Family) -> Reach {
-    if let Some(ip) = parse_probe_ip(&outcome.stdout, family) {
-        return Reach::Reached { ip };
+/// Verify the actual local socket, not just the requested `--interface`. A timeout
+/// *after* connecting cannot count as a block. Positive evidence takes precedence.
+pub fn classify(outcome: &CurlOutcome, bind: IpAddr, control: bool) -> Reach {
+    let unknown = |why| Reach::Inconclusive {
+        curl_exit: outcome.exit,
+        why,
+    };
+    if !outcome.launched {
+        return unknown(Why::Launch);
+    }
+    if let Some(r) = outcome.response() {
+        if r.local.is_some_and(|local| local != bind) {
+            return unknown(Why::Bind);
+        }
+        if r.status == 200
+            && r.local == Some(bind)
+            && r.remote.is_some()
+            && r.connects == 1
+            && matches!(outcome.exit, Some(0 | 28))
+            && let Some(ip) = crate::ip_echo::public_echo(r.body)
+            && Family::of(ip) == Family::of(bind)
+        {
+            return Reach::Reached { ip };
+        }
+        if let Some(code @ (7 | 28)) = outcome.exit
+            && r.status == 0
+            && r.connects == 0
+            && r.remote.is_none()
+            && r.body.is_empty()
+        {
+            return if control {
+                Reach::NotReached { curl_exit: code }
+            } else {
+                unknown(Why::Control)
+            };
+        }
     }
     let why = match outcome.exit {
-        Some(code @ (7 | 28)) => return Reach::NotReached { curl_exit: code },
-        _ if !outcome.launched => Why::Launch,
         None => Why::ProcessTimeout,
         Some(45) => Why::Bind,
         Some(6) => Why::Dns,
@@ -98,10 +118,7 @@ pub fn classify(outcome: &CurlOutcome, family: Family) -> Reach {
         Some(0) => Why::BadAnswer,
         Some(_) => Why::Curl,
     };
-    Reach::Inconclusive {
-        curl_exit: outcome.exit,
-        why,
-    }
+    unknown(why)
 }
 
 /// Arguments of one probe: no curlrc (`-q` must come first), no proxy, no URL globbing (IPv6
@@ -112,24 +129,15 @@ pub(crate) fn curl_args(
     max_time_s: u64,
     url: &str,
 ) -> Vec<String> {
-    let mut args: Vec<String> = vec![
-        "-q".into(),
-        match family {
-            Family::V4 => "-4".into(),
-            Family::V6 => "-6".into(),
-        },
-    ];
+    let mut args = crate::curl::request(max_time_s);
+    args.push(match family {
+        Family::V4 => "-4".into(),
+        Family::V6 => "-6".into(),
+    });
     if let Some(ip) = bind {
         args.extend(["--interface".into(), ip.to_string()]);
     }
-    let secs = max_time_s.to_string();
-    args.extend(
-        ["--noproxy", "*", "--globoff", "-sS", "--max-time"]
-            .into_iter()
-            .map(String::from),
-    );
-    args.push(secs.clone());
-    args.extend(["--connect-timeout".into(), secs, url.into()]);
+    args.push(url.into());
     args
 }
 
@@ -152,11 +160,19 @@ mod tests {
         }
     }
 
-    /// AT-00-008: adapter evidence — address printed → reached; 7 / 28 → not reached; anything
-    /// else (no code, -1, 0 without address, 6, 35, 60, 45, launch failure) → inconclusive.
+    /// AT-04-001: a valid echo via the requested socket wins over a late timeout.
+    /// A dial failure counts only with a positive control and no connection.
     #[test]
     fn outcomes_classify() {
-        let reached = classify(&out(Some(0), "fl=1\nip=5.6.7.8\nts=2"), Family::V4);
+        let bound: IpAddr = "10.0.0.2".parse().unwrap();
+        let read = |code, body: &str| {
+            classify(
+                &out(Some(code), &format!("{body}\n200|10.0.0.2|1.1.1.1|1|0.5")),
+                bound,
+                true,
+            )
+        };
+        let reached = read(0, "fl=1\nip=5.6.7.8\nts=2");
         assert_eq!(
             reached,
             Reach::Reached {
@@ -164,18 +180,41 @@ mod tests {
             }
         );
         assert_eq!(
-            classify(&out(Some(28), "1.2.3.4"), Family::V4),
+            read(28, "1.2.3.4"),
             Reach::Reached {
                 ip: "1.2.3.4".parse().unwrap()
             }
         );
         for code in [7, 28] {
+            let failed = out(Some(code), "\n000|||0|4.0");
             assert_eq!(
-                classify(&out(Some(code), ""), Family::V4),
+                classify(&failed, bound, true),
                 Reach::NotReached { curl_exit: code }
             );
+            assert!(matches!(
+                classify(&failed, bound, false),
+                Reach::Inconclusive {
+                    why: Why::Control,
+                    ..
+                }
+            ));
+            for payload in [
+                "",
+                "\n000|10.0.0.2|1.1.1.1|1|4.0",
+                "8.8.8.8\n403|10.0.0.2|1.1.1.1|1|0.1",
+                "8.8.8.8\n200|10.0.0.3|1.1.1.1|1|0.1",
+                "10.0.0.1\n200|10.0.0.2|1.1.1.1|1|0.1",
+            ] {
+                assert!(
+                    matches!(
+                        classify(&out(Some(code), payload), bound, true),
+                        Reach::Inconclusive { .. }
+                    ),
+                    "{payload:?}"
+                );
+            }
         }
-        let why = |o: &CurlOutcome| match classify(o, Family::V4) {
+        let why = |o: &CurlOutcome| match classify(o, bound, true) {
             Reach::Inconclusive { why, .. } => Some(why),
             _ => None,
         };
@@ -196,7 +235,14 @@ mod tests {
             Some(Why::BadAnswer),
             "IPv6 answer to an IPv4 probe"
         );
-        let v6 = classify(&out(Some(0), "ip=2606:4700::1\n"), Family::V6);
+        let v6 = classify(
+            &out(
+                Some(0),
+                "ip=2606:4700::1\n200|2001:db8::5|2606:4700::1111|1|0.1",
+            ),
+            "2001:db8::5".parse().unwrap(),
+            false,
+        );
         assert_eq!(
             v6,
             Reach::Reached {
@@ -224,22 +270,15 @@ mod tests {
             "https://[2606:4700:4700::1111]/cdn-cgi/trace",
         );
         assert_eq!(args[0], "-q", "curlrc must not be read");
+        let option = |flag: &str| args.windows(2).find(|p| p[0] == flag).unwrap()[1].as_str();
+        assert!(args.iter().any(|s| s == "-6"));
+        assert_eq!(option("--interface"), "2001:db8::5");
+        assert_eq!(option("--noproxy"), "*");
+        assert_eq!(option("--max-time"), "4");
+        assert!(option("--write-out").contains("%{local_ip}"));
         assert_eq!(
-            args[1..],
-            [
-                "-6",
-                "--interface",
-                "2001:db8::5",
-                "--noproxy",
-                "*",
-                "--globoff",
-                "-sS",
-                "--max-time",
-                "4",
-                "--connect-timeout",
-                "4",
-                "https://[2606:4700:4700::1111]/cdn-cgi/trace"
-            ]
+            args.last().unwrap(),
+            "https://[2606:4700:4700::1111]/cdn-cgi/trace"
         );
         assert_eq!(process_timeout(4), Duration::from_secs(6));
         let exe = curl_path().unwrap();

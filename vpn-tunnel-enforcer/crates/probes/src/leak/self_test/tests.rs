@@ -7,6 +7,26 @@ fn ip(s: &str) -> IpAddr {
     s.parse().unwrap()
 }
 
+/// AT-04-001: an unavailable probe target alone cannot certify a firewall.
+#[tokio::test]
+async fn evidence_unreachable_control_cannot_prove_blocking() {
+    let env = Arc::new(FakeEnv::clean());
+    env.by_url.lock().insert(BOUND_URL_V4, exit(Some(28), ""));
+    let result = run_self_test(&env, KillSwitchLevel::Standard, &CancellationToken::new()).await;
+    assert_eq!(verdict(&result), SelfTestVerdict::Inconclusive);
+}
+
+/// AT-04-001: when the second opinion is missing, it did not agree.
+#[tokio::test]
+async fn evidence_cross_check_must_answer() {
+    let env = Arc::new(FakeEnv::clean());
+    for endpoint in CROSS_URLS {
+        env.by_url.lock().remove(endpoint);
+    }
+    let result = run_self_test(&env, KillSwitchLevel::Standard, &CancellationToken::new()).await;
+    assert_eq!(verdict(&result), SelfTestVerdict::Inconclusive);
+}
+
 pub(crate) fn exit(code: Option<i32>, stdout: &str) -> CurlOutcome {
     CurlOutcome {
         exit: code,
@@ -31,6 +51,12 @@ impl FakeEnv {
     /// Default route 1.2.3.4, Wi-Fi 192.168.1.2 blocked (curl 7), cross-check agrees.
     pub(crate) fn clean() -> FakeEnv {
         let env = FakeEnv::default();
+        env.by_url
+            .lock()
+            .insert(BOUND_URL_V4, exit(Some(0), "ip=1.2.3.4"));
+        env.by_url
+            .lock()
+            .insert(BOUND_URL_V6, exit(Some(0), "ip=2606:4700::1"));
         env.by_url
             .lock()
             .insert(DEFAULT_URL, exit(Some(0), "1.2.3.4"));
@@ -69,7 +95,15 @@ impl LeakEnv for Arc<FakeEnv> {
                     .find(|(u, _)| **u == url)
                     .map(|(_, o)| o.clone()),
             };
-            found.unwrap_or_else(|| exit(Some(6), ""))
+            let mut out = found.unwrap_or_else(|| exit(Some(6), ""));
+            let meta = if out.stdout.is_empty() {
+                "000|||0|0.1".to_owned()
+            } else {
+                let local = bind.unwrap_or_else(|| ip("192.168.250.253"));
+                format!("200|{local}|1.1.1.1|1|0.1")
+            };
+            out.stdout.push_str(&format!("\n{meta}"));
+            out
         }
         .boxed()
     }
@@ -92,6 +126,7 @@ pub(crate) fn complete() -> SelfTestResult {
             stderr_tail: None,
         }],
         inspection_complete: true,
+        cross_checked: true,
         services_disagree: None,
         cancelled: false,
         default_direct: false,
@@ -119,7 +154,7 @@ fn verdict_needs_complete_evidence() {
     r.probes.clear();
     assert_eq!(verdict(&r), SelfTestVerdict::Inconclusive);
     for code in [None, Some(-1), Some(0), Some(6), Some(35), Some(60)] {
-        let reach = probe::classify(&exit(code, ""), Family::V4);
+        let reach = probe::classify(&exit(code, ""), ip("192.168.1.2"), true);
         assert_eq!(
             verdict(&with_reach(reach)),
             SelfTestVerdict::Inconclusive,
@@ -135,6 +170,18 @@ fn verdict_needs_complete_evidence() {
     let mut r = complete();
     r.cancelled = true;
     assert_eq!(verdict(&r), SelfTestVerdict::Inconclusive);
+}
+
+#[test]
+fn an_older_helper_cannot_attest_to_an_unmeasured_control() {
+    let mut old = serde_json::to_value(complete()).unwrap();
+    old.as_object_mut().unwrap().remove("crossChecked");
+    let read: SelfTestResult = serde_json::from_value(old).unwrap();
+    assert_eq!(verdict(&read), SelfTestVerdict::Inconclusive);
+    assert_eq!(
+        verdict(&read.with_scope(true)),
+        SelfTestVerdict::Inconclusive
+    );
 }
 
 /// AT-00-008: leak evidence wins over incompleteness; D-60: with the kill switch off a reach
@@ -187,7 +234,11 @@ fn report_texts_follow_the_evidence() {
         report(&r).headline.key,
         "probes.leak.selfTest.unproven.noAddresses"
     );
-    let r = with_reach(probe::classify(&exit(Some(-1), ""), Family::V4));
+    let r = with_reach(probe::classify(
+        &exit(Some(-1), ""),
+        ip("192.168.1.2"),
+        true,
+    ));
     assert_eq!(
         report(&r).headline.key,
         "probes.leak.selfTest.unproven.probes"
@@ -336,8 +387,8 @@ async fn shared_runs_and_cancellation() {
     assert_eq!(a, b);
     assert_eq!(
         env.calls.load(Ordering::SeqCst),
-        3,
-        "default + one cross-check + one bound probe"
+        4,
+        "default + one cross-check + one bound probe + its control"
     );
 
     let leaving = CancellationToken::new();

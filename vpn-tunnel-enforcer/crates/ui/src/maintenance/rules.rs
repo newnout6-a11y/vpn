@@ -11,6 +11,9 @@ use super::model::{
 use crate::helper::{Ability, Capability};
 use crate::widgets::{Tone, UiError};
 
+mod comparison;
+pub(super) use comparison::{comparison, repair_outcome};
+
 /// Important items shown in the results panel at most.
 pub const IMPORTANT_LIMIT: usize = 8;
 
@@ -51,34 +54,34 @@ pub fn combine(a: Verdict, b: Verdict) -> Verdict {
     if rank(a) >= rank(b) { a } else { b }
 }
 
-/// The page's system summary: only App, TUN, Proxy, Network, Internet and Routing count; any
-/// failure → Fail, any warning → Warn, any judged Ok → Ok, otherwise not checked.
+/// All measured checks must have finished. Informational rows have no verdict.
 pub fn system_summary(report: Option<&SystemReport>) -> Verdict {
     let Some(report) = report else {
         return Verdict::NotChecked;
     };
-    let judged: Vec<Verdict> = report
+    let verdict = report
         .items
         .iter()
-        .filter(|i| i.category.is_critical())
-        .filter_map(|i| i.verdict)
-        .collect();
-    [Verdict::Fail, Verdict::Warn, Verdict::Ok]
-        .into_iter()
-        .find(|v| judged.contains(v))
-        .unwrap_or(Verdict::NotChecked)
+        .filter_map(|i| match (i.category.is_critical(), i.verdict) {
+            (true, verdict) => verdict,
+            (false, Some(Verdict::Fail | Verdict::Warn)) => Some(Verdict::Warn),
+            (false, Some(Verdict::NotChecked)) => Some(Verdict::NotChecked),
+            _ => None,
+        })
+        .reduce(combine)
+        .unwrap_or(Verdict::NotChecked);
+    if report.identifiable() {
+        verdict
+    } else {
+        combine(verdict, Verdict::NotChecked)
+    }
 }
 
-/// Failures in the critical categories and route warnings, at most [`IMPORTANT_LIMIT`].
+/// Show actionable findings before unverified checks, independent of row IDs.
 pub fn important_items(report: &SystemReport) -> Vec<&DiagItem> {
-    report
-        .items
-        .iter()
-        .filter(|i| match i.verdict {
-            Some(Verdict::Fail) => i.category.is_critical(),
-            Some(Verdict::Warn) => i.category.is_route(),
-            _ => false,
-        })
+    [Verdict::Fail, Verdict::Warn, Verdict::NotChecked]
+        .into_iter()
+        .flat_map(|v| report.items.iter().filter(move |i| i.verdict == Some(v)))
         .take(IMPORTANT_LIMIT)
         .collect()
 }
@@ -127,31 +130,50 @@ pub fn protection_lines(p: &ProtectionView) -> Vec<ProtectionLine> {
             "ui.maintenance.protection.state.proxyOnly",
         ),
     });
-    lines.push(if p.bfe_running {
-        line(Verdict::Ok, "ui.maintenance.protection.bfeRunning")
-    } else {
-        line(Verdict::Fail, "ui.maintenance.protection.bfeStopped")
+    lines.push(match p.bfe_running {
+        Some(true) => line(Verdict::Ok, "ui.maintenance.protection.bfeRunning"),
+        Some(false) => line(Verdict::Fail, "ui.maintenance.protection.bfeStopped"),
+        None => line(Verdict::NotChecked, "ui.maintenance.protection.bfeUnknown"),
     });
-    // Counts that were not read back (unelevated: BFE lets only administrators enumerate
-    // filters) are not shown: «0 / 0» would read as a verified clean state.
-    if p.last_verified.is_some() {
-        lines.push(match (p.level, p.persistent_filters) {
+    if let (Some(dynamic), Some(persistent)) = (p.dynamic_filters, p.persistent_filters) {
+        lines.push(match (p.level, persistent) {
             (KillSwitchLevel::Strict, 0) => {
                 line(Verdict::Fail, "ui.maintenance.protection.strictMissing")
             }
             (KillSwitchLevel::Strict, _) | (_, 0) => ProtectionLine {
                 verdict: Verdict::Ok,
                 text: Msg::new("ui.maintenance.protection.filters")
-                    .arg("dynamic", p.dynamic_filters)
-                    .arg("persistent", p.persistent_filters),
+                    .arg("dynamic", dynamic)
+                    .arg("persistent", persistent),
             },
             (_, n) => ProtectionLine {
                 verdict: Verdict::Warn,
                 text: Msg::new("ui.maintenance.protection.leftoverFilters").arg("n", n),
             },
         });
+        if p.idle && dynamic > 0 && p.level != KillSwitchLevel::Strict {
+            lines.push(ProtectionLine {
+                verdict: Verdict::Warn,
+                text: Msg::new("ui.maintenance.protection.idleSessionFilters").arg("n", dynamic),
+            });
+        }
+    } else if !matches!(
+        p.kill_switch,
+        KillSwitchState::ProxyOnly | KillSwitchState::Failed(_)
+    ) {
+        lines.push(line(
+            Verdict::NotChecked,
+            "ui.maintenance.protection.filtersUnknown",
+        ));
     }
-    for block in &p.firewall_blocks {
+    let Some(blocks) = &p.firewall_blocks else {
+        lines.push(line(
+            Verdict::NotChecked,
+            "ui.maintenance.protection.firewallUnknown",
+        ));
+        return lines;
+    };
+    for block in blocks {
         let (verdict, family) = if block.active {
             (Verdict::Warn, "ui.maintenance.protection.fwBlockActive")
         } else {
@@ -188,10 +210,10 @@ pub fn health_summary(
 /// The health check's result line: «no critical problems» only when both halves are Ok.
 pub fn health_outcome(protection: Option<&ProtectionView>, report: &SystemReport) -> Outcome {
     let verdict = health_summary(protection, Some(report));
-    let key = if verdict == Verdict::Ok {
-        "ui.maintenance.health.ok"
-    } else {
-        "ui.maintenance.health.attention"
+    let key = match verdict {
+        Verdict::Ok => "ui.maintenance.health.ok",
+        Verdict::NotChecked => "ui.maintenance.health.incomplete",
+        _ => "ui.maintenance.health.attention",
     };
     Outcome::new(verdict, Msg::new(key))
 }
@@ -205,16 +227,13 @@ pub fn journal_level(verdict: Verdict) -> tracing::Level {
     }
 }
 
-/// What keeps a repair step from running here, said before any run (p-noadmin-ui): our filters
-/// come with the helper service; the old version's leftovers need an elevated app, which this
-/// version never is by itself. `None` without a helper backend in context.
+/// Only explain a missing capability up front for work that is actually offered.
 pub fn step_up_front(step: RepairStep, cap: Option<&Capability>) -> Option<&'static str> {
     let cap = cap?;
     match step {
         RepairStep::Filters if cap.kill_switch == Ability::NeedsService => {
             Some("ui.helper.viaService")
         }
-        RepairStep::Legacy if !cap.elevated => Some("ui.helper.notInVersion"),
         _ => None,
     }
 }
@@ -244,34 +263,30 @@ pub fn step_detail(o: &StepOutcome) -> Msg {
     }
 }
 
-/// Verdict of a step row; a step without an outcome after a run is not confirmed.
-fn row_status(state: &StepState) -> Verdict {
-    match state {
-        StepState::Done(o) => step_status(o),
-        StepState::Idle | StepState::Pending | StepState::Running => Verdict::NotChecked,
-    }
-}
-
-/// The repair's result line: errors, warnings (an unconfirmed step counts as one) or done.
-pub fn repair_outcome(steps: &[(RepairStep, StepState)]) -> Outcome {
-    let statuses: Vec<Verdict> = steps.iter().map(|(_, s)| row_status(s)).collect();
-    let (verdict, key) = if statuses.contains(&Verdict::Fail) {
-        (Verdict::Fail, "ui.maintenance.repair.failed")
-    } else if steps.len() != RepairStep::ALL.len()
+/// Step receipts are only one input. They never authorize a success message alone.
+pub(super) fn steps_verdict(steps: &[(RepairStep, StepState)]) -> Verdict {
+    let verdict = steps
+        .iter()
+        .filter_map(|(step, state)| match (step, state) {
+            (RepairStep::SmartRu, StepState::Disabled(_)) => None,
+            (_, StepState::Done(o)) => Some(step_status(o)),
+            (_, StepState::Unverified(_)) => Some(Verdict::NotChecked),
+            _ => Some(Verdict::Warn),
+        })
+        .fold(Verdict::Ok, combine);
+    if steps.len() != RepairStep::ALL.len()
         || !RepairStep::ALL
             .iter()
             .all(|id| steps.iter().any(|(step, _)| step == id))
-        || statuses.iter().any(|v| *v != Verdict::Ok)
     {
-        (Verdict::Warn, "ui.maintenance.repair.warned")
+        combine(verdict, Verdict::Warn)
     } else {
-        (Verdict::Ok, "ui.maintenance.repair.done")
-    };
-    Outcome::new(verdict, Msg::new(key))
+        verdict
+    }
 }
 
 /// The protection test's conclusion (§3.12): a leak in either half fails it; anything not Ok is
-/// inconclusive; the evidence of both halves follows the verdict sentence.
+/// inconclusive. Keep the evidence in the result panel, not in a popup.
 pub fn protection_outcome(t: &ProtectionTest) -> Outcome {
     let failed = t.leak.verdict == LeakVerdict::Leak || t.route.verdict == RouteVerdict::Leak;
     let inconclusive = !failed
@@ -283,10 +298,7 @@ pub fn protection_outcome(t: &ProtectionTest) -> Outcome {
     } else {
         (Verdict::Ok, "ui.maintenance.protectionTest.passed")
     };
-    let mut parts = vec![Msg::new(key), t.leak.headline.clone()];
-    parts.extend(t.leak.disagreement.clone());
-    parts.push(t.route.message.clone());
-    Outcome { verdict, parts }
+    Outcome::new(verdict, Msg::new(key))
 }
 
 /// The export's failure line; a permission error adds where to save instead.
