@@ -183,6 +183,23 @@ fn ok() -> StepState {
 /// without an outcome never reads as done.
 #[test]
 fn receipts_alone_only_judge_the_steps() {
+    let disabled = StepState::Disabled(Msg::new("app.maintenance.smartRu.off"));
+    assert_eq!(
+        steps_verdict(&steps([ok(), ok(), ok(), disabled.clone()])),
+        Verdict::Ok
+    );
+    assert_eq!(
+        steps_verdict(&steps([disabled, ok(), ok(), ok()])),
+        Verdict::Warn
+    );
+    assert_eq!(
+        steps_verdict(&steps([ok(), StepState::NotApplicable, ok(), ok()])),
+        Verdict::Ok
+    );
+    assert_eq!(
+        steps_verdict(&steps([ok(), ok(), StepState::NotApplicable, ok()])),
+        Verdict::Warn
+    );
     let refused = StepState::Done(StepOutcome::blocked(Msg::new("conflict")));
     assert_eq!(
         steps_verdict(&steps([ok(), refused, ok(), ok()])),

@@ -148,16 +148,8 @@ async fn legacy_inventory(shared: &Shared) -> Option<CheckItem> {
         )
     };
     if !shared.backend.elevated {
-        return shared
-            .backend
-            .cleanup
-            .read(|m| m.attempts != 0 && m.completed_at.is_none())
-            .then(|| {
-                row(
-                    Verdict::NotChecked,
-                    Msg::new("ui.maintenance.steps.legacyNeedsAdmin"),
-                )
-            });
+        return super::legacy::cleanup_restriction(shared)
+            .map(|reason| row(Verdict::NotChecked, reason));
     }
     let result = crate::support::blocking(|| {
         if crate::setup::system::machine_wide_installed() {

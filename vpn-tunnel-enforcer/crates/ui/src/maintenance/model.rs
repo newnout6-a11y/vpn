@@ -271,6 +271,10 @@ pub enum StepState {
     /// Waiting for the earlier steps.
     Pending,
     Running,
+    /// No legacy cleanup was pending for this user. Not a machine-wide all-clear.
+    NotApplicable,
+    /// The user disabled this feature. Show the reason, not a passed check.
+    Disabled(Msg),
     Done(StepOutcome),
 }
 

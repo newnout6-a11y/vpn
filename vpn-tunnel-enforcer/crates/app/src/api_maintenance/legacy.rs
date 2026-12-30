@@ -93,6 +93,19 @@ pub(crate) fn corrupt_stores(mode: Mode) -> Vec<CorruptStore> {
     }
 }
 
+/// The helper does not replay machine-wide migration journals. In an ordinary
+/// client only a known unfinished cleanup needs attention, not a fresh install.
+/// A missing marker is not proof that Windows was inspected.
+pub(super) fn cleanup_restriction(shared: &Shared) -> Option<Msg> {
+    let marker = &shared.backend.cleanup;
+    if !matches!(marker.mode(), Mode::Writable) {
+        return Some(Msg::new("cleanup.legacy.unknown"));
+    }
+    marker
+        .read(|m| m.attempts != 0 && m.completed_at.is_none())
+        .then(|| Msg::new("ui.maintenance.steps.legacyNeedsAdmin"))
+}
+
 /// Steps of the old version's network cleanup whose last run failed.
 pub(crate) fn cleanup_failures(marker: &CleanupMarker) -> Vec<Msg> {
     marker

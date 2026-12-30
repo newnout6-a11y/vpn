@@ -236,10 +236,28 @@ async fn checked_repair(shared: &Arc<Shared>) -> AppResult<RepairEvidence> {
     );
     *shared.last_report.lock() = None;
     for step in RepairStep::ALL {
-        set_step(shared, step, StepState::Running);
         let outcome = match current() {
             Err(err) => StepOutcome::blocked(err.user_msg()),
-            Ok(()) => run_step(shared, step).await,
+            Ok(()) if step == RepairStep::Legacy && !backend.elevated => {
+                let Some(reason) = super::legacy::cleanup_restriction(shared) else {
+                    tracing::info!(step = step.id(), "maintenance: no pending legacy cleanup");
+                    set_step(shared, step, StepState::NotApplicable);
+                    continue;
+                };
+                StepOutcome::blocked(reason)
+            }
+            Ok(())
+                if step == RepairStep::SmartRu && !backend.settings.read(|s| s.smart_ru_split) =>
+            {
+                let reason = Msg::new("app.maintenance.smartRu.off");
+                tracing::info!(step = step.id(), reason = %reason.key, "maintenance: feature disabled");
+                set_step(shared, step, StepState::Disabled(reason));
+                continue;
+            }
+            Ok(()) => {
+                set_step(shared, step, StepState::Running);
+                run_step(shared, step).await
+            }
         };
         log_step(step, &outcome);
         set_step(shared, step, StepState::Done(outcome));
@@ -456,9 +474,6 @@ async fn while_idle<T: Send + 'static>(
 
 /// Step 2: old version's leftovers. An attempt marker never justifies a blind reset.
 async fn legacy_repair(shared: &Arc<Shared>) -> StepOutcome {
-    if !shared.backend.elevated {
-        return StepOutcome::blocked(Msg::new("ui.maintenance.steps.legacyNeedsAdmin"));
-    }
     let status = match shared.backend.tunnel() {
         Ok(tunnel) => tunnel.kill_switch().await,
         Err(err) => return StepOutcome::failed(err.user_msg()),

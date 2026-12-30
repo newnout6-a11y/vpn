@@ -179,7 +179,13 @@ async fn live_repair(receipt: &mut std::fs::File) {
         corrupted,
         "no in-place mutation"
     );
-    assert_eq!(step(&r).await, StepOutcome::done(Vec::new()));
+    assert_eq!(
+        step(&r).await,
+        StepOutcome {
+            message: Some(Msg::new("app.maintenance.smartRu.managed")),
+            ..StepOutcome::done(Vec::new())
+        }
+    );
     check_pair(&r, [Verdict::Ok, Verdict::Ok], receipt);
     assert_eq!(r.host.reads.load(Ordering::SeqCst), 8);
     assert_eq!(read_back(&r), new, "healthy lists must not be replaced");

@@ -106,10 +106,8 @@ async fn repair_checked(shared: &Shared) -> AppResult<StepOutcome> {
     let settings = backend.settings.snapshot();
     let cfg = RefreshSettings::from_settings(&settings);
     if !settings.smart_ru_split {
-        return Ok(StepOutcome {
-            message: Some(Msg::new("app.maintenance.smartRu.off")),
-            ..StepOutcome::done(Vec::new())
-        });
+        // Disabled features are skipped by the caller. A change after admission is a race.
+        return Err(refused(CHANGED));
     }
     let tunnel = backend.tunnel()?;
     let cancel = backend.shutdown.child_token();
@@ -129,12 +127,12 @@ async fn repair_checked(shared: &Shared) -> AppResult<StepOutcome> {
         return Ok(StepOutcome::blocked(Msg::new(INSTALL)));
     }
     if !before.needs_refresh() {
-        return Ok(StepOutcome::done(Vec::new()));
+        return Ok(verified_lists(&before));
     }
     if !cfg.auto_refresh(settings.smart_ru_split) {
         if before.managed == ManagedState::Absent && before.last_error.is_none() {
-            // Without automatic updates the intact bundle is the intended source.
-            return Ok(StepOutcome::done(Vec::new()));
+            // With updates disabled the intact bundle is the intended source.
+            return Ok(verified_lists(&before));
         }
         return Ok(StepOutcome::blocked(Msg::new(
             "app.maintenance.smartRu.disabled",
@@ -172,6 +170,18 @@ async fn repair_checked(shared: &Shared) -> AppResult<StepOutcome> {
     Ok(confirmed(&outcome, &after))
 }
 
+fn verified_lists(health: &RuleSetHealth) -> StepOutcome {
+    let key = match health.source {
+        Some(ActiveSource::Managed { .. }) => "app.maintenance.smartRu.managed",
+        Some(ActiveSource::Bundled) => "app.maintenance.smartRu.bundled",
+        None => return StepOutcome::failed(Msg::new(INSTALL)),
+    };
+    StepOutcome {
+        message: Some(Msg::new(key)),
+        ..StepOutcome::done(Vec::new())
+    }
+}
+
 fn confirmed(outcome: &RefreshOutcome, after: &RuleSetHealth) -> StepOutcome {
     let same_source = match (&after.source, outcome) {
         (
@@ -193,7 +203,7 @@ fn confirmed(outcome: &RefreshOutcome, after: &RuleSetHealth) -> StepOutcome {
         {
             StepOutcome::failed(Msg::new("app.maintenance.smartRu.unconfirmed"))
         }
-        RefreshOutcome::Fresh => StepOutcome::done(Vec::new()),
+        RefreshOutcome::Fresh => verified_lists(after),
         RefreshOutcome::Updated { .. } => StepOutcome {
             message: Some(Msg::new("app.maintenance.smartRu.restored")),
             ..StepOutcome::done(Vec::new())
@@ -220,6 +230,10 @@ mod tests {
             last_error: None,
         };
         assert!(confirmed(&published, &after).success);
+        assert_eq!(
+            confirmed(&RefreshOutcome::Fresh, &after).message,
+            Some(Msg::new("app.maintenance.smartRu.managed"))
+        );
         after.source = Some(ActiveSource::Managed {
             generation: "gen-122".into(),
             since: 122,

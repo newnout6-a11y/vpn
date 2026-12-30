@@ -41,10 +41,10 @@ pub struct Context {
     pub strict_ready: bool,        // Protection::startup() returned Ok
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode { Startup /* honours the marker */, Again /* maintenance "run again": ignores it */ }
+pub enum Mode { Startup /* honours the marker */, Repair /* requires a fresh inventory */ }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Run {
-    NotDue,                        // Startup only: completed earlier, or MAX_ATTEMPTS failed runs
+    NotDue,                        // Startup: completed or exhausted; Repair: no leftovers found
     Deferred,                      // an old Electron instance runs, or could not be ruled out (process
                                    // list / a candidate's image unreadable): nothing done, no attempt
                                    // counted; try on a later start
@@ -66,7 +66,7 @@ store error of the first marker write (`core.store.*`).
 #[serde(rename_all = "camelCase", default)]
 pub struct CleanupMarker {
     pub completed_at: Option<UnixMs>,     // first run without a failed step
-    pub attempts: u32,                    // runs started (Startup and Again)
+    pub attempts: u32,                    // runs started (Startup and Repair)
     pub last_attempt_at: Option<UnixMs>,
     pub steps: Vec<StepRecord>,           // records of the last finished run
 }
@@ -107,7 +107,7 @@ pub enum Outcome { Done, Skipped /* deliberately left alone: no retry */, Failed
 ```
 
 ### Steps (spec firewall-recovery §6.6 / §6.7), in run order
-Each step is independent and adds one record. `S` = start-up / `Again`, `U` = `uninstall`.
+Each step is independent and adds one record. `S` = start-up / `Repair`, `U` = `uninstall`.
 
 | Step | Runs | What it does | Not `Done` when |
 | --- | --- | --- | --- |
@@ -147,9 +147,9 @@ match tokio::task::spawn_blocking(move || legacy::run(&m, &ctx, Mode::Startup)).
     Err(e) => tracing::warn!(error = %e, "legacy cleanup panicked"),
 }
 
-// Maintenance page: list `marker.snapshot().steps` as `record.msg()` (+ `detail` in diagnostics);
-// offer "run legacy cleanup again" when `marker.read(CleanupMarker::gave_up)`; the action calls
-// `legacy::run(&marker, &ctx, Mode::Again)` and shows `report.notices()`.
+// Maintenance: an elevated client uses `legacy::run(&marker, &ctx, Mode::Repair)`.
+// The helper does not replay old journals. An ordinary client reports pending attempts,
+// but a missing marker means neither a failed repair nor a verified clean machine.
 
 // `--cleanup` / uninstaller (elevated): our own WFP objects first, then the old leftovers.
 let wfp_ok = vpnte_winnet::wfp::remove_all().is_ok();

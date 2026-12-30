@@ -186,9 +186,8 @@ async fn repair_is_refused_during_a_session() {
     assert_eq!(r.host.legacy_runs.load(Ordering::SeqCst), 0);
 }
 
-/// NOADMIN §0 / AT-03-007: unelevated without the service, the two privileged steps are refused
-/// with their calm reason (never "done"; the filters are the service's, the old version's
-/// leftovers need an elevated app) while our own stale engines are still swept, under the
+/// NOADMIN §0 / AT-03-007: without the service, filters are refused; without a pending
+/// migration no administrator request is made. Our own stale engines are still swept under the
 /// resources dir only, sing-box first. The final view is the one published last.
 #[tokio::test]
 async fn unelevated_repair_refuses_privileged_steps_and_sweeps_engines() {
@@ -202,10 +201,9 @@ async fn unelevated_repair_refuses_privileged_steps_and_sweeps_engines() {
         view.steps[0],
         (RepairStep::Filters, StepState::Done(via_service))
     );
-    let not_here = StepOutcome::blocked(Msg::new("ui.maintenance.steps.legacyNeedsAdmin"));
     assert_eq!(
         view.steps[1],
-        (RepairStep::Legacy, StepState::Done(not_here))
+        (RepairStep::Legacy, StepState::NotApplicable)
     );
     let StepState::Done(engines) = &view.steps[2].1 else {
         panic!("engines step not finished: {:?}", view.steps[2]);
@@ -228,11 +226,30 @@ async fn unelevated_repair_refuses_privileged_steps_and_sweeps_engines() {
     );
     assert_eq!(sweeps[0].1, ENGINE_NAMES.map(str::to_owned).to_vec());
     assert!(
-        matches!(&view.steps[3], (RepairStep::SmartRu, StepState::Done(outcome))
-        if outcome.success && outcome.message.as_ref().unwrap().key == "app.maintenance.smartRu.off")
+        matches!(&view.steps[3], (RepairStep::SmartRu, StepState::Disabled(reason))
+        if reason.key == "app.maintenance.smartRu.off")
     );
     assert!(!r.shared.backend.dirs.cache.join("rulesets").exists());
     assert_eq!(r.shared.state.borrow().repair, view);
+}
+
+#[tokio::test]
+async fn only_an_unfinished_migration_requires_elevation() {
+    let r = rig("repair-interrupted");
+    let marker = &r.shared.backend.cleanup;
+    marker.update(|m| m.attempts = 1).unwrap();
+    assert_eq!(
+        r.api.repair().await.unwrap().steps[1].1,
+        StepState::Done(StepOutcome::blocked(Msg::new(
+            "ui.maintenance.steps.legacyNeedsAdmin"
+        )))
+    );
+    marker.update(|m| m.completed_at = Some(now_ms())).unwrap();
+    assert_eq!(
+        r.api.repair().await.unwrap().steps[1].1,
+        StepState::NotApplicable
+    );
+    assert_eq!(r.host.legacy_runs.load(Ordering::SeqCst), 0);
 }
 
 /// An engine appeared after the page checked the phase but before a blocking

@@ -4,14 +4,14 @@ use vpnte_base::types::{UnixMs, Verdict};
 
 use super::ctl::{Controller, render};
 use super::model::{
-    AdapterProbe, DiagCategory, DiagItem, LeakVerdict, ProbeReach, ProtectionTest, StepState,
-    SystemReport,
+    AdapterProbe, DiagCategory, DiagItem, LeakVerdict, ProbeReach, ProtectionTest, RepairStep,
+    StepState, SystemReport,
 };
 use super::rules::{self, Outcome};
 use crate::helper::{Feature, HelperLine, use_capability};
 use crate::lang::tr;
 use crate::t;
-use crate::widgets::{Badge, Button, ButtonKind, Panel, ProgressBar, Tone};
+use crate::widgets::{Badge, Button, ButtonKind, Icon, IconGlyph, Panel, ProgressBar, Tone};
 
 /// Local wall-clock time of a timestamp («14:03:27», with the date when not today).
 pub(crate) fn fmt_time(ms: UnixMs) -> String {
@@ -38,7 +38,7 @@ pub(crate) fn verdict_label(v: Verdict) -> String {
     }
 }
 
-/// A square status mark; `None` = informational, `running` = a step in progress.
+/// A check only for a confirmed result. Pending, unknown and informational rows stay distinct.
 #[component]
 pub(crate) fn Mark(verdict: Option<Verdict>, #[props(default)] running: bool) -> Element {
     let name = match (running, verdict) {
@@ -47,7 +47,11 @@ pub(crate) fn Mark(verdict: Option<Verdict>, #[props(default)] running: bool) ->
         (_, None) => "info",
     };
     rsx! {
-        span { class: "mt-mark", "data-state": name, aria_hidden: "true" }
+        span { class: "mt-mark", "data-state": name, aria_hidden: "true",
+            if !running && verdict == Some(Verdict::Ok) {
+                Icon { glyph: IconGlyph::Check }
+            }
+        }
     }
 }
 
@@ -64,6 +68,9 @@ pub(crate) fn OutcomeLine(outcome: Option<Outcome>) -> Element {
             class: "mt-outcome",
             role: "status",
             "data-verdict": Tone::from(outcome.verdict).name(),
+            if outcome.verdict == Verdict::Ok {
+                Icon { glyph: IconGlyph::Check }
+            }
             {render(&outcome)}
         }
     }
@@ -173,9 +180,20 @@ pub(crate) fn StatePanel(ctl: Controller) -> Element {
 #[component]
 pub(crate) fn StepsPanel(ctl: Controller) -> Element {
     let repair = ctl.state.read().repair.clone();
-    let steps = repair.steps.clone();
+    let cap = use_capability();
+    let mut steps = repair.steps.clone();
+    steps.retain(|(step, state)| match (step, state) {
+        (RepairStep::Legacy, StepState::NotApplicable) => false,
+        (RepairStep::Legacy, StepState::Idle | StepState::Pending) => {
+            cap.as_ref().is_none_or(|c| c.elevated)
+        }
+        _ => true,
+    });
     let waiting = repair.running && steps.iter().all(|(_, s)| *s == StepState::Pending);
-    let checking = repair.running && steps.iter().all(|(_, s)| matches!(s, StepState::Done(_)));
+    let checking = repair.running
+        && steps
+            .iter()
+            .all(|(_, s)| matches!(s, StepState::Done(_) | StepState::Disabled(_)));
     let last = !repair.running && (repair.evidence.is_some() || repair.stopped.is_some());
     let title = if last {
         t!("ui.maintenance.repair.last")
@@ -185,7 +203,6 @@ pub(crate) fn StepsPanel(ctl: Controller) -> Element {
     let results = ctl.results.read();
     let summary = last.then(|| rules::repair_outcome(&repair));
     let show_summary = last && (results.stale(&ctl.state.read()) || summary != results.outcome);
-    let cap = use_capability();
     rsx! {
         Panel { title, id: "mt-steps",
             if show_summary {
@@ -251,7 +268,10 @@ fn StepMark(state: StepState) -> Element {
         StepState::Done(o) => rsx! {
             Mark { verdict: Some(rules::step_status(&o)) }
         },
-        StepState::Idle | StepState::Pending => rsx! {
+        StepState::Idle
+        | StepState::Pending
+        | StepState::NotApplicable
+        | StepState::Disabled(_) => rsx! {
             Mark { verdict: None }
         },
     }
@@ -262,6 +282,8 @@ fn StepMark(state: StepState) -> Element {
 #[component]
 fn StepDetail(up_front: Option<&'static str>, state: StepState) -> Element {
     let (text, tone) = match &state {
+        StepState::NotApplicable => return rsx! {},
+        StepState::Disabled(reason) => (tr(reason), "info"),
         StepState::Idle => match up_front {
             Some(key) => (t!(key), "info"),
             None => return rsx! {},

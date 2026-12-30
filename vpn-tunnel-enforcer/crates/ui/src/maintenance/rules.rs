@@ -227,16 +227,13 @@ pub fn journal_level(verdict: Verdict) -> tracing::Level {
     }
 }
 
-/// What keeps a repair step from running here, said before any run (p-noadmin-ui): our filters
-/// come with the helper service; the old version's leftovers need an elevated app, which this
-/// version never is by itself. `None` without a helper backend in context.
+/// Only explain a missing capability up front for work that is actually offered.
 pub fn step_up_front(step: RepairStep, cap: Option<&Capability>) -> Option<&'static str> {
     let cap = cap?;
     match step {
         RepairStep::Filters if cap.kill_switch == Ability::NeedsService => {
             Some("ui.helper.viaService")
         }
-        RepairStep::Legacy if !cap.elevated => Some("ui.maintenance.steps.legacyNeedsAdmin"),
         _ => None,
     }
 }
@@ -270,13 +267,23 @@ pub fn step_detail(o: &StepOutcome) -> Msg {
 fn row_status(state: &StepState) -> Verdict {
     match state {
         StepState::Done(o) => step_status(o),
-        StepState::Idle | StepState::Pending | StepState::Running => Verdict::NotChecked,
+        _ => Verdict::NotChecked,
     }
 }
 
 /// Step receipts are only one input. They never authorize a success message alone.
 pub(super) fn steps_verdict(steps: &[(RepairStep, StepState)]) -> Verdict {
-    let statuses: Vec<Verdict> = steps.iter().map(|(_, s)| row_status(s)).collect();
+    let statuses: Vec<Verdict> = steps
+        .iter()
+        .filter(|(step, state)| {
+            !matches!(
+                (step, state),
+                (RepairStep::Legacy, StepState::NotApplicable)
+                    | (RepairStep::SmartRu, StepState::Disabled(_))
+            )
+        })
+        .map(|(_, s)| row_status(s))
+        .collect();
     if statuses.contains(&Verdict::Fail) {
         Verdict::Fail
     } else if steps.len() != RepairStep::ALL.len()
